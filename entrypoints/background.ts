@@ -59,13 +59,21 @@ function scheduleStatsFlush(): void {
 async function recordAnalysisStats(
   response: AnalyzeMediaResponse,
 ): Promise<void> {
+  if (!response.ok) return;
   cachedStats ??= await loadStats();
   const nextScanned = cachedStats.scanned + 1;
   const nextBlurred =
     cachedStats.blurred + (response.decision.shouldBlur ? 1 : 0);
   const nextCacheHits = cachedStats.cacheHits + (response.cached ? 1 : 0);
-  const prevTotal = cachedStats.avgLatencyMs * cachedStats.scanned;
-  const nextAvg = Math.round((prevTotal + response.latencyMs) / nextScanned);
+
+  // Average latency only over actual uncached inference calls
+  const uncachedCount = nextScanned - nextCacheHits;
+  let nextAvg = cachedStats.avgLatencyMs;
+  if (!response.cached && uncachedCount > 0) {
+    const prevUncachedCount = Math.max(0, uncachedCount - 1);
+    const prevTotal = cachedStats.avgLatencyMs * prevUncachedCount;
+    nextAvg = Math.round((prevTotal + response.latencyMs) / uncachedCount);
+  }
 
   cachedStats = {
     scanned: nextScanned,

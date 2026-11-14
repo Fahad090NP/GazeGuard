@@ -6,7 +6,7 @@ import {
   type FaceResult,
 } from "@vladmandic/human";
 
-import { evaluatePrediction } from "./classifier.ts";
+import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
 import { INFERENCE_CACHE_LIMIT, MODEL_INPUT_SIZE } from "./constants.ts";
 import { LruCache } from "./lruCache.ts";
 import type {
@@ -32,19 +32,21 @@ interface GraphModelLike {
 }
 
 interface TfRuntimeLike {
+  enableProdMode: () => void;
+  zeros: (shape: number[]) => TensorLike;
   loadGraphModel: (url: string) => Promise<GraphModelLike>;
   tidy: (fn: () => TensorLike) => TensorLike;
   dispose: (tensor: TensorLike) => void;
   browser: {
-    fromPixels: (source: OffscreenCanvas) => TensorLike;
+    fromPixels: (source: HTMLCanvasElement) => TensorLike;
   };
 }
 
 interface EngineState {
   human: Human;
   nsfwModel: GraphModelLike;
-  canvas: OffscreenCanvas;
-  ctx: OffscreenCanvasRenderingContext2D;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
 }
 
 const predictionCache = new LruCache<string, RawPrediction>(
@@ -52,6 +54,7 @@ const predictionCache = new LruCache<string, RawPrediction>(
 );
 const inFlightRequests = new Map<string, Promise<RawPrediction>>();
 let enginePromise: Promise<EngineState> | undefined;
+let gpuQueue: Promise<unknown> = Promise.resolve();
 
 // Configure Human with only BlazeFace and FaceRes for minimal latency
 function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
@@ -98,21 +101,37 @@ async function createEngine(): Promise<EngineState> {
   let human = new Human(buildHumanConfig("humangl"));
   try {
     await human.load();
+    await human.init();
   } catch (error) {
     console.warn("WebGL backend init failed, falling back to WASM", error);
     human = new Human(buildHumanConfig("wasm"));
     await human.load();
+    await human.init();
   }
 
   const tf = human.tf as unknown as TfRuntimeLike;
+  tf.enableProdMode();
+
   const nsfwModelUrl = browser.runtime.getURL("/models/nsfwjs/model.json");
   const nsfwModel = await tf.loadGraphModel(nsfwModelUrl);
 
-  const canvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+  const canvas = document.createElement("canvas");
+  canvas.width = MODEL_INPUT_SIZE;
+  canvas.height = MODEL_INPUT_SIZE;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) {
     throw new Error("Failed to acquire 2D context on inference canvas");
   }
+
+  // Compile WebGL shaders once at startup so the first real image is fast
+  ctx.fillStyle = "#808080";
+  ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+  const warmupTensor = tf.zeros([1, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3]);
+  const warmupOut = nsfwModel.predict(warmupTensor);
+  await warmupOut.data();
+  tf.dispose(warmupTensor);
+  warmupOut.dispose();
+  await human.detect(canvas);
 
   return { human, nsfwModel, canvas, ctx };
 }
@@ -125,10 +144,18 @@ function getEngine(): Promise<EngineState> {
   return enginePromise;
 }
 
+function enqueueGpuTask<T>(task: () => Promise<T>): Promise<T> {
+  const next = gpuQueue.then(task, task);
+  gpuQueue = next.catch((error: unknown) => {
+    console.warn("[GazeGuard] GPU task failed:", error);
+  });
+  return next;
+}
+
 // Draw bitmap preserving aspect ratio with neutral gray letterboxing
 function drawLetterboxed(
   bitmap: ImageBitmap,
-  ctx: OffscreenCanvasRenderingContext2D,
+  ctx: CanvasRenderingContext2D,
 ): void {
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
@@ -188,6 +215,7 @@ function summarizeFaces(faces: readonly FaceResult[]): DetectedFaceSummary[] {
   });
 }
 
+// Fetch and decode remote or data-URL media into a bitmap before GPU queuing
 async function decodeMediaBitmap(
   request: AnalyzeMediaRequest,
 ): Promise<ImageBitmap> {
@@ -204,19 +232,31 @@ async function decodeMediaBitmap(
 
 async function runInference(
   request: AnalyzeMediaRequest,
+  settings: GazeGuardSettings,
 ): Promise<RawPrediction> {
   const engine = await getEngine();
   const bitmap = await decodeMediaBitmap(request);
-  try {
-    drawLetterboxed(bitmap, engine.ctx);
-  } finally {
-    bitmap.close();
-  }
 
-  const nsfw = await classifyNsfw(engine);
-  const humanResult = await engine.human.detect(engine.canvas);
-  const faces = summarizeFaces(humanResult.face);
-  return { nsfw, faces };
+  return enqueueGpuTask(async () => {
+    try {
+      drawLetterboxed(bitmap, engine.ctx);
+    } finally {
+      bitmap.close();
+    }
+
+    const nsfw = await classifyNsfw(engine);
+    const nsfwMatched =
+      settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
+    const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
+
+    if (nsfwMatched || !needsFaces) {
+      return { nsfw, faces: [] };
+    }
+
+    const humanResult = await engine.human.detect(engine.canvas);
+    const faces = summarizeFaces(humanResult.face);
+    return { nsfw, faces };
+  });
 }
 
 // Analyze a media payload with LRU caching and in-flight deduplication
@@ -243,7 +283,7 @@ export async function analyzeMediaPayload(
   try {
     let pending = cacheable ? inFlightRequests.get(request.key) : undefined;
     if (!pending) {
-      pending = runInference(request).finally(() => {
+      pending = runInference(request, settings).finally(() => {
         if (cacheable) inFlightRequests.delete(request.key);
       });
       if (cacheable) inFlightRequests.set(request.key, pending);
@@ -264,6 +304,7 @@ export async function analyzeMediaPayload(
   } catch (error) {
     // Return a safe non-blurring fallback on decode or network errors
     const message = error instanceof Error ? error.message : String(error);
+    console.warn("GazeGuard inference error:", message);
     return {
       ok: false,
       decision: { shouldBlur: false, reason: "error", confidence: 0 },

@@ -2,6 +2,7 @@
 
 import {
   applyDecision,
+  clearBlur,
   markPendingBlur,
   reevaluateTrackedElements,
   syncBlurStyles,
@@ -110,16 +111,25 @@ async function analyzeStaticElement(
   scannedSignatures.set(element, signature);
 
   markPendingBlur(element, settings);
-  const response = await sendAnalyzeRequest({
-    type: "analyzeMedia",
-    key: buildMediaKey(payload.src, element),
-    mediaKind: payload.mediaKind,
-    src: payload.src,
-    ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
-  });
 
-  if (response.ok) {
-    applyDecision(element, response.decision, response.raw);
+  // Always clear pending blur if background/offscreen inference fails
+  try {
+    const response = await sendAnalyzeRequest({
+      type: "analyzeMedia",
+      key: buildMediaKey(payload.src, element),
+      mediaKind: payload.mediaKind,
+      src: payload.src,
+      ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
+    });
+
+    if (response.ok) {
+      applyDecision(element, response.decision, response.raw);
+      return;
+    }
+    clearBlur(element);
+  } catch (error) {
+    clearBlur(element);
+    console.warn("[GazeGuard] Static element analysis failed:", error);
   }
 }
 
@@ -155,13 +165,19 @@ export default defineContentScript({
       }
     };
 
+    const visibleElements = new WeakSet<HTMLElement>();
+
     // Prioritize elements inside or near the viewport before off-screen media
     const intersectionObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.target instanceof HTMLElement) {
-            processElement(entry.target, entry.isIntersecting);
+          if (!(entry.target instanceof HTMLElement)) continue;
+          if (entry.isIntersecting) {
+            visibleElements.add(entry.target);
+          } else {
+            visibleElements.delete(entry.target);
           }
+          processElement(entry.target, entry.isIntersecting);
         }
       },
       { rootMargin: "300px" },
@@ -174,13 +190,31 @@ export default defineContentScript({
           element.addEventListener(
             "load",
             () => {
-              if (isSiteActive() && settings.blurImages) {
+              if (
+                visibleElements.has(element) &&
+                isSiteActive() &&
+                settings.blurImages
+              ) {
                 void analyzeStaticElement(element, settings);
               }
             },
             { once: true },
           );
         }
+      }
+    };
+
+    const handleAttributeMutation = (target: HTMLElement): void => {
+      observeNode(target);
+      const isReadyImage =
+        !(target instanceof HTMLImageElement) || target.complete;
+      if (
+        visibleElements.has(target) &&
+        isReadyImage &&
+        isSiteActive() &&
+        settings.blurImages
+      ) {
+        void analyzeStaticElement(target, settings);
       }
     };
 
@@ -191,7 +225,7 @@ export default defineContentScript({
           mutation.type === "attributes" &&
           mutation.target instanceof HTMLElement
         ) {
-          observeNode(mutation.target);
+          handleAttributeMutation(mutation.target);
           continue;
         }
         for (const node of mutation.addedNodes) {

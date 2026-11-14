@@ -37,11 +37,19 @@ function App(): ReactElement {
   useEffect(() => {
     void loadSettings().then(setSettings);
     void fetchActiveHostname().then(setHostname);
-    void browser.runtime
-      .sendMessage<{ type: string }, GazeGuardStats>({ type: "getStats" })
-      .then((res) => {
-        setStats(res);
-      });
+    const refreshStats = (): void => {
+      void browser.runtime
+        .sendMessage<{ type: string }, GazeGuardStats>({ type: "getStats" })
+        .then((res) => {
+          setStats(res);
+        });
+    };
+
+    refreshStats();
+    const intervalId = globalThis.setInterval(refreshStats, 1000);
+    return () => {
+      globalThis.clearInterval(intervalId);
+    };
   }, []);
 
   const updateSettings = (next: GazeGuardSettings): void => {
