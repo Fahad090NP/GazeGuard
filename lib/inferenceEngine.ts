@@ -1,0 +1,279 @@
+// Local WebGL/WASM inference engine combining Human face/gender and NSFWJS models.
+
+import {
+  Human,
+  type Config as HumanConfig,
+  type FaceResult,
+} from "@vladmandic/human";
+
+import { evaluatePrediction } from "./classifier.ts";
+import { INFERENCE_CACHE_LIMIT, MODEL_INPUT_SIZE } from "./constants.ts";
+import { LruCache } from "./lruCache.ts";
+import type {
+  AnalyzeMediaRequest,
+  AnalyzeMediaResponse,
+  DetectedFaceSummary,
+  GazeGuardSettings,
+  NsfwScores,
+  RawPrediction,
+} from "./types.ts";
+
+// Minimal TF.js runtime surface exposed by Human to avoid duplicate bundles
+interface TensorLike {
+  toFloat: () => TensorLike;
+  div: (divisor: number) => TensorLike;
+  expandDims: (axis: number) => TensorLike;
+  data: () => Promise<Float32Array | Int32Array | Uint8Array>;
+  dispose: () => void;
+}
+
+interface GraphModelLike {
+  predict: (input: TensorLike) => TensorLike;
+}
+
+interface TfRuntimeLike {
+  loadGraphModel: (url: string) => Promise<GraphModelLike>;
+  tidy: (fn: () => TensorLike) => TensorLike;
+  dispose: (tensor: TensorLike) => void;
+  browser: {
+    fromPixels: (source: OffscreenCanvas) => TensorLike;
+  };
+}
+
+interface EngineState {
+  human: Human;
+  nsfwModel: GraphModelLike;
+  canvas: OffscreenCanvas;
+  ctx: OffscreenCanvasRenderingContext2D;
+}
+
+const predictionCache = new LruCache<string, RawPrediction>(
+  INFERENCE_CACHE_LIMIT,
+);
+const inFlightRequests = new Map<string, Promise<RawPrediction>>();
+let enginePromise: Promise<EngineState> | undefined;
+
+// Configure Human with only BlazeFace and FaceRes for minimal latency
+function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
+  const modelBasePath = browser.runtime
+    .getURL("/models/human/blazeface.json")
+    .replace(/blazeface\.json$/, "");
+
+  return {
+    backend,
+    modelBasePath,
+    cacheSensitivity: 0,
+    warmup: "none",
+    debug: false,
+    filter: { enabled: false },
+    face: {
+      enabled: true,
+      detector: {
+        enabled: true,
+        modelPath: "blazeface.json",
+        maxDetected: 6,
+        minConfidence: 0.35,
+        iouThreshold: 0.3,
+        return: false,
+      },
+      description: {
+        enabled: true,
+        modelPath: "faceres.json",
+      },
+      mesh: { enabled: false },
+      iris: { enabled: false },
+      emotion: { enabled: false },
+      antispoof: { enabled: false },
+      liveness: { enabled: false },
+    },
+    body: { enabled: false },
+    hand: { enabled: false },
+    object: { enabled: false },
+    gesture: { enabled: false },
+    segmentation: { enabled: false },
+  };
+}
+
+async function createEngine(): Promise<EngineState> {
+  let human = new Human(buildHumanConfig("humangl"));
+  try {
+    await human.load();
+  } catch (error) {
+    console.warn("WebGL backend init failed, falling back to WASM", error);
+    human = new Human(buildHumanConfig("wasm"));
+    await human.load();
+  }
+
+  const tf = human.tf as unknown as TfRuntimeLike;
+  const nsfwModelUrl = browser.runtime.getURL("/models/nsfwjs/model.json");
+  const nsfwModel = await tf.loadGraphModel(nsfwModelUrl);
+
+  const canvas = new OffscreenCanvas(MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error("Failed to acquire 2D context on inference canvas");
+  }
+
+  return { human, nsfwModel, canvas, ctx };
+}
+
+function getEngine(): Promise<EngineState> {
+  enginePromise ??= createEngine().catch((error: unknown) => {
+    enginePromise = undefined;
+    throw error;
+  });
+  return enginePromise;
+}
+
+// Draw bitmap preserving aspect ratio with neutral gray letterboxing
+function drawLetterboxed(
+  bitmap: ImageBitmap,
+  ctx: OffscreenCanvasRenderingContext2D,
+): void {
+  ctx.fillStyle = "#808080";
+  ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+
+  const scale = Math.min(
+    MODEL_INPUT_SIZE / Math.max(1, bitmap.width),
+    MODEL_INPUT_SIZE / Math.max(1, bitmap.height),
+  );
+  const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
+  const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
+  const offsetX = Math.floor((MODEL_INPUT_SIZE - targetWidth) / 2);
+  const offsetY = Math.floor((MODEL_INPUT_SIZE - targetHeight) / 2);
+
+  ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
+}
+
+async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
+  const tf = engine.human.tf as unknown as TfRuntimeLike;
+  const inputTensor = tf.tidy(() => {
+    const pixels = tf.browser.fromPixels(engine.canvas);
+    return pixels.toFloat().div(255).expandDims(0);
+  });
+
+  const outputTensor = engine.nsfwModel.predict(inputTensor);
+  try {
+    const probs = await outputTensor.data();
+    return {
+      drawing: probs[0] ?? 0,
+      hentai: probs[1] ?? 0,
+      neutral: probs[2] ?? 0,
+      porn: probs[3] ?? 0,
+      sexy: probs[4] ?? 0,
+    };
+  } finally {
+    tf.dispose(inputTensor);
+    outputTensor.dispose();
+  }
+}
+
+// Normalize Human face detections into compact policy-ready summaries
+function summarizeFaces(faces: readonly FaceResult[]): DetectedFaceSummary[] {
+  const canvasArea = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
+  return faces.map((face) => {
+    const width = face.box[2];
+    const height = face.box[3];
+    const gender =
+      face.gender === "male" || face.gender === "female"
+        ? face.gender
+        : "unknown";
+    return {
+      confidence: face.faceScore,
+      gender,
+      genderScore: face.genderScore ?? 0,
+      age: face.age ?? 0,
+      boxAreaRatio: Math.max(0, (width * height) / canvasArea),
+    };
+  });
+}
+
+async function decodeMediaBitmap(
+  request: AnalyzeMediaRequest,
+): Promise<ImageBitmap> {
+  const sourceUrl = request.dataUrl ?? request.src;
+  const response = await fetch(sourceUrl);
+  if (!response.ok) {
+    throw new Error(
+      `Media fetch failed with status ${String(response.status)}`,
+    );
+  }
+  const blob = await response.blob();
+  return createImageBitmap(blob);
+}
+
+async function runInference(
+  request: AnalyzeMediaRequest,
+): Promise<RawPrediction> {
+  const engine = await getEngine();
+  const bitmap = await decodeMediaBitmap(request);
+  try {
+    drawLetterboxed(bitmap, engine.ctx);
+  } finally {
+    bitmap.close();
+  }
+
+  const nsfw = await classifyNsfw(engine);
+  const humanResult = await engine.human.detect(engine.canvas);
+  const faces = summarizeFaces(humanResult.face);
+  return { nsfw, faces };
+}
+
+// Analyze a media payload with LRU caching and in-flight deduplication
+export async function analyzeMediaPayload(
+  request: AnalyzeMediaRequest,
+  settings: GazeGuardSettings,
+): Promise<AnalyzeMediaResponse> {
+  const startedAt = performance.now();
+  const cacheable = request.mediaKind !== "video";
+
+  if (cacheable) {
+    const cachedRaw = predictionCache.get(request.key);
+    if (cachedRaw) {
+      return {
+        ok: true,
+        decision: evaluatePrediction(cachedRaw, settings),
+        raw: cachedRaw,
+        cached: true,
+        latencyMs: Math.round(performance.now() - startedAt),
+      };
+    }
+  }
+
+  try {
+    let pending = cacheable ? inFlightRequests.get(request.key) : undefined;
+    if (!pending) {
+      pending = runInference(request).finally(() => {
+        if (cacheable) inFlightRequests.delete(request.key);
+      });
+      if (cacheable) inFlightRequests.set(request.key, pending);
+    }
+
+    const raw = await pending;
+    if (cacheable) {
+      predictionCache.set(request.key, raw);
+    }
+
+    return {
+      ok: true,
+      decision: evaluatePrediction(raw, settings),
+      raw,
+      cached: false,
+      latencyMs: Math.round(performance.now() - startedAt),
+    };
+  } catch (error) {
+    // Return a safe non-blurring fallback on decode or network errors
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      ok: false,
+      decision: { shouldBlur: false, reason: "error", confidence: 0 },
+      cached: false,
+      latencyMs: Math.round(performance.now() - startedAt),
+      error: message,
+    };
+  }
+}
+
+export async function warmUpInferenceEngine(): Promise<void> {
+  await getEngine();
+}

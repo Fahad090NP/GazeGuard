@@ -1,0 +1,39 @@
+// Bounded O(1) LRU cache for storing raw ML predictions by media key.
+
+export class LruCache<K, V> {
+  private readonly maxEntries: number;
+  private readonly store = new Map<K, V>();
+
+  public constructor(maxEntries: number) {
+    this.maxEntries = Math.max(1, maxEntries);
+  }
+
+  public get size(): number {
+    return this.store.size;
+  }
+
+  // Promote accessed entry to most-recently-used position
+  public get(key: K): V | undefined {
+    const value = this.store.get(key);
+    if (value === undefined) return undefined;
+    this.store.delete(key);
+    this.store.set(key, value);
+    return value;
+  }
+
+  public set(key: K, value: V): void {
+    if (this.store.has(key)) {
+      this.store.delete(key);
+    } else if (this.store.size >= this.maxEntries) {
+      const oldestKey = this.store.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.store.delete(oldestKey);
+      }
+    }
+    this.store.set(key, value);
+  }
+
+  public clear(): void {
+    this.store.clear();
+  }
+}
