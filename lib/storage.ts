@@ -222,3 +222,51 @@ export async function loadStats(): Promise<GazeGuardStats> {
 export async function saveStats(stats: GazeGuardStats): Promise<void> {
   await browser.storage.local.set({ [STATS_STORAGE_KEY]: stats });
 }
+
+export type BooleanSettingKey =
+  | "blurFemaleFaces"
+  | "blurMaleFaces"
+  | "blurNsfw"
+  | "blurImages"
+  | "blurVideos"
+  | "blurBackgrounds"
+  | "grayscale"
+  | "blurryStart"
+  | "revealOnHover";
+
+export function getBooleanSetting(
+  settings: GazeGuardSettings,
+  key: BooleanSettingKey,
+): boolean {
+  switch (key) {
+    case "blurFemaleFaces": {
+      return settings.blurFemaleFaces;
+    }
+    case "blurMaleFaces": {
+      return settings.blurMaleFaces;
+    }
+    case "blurNsfw": {
+      return settings.blurNsfw;
+    }
+    case "blurImages": {
+      return settings.blurImages;
+    }
+    case "blurVideos": {
+      return settings.blurVideos;
+    }
+    case "blurBackgrounds": {
+      return settings.blurBackgrounds;
+    }
+
+    // Visual and reveal behavior toggles
+    case "grayscale": {
+      return settings.grayscale;
+    }
+    case "blurryStart": {
+      return settings.blurryStart;
+    }
+    case "revealOnHover": {
+      return settings.revealOnHover;
+    }
+  }
+}

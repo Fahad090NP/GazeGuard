@@ -119,9 +119,9 @@ export default defineConfig(
     },
   },
   {
-    files: ["scripts/**/*.ts"],
+    files: ["scripts/**/*.ts", "tests/**/*.ts"],
     rules: {
-      // CLI scripts exit explicitly, read dynamic paths, and invoke git/bun from PATH
+      // CLI scripts and tests exit explicitly, read fixture paths, and invoke git/bun
       "security/detect-non-literal-fs-filename": "off",
       "sonarjs/no-os-command-from-path": "off",
       "unicorn/no-process-exit": "off",
@@ -139,6 +139,7 @@ export default defineConfig(
       ...html.configs["flat/recommended"].rules,
 
       // Formatting is owned by bun fmt
+      "@html-eslint/attrs-newline": "off",
       "@html-eslint/indent": "off",
       "@html-eslint/no-duplicate-id": "error",
       "@html-eslint/no-extra-spacing-tags": "off",

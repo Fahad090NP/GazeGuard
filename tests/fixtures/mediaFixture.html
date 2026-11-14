@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GazeGuard Media Fixture</title>
+    <style>
+      .hero-banner {
+        width: 480px;
+        height: 240px;
+        background-image: url("https://cdn.example.com/banner.jpg");
+      }
+
+      .icon-sm {
+        width: 24px;
+        height: 24px;
+      }
+
+      .photo-lg {
+        width: 320px;
+        height: 240px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <img
+        src="https://cdn.example.com/logo.svg"
+        class="icon-sm"
+        alt="Brand logo"
+      />
+      <button type="button">
+        <img
+          src="https://cdn.example.com/menu.png"
+          class="icon-sm"
+          alt="Menu"
+        />
+      </button>
+    </header>
+    <main>
+      <img
+        src="https://cdn.example.com/portrait.jpg"
+        class="photo-lg"
+        alt="Portrait fixture"
+      />
+      <img
+        src="https://cdn.example.com/decorative.png"
+        class="photo-lg"
+        aria-hidden="true"
+        alt="Decorative"
+      />
+      <div class="hero-banner" role="img" aria-label="Hero banner"></div>
+      <video width="320" height="180" muted></video>
+      <canvas width="200" height="200"></canvas>
+    </main>
+  </body>
+</html>
