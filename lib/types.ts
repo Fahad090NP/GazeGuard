@@ -1,0 +1,88 @@
+// Core domain types for GazeGuard settings, detection results, and messaging.
+
+export type ProtectionStatus = "active" | "paused";
+
+export type DetectionReason = "nsfw" | "face" | "clean" | "skipped" | "error";
+
+export type DetectionPreset = "balanced" | "strict" | "nsfwOnly" | "custom";
+
+export interface GazeGuardSettings {
+  status: ProtectionStatus;
+  preset: DetectionPreset;
+  blurImages: boolean;
+  blurVideos: boolean;
+  blurBackgrounds: boolean;
+  blurFemaleFaces: boolean;
+  blurMaleFaces: boolean;
+  blurNsfw: boolean;
+  strictness: number;
+  blurRadiusPx: number;
+  grayscale: boolean;
+  blurryStart: boolean;
+  revealOnHover: boolean;
+  hoverDelayMs: number;
+  minMediaSizePx: number;
+  maxVideoFps: number;
+  whitelist: string[];
+}
+
+export interface GazeGuardStats {
+  scanned: number;
+  blurred: number;
+  cacheHits: number;
+  avgLatencyMs: number;
+}
+
+// Raw model output structures before policy evaluation
+export interface NsfwScores {
+  porn: number;
+  hentai: number;
+  sexy: number;
+  neutral: number;
+  drawing: number;
+}
+
+export interface DetectedFaceSummary {
+  confidence: number;
+  gender: "male" | "female" | "unknown";
+  genderScore: number;
+  age: number;
+  boxAreaRatio: number;
+}
+
+export interface RawPrediction {
+  nsfw: NsfwScores;
+  faces: DetectedFaceSummary[];
+}
+
+export interface DetectionDecision {
+  shouldBlur: boolean;
+  reason: DetectionReason;
+  confidence: number;
+}
+
+// IPC payloads exchanged between content, background, and offscreen scripts
+export interface AnalyzeMediaRequest {
+  type: "analyzeMedia";
+  key: string;
+  mediaKind: "image" | "video" | "background";
+  src: string;
+  dataUrl?: string;
+}
+
+export interface AnalyzeMediaResponse {
+  ok: boolean;
+  decision: DetectionDecision;
+  raw?: RawPrediction;
+  cached: boolean;
+  latencyMs: number;
+  error?: string;
+}
+
+export type RuntimeMessage =
+  | AnalyzeMediaRequest
+  | { type: "pingOffscreen" }
+  | { type: "getStats" }
+  | { type: "resetStats" }
+  | { type: "toggleSiteWhitelist"; hostname: string }
+  | { type: "togglePagePause" };

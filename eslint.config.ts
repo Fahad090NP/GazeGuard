@@ -93,7 +93,7 @@ export default defineConfig(
       "import-x/newline-after-import": "error",
       "import-x/no-cycle": "error",
       "import-x/no-duplicates": "error",
-      "import-x/no-unresolved": ["error", { ignore: ["^/"] }],
+      "import-x/no-unresolved": ["error", { ignore: ["^/", "^bun:"] }],
       "max-depth": ["error", 3],
       "max-nested-callbacks": ["error", 3],
       "max-params": ["error", 4],

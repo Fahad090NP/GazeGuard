@@ -1,0 +1,76 @@
+// Centralized constants, defaults, and preset configurations for GazeGuard.
+
+import type {
+  DetectionPreset,
+  GazeGuardSettings,
+  GazeGuardStats,
+} from "./types.ts";
+
+export const SETTINGS_STORAGE_KEY = "gazeguard:settings";
+export const STATS_STORAGE_KEY = "gazeguard:stats";
+
+// Default configuration values for new installations
+export const DEFAULT_SETTINGS: GazeGuardSettings = {
+  status: "active",
+  preset: "balanced",
+  blurImages: true,
+  blurVideos: true,
+  blurBackgrounds: true,
+  blurFemaleFaces: true,
+  blurMaleFaces: false,
+  blurNsfw: true,
+  strictness: 0.55,
+  blurRadiusPx: 22,
+  grayscale: true,
+  blurryStart: false,
+  revealOnHover: true,
+  hoverDelayMs: 650,
+  minMediaSizePx: 40,
+  maxVideoFps: 10,
+  whitelist: [],
+};
+
+export const DEFAULT_STATS: GazeGuardStats = {
+  scanned: 0,
+  blurred: 0,
+  cacheHits: 0,
+  avgLatencyMs: 0,
+};
+
+export const PRESET_OVERRIDES: Record<
+  Exclude<DetectionPreset, "custom">,
+  Partial<GazeGuardSettings>
+> = {
+  balanced: {
+    blurFemaleFaces: true,
+    blurMaleFaces: false,
+    blurNsfw: true,
+    strictness: 0.55,
+    blurryStart: false,
+    minMediaSizePx: 40,
+  },
+  strict: {
+    blurFemaleFaces: true,
+    blurMaleFaces: true,
+    blurNsfw: true,
+    strictness: 0.8,
+    blurryStart: true,
+    minMediaSizePx: 28,
+  },
+  nsfwOnly: {
+    blurFemaleFaces: false,
+    blurMaleFaces: false,
+    blurNsfw: true,
+    strictness: 0.6,
+    blurryStart: false,
+    minMediaSizePx: 48,
+  },
+};
+
+// Inference and caching limits shared across offscreen and content pipelines
+export const MODEL_INPUT_SIZE = 224;
+export const MAX_CAPTURE_DIMENSION = 320;
+export const INFERENCE_CACHE_LIMIT = 2000;
+export const INFERENCE_TIMEOUT_MS = 8000;
+export const VIDEO_POSITIVE_THRESHOLD = 1;
+export const VIDEO_NEGATIVE_THRESHOLD = 3;

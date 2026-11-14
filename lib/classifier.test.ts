@@ -1,0 +1,119 @@
+// Unit tests for NSFW and face classification policy thresholds.
+
+import { describe, expect, it } from "bun:test";
+
+import {
+  evaluateFaces,
+  evaluateNsfw,
+  evaluatePrediction,
+} from "./classifier.ts";
+import { DEFAULT_SETTINGS } from "./constants.ts";
+import type { NsfwScores, RawPrediction } from "./types.ts";
+
+const CLEAN_NSFW: NsfwScores = {
+  porn: 0.01,
+  hentai: 0.01,
+  sexy: 0.03,
+  neutral: 0.9,
+  drawing: 0.05,
+};
+
+describe("evaluateNsfw", () => {
+  it("flags explicit porn or hentai at balanced strictness", () => {
+    const result = evaluateNsfw(
+      { porn: 0.45, hentai: 0.05, sexy: 0.2, neutral: 0.25, drawing: 0.05 },
+      0.55,
+    );
+
+    expect(result.matched).toBe(true);
+  });
+
+  it("avoids false positives on neutral photos with moderate sexy score", () => {
+    const result = evaluateNsfw(
+      { porn: 0.02, hentai: 0.01, sexy: 0.35, neutral: 0.6, drawing: 0.02 },
+      0.55,
+    );
+
+    expect(result.matched).toBe(false);
+  });
+
+  it("avoids false positives on clean illustrations and icons", () => {
+    const result = evaluateNsfw(
+      { porn: 0.01, hentai: 0.02, sexy: 0.15, neutral: 0.12, drawing: 0.7 },
+      0.55,
+    );
+
+    expect(result.matched).toBe(false);
+  });
+});
+
+// Verify face area, confidence, and gender filters
+describe("evaluateFaces", () => {
+  it("ignores tiny noisy detections and low-confidence artifacts", () => {
+    const result = evaluateFaces(
+      [
+        {
+          confidence: 0.85,
+          gender: "female",
+          genderScore: 0.9,
+          age: 25,
+          boxAreaRatio: 0.002,
+        },
+        {
+          confidence: 0.26,
+          gender: "female",
+          genderScore: 0.8,
+          age: 24,
+          boxAreaRatio: 0.2,
+        },
+      ],
+      DEFAULT_SETTINGS,
+    );
+
+    expect(result.matched).toBe(false);
+  });
+
+  // Confirm adult target gender faces pass confidence and area gates
+  it("blurs target gender faces meeting confidence and area thresholds", () => {
+    const result = evaluateFaces(
+      [
+        {
+          confidence: 0.78,
+          gender: "female",
+          genderScore: 0.72,
+          age: 26,
+          boxAreaRatio: 0.15,
+        },
+      ],
+      DEFAULT_SETTINGS,
+    );
+
+    expect(result.matched).toBe(true);
+  });
+});
+
+// Verify instant policy re-evaluation without re-running model inference
+describe("evaluatePrediction", () => {
+  // Confirm toggling blurMaleFaces flips decision immediately
+  it("re-evaluates raw predictions cleanly when settings change", () => {
+    const raw: RawPrediction = {
+      nsfw: CLEAN_NSFW,
+      faces: [
+        {
+          confidence: 0.82,
+          gender: "male",
+          genderScore: 0.88,
+          age: 30,
+          boxAreaRatio: 0.18,
+        },
+      ],
+    };
+
+    // Default disables male face blurring while explicit toggle enables it
+    expect(evaluatePrediction(raw, DEFAULT_SETTINGS).shouldBlur).toBe(false);
+    expect(
+      evaluatePrediction(raw, { ...DEFAULT_SETTINGS, blurMaleFaces: true })
+        .shouldBlur,
+    ).toBe(true);
+  });
+});
