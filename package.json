@@ -12,7 +12,7 @@
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
     "compile": "tsc --noEmit",
-    "postinstall": "wxt prepare",
+    "postinstall": "wxt prepare && bun ./scripts/copyModels.ts",
     "prepare": "husky",
     "lint:eslint": "eslint . --max-warnings 0",
     "lint:stylelint": "stylelint \"**/*.css\"",
