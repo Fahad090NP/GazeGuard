@@ -1,6 +1,8 @@
+// Extension content script entrypoint.
+
 export default defineContentScript({
-  matches: ['*://*.google.com/*'],
+  matches: ["*://*.google.com/*"],
   main() {
-    console.log('Hello content.');
+    console.warn("Hello content.");
   },
 });

@@ -1,0 +1,11 @@
+// Strictest markdownlint configuration for all repository Markdown files.
+{
+  "config": {
+    "default": true,
+    "MD013": false,
+    "MD024": {
+      "siblings_only": true,
+    },
+  },
+  "ignores": ["node_modules/**", ".output/**", ".wxt/**", "tmp/**"],
+}

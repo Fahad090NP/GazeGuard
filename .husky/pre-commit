@@ -1,0 +1,5 @@
+# GUI and non-login shells miss Bun on PATH, add the default install location
+export PATH="$HOME/.bun/bin:$PATH"
+bun fmt --staged --no-script
+bun ./scripts/checkCodeRules.ts --staged
+bun ./scripts/huskyGate.ts commit

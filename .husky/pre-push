@@ -1,0 +1,4 @@
+# Backstop before anything reaches the remote: catches commits made with
+# --no-verify. Full-project lint, typecheck, rules, and format check.
+export PATH="$HOME/.bun/bin:$PATH"
+bun ./scripts/huskyGate.ts push
