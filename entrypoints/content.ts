@@ -1,8 +1,250 @@
-// Extension content script entrypoint.
+// Content script orchestrating viewport-prioritized media scanning and blurring.
+
+import {
+  applyDecision,
+  markPendingBlur,
+  reevaluateTrackedElements,
+  syncBlurStyles,
+  toggleManualReveal,
+} from "@/lib/blurController.ts";
+import {
+  collectMediaElements,
+  extractBackgroundUrl,
+  isDecorativeUiElement,
+  isEligibleDimensions,
+  isSkippableUrl,
+} from "@/lib/domScanner.ts";
+import { buildMediaKey, captureImageDataUrl } from "@/lib/mediaProcessor.ts";
+import {
+  isHostnameWhitelisted,
+  loadSettings,
+  saveSettings,
+} from "@/lib/storage.ts";
+import type {
+  AnalyzeMediaRequest,
+  AnalyzeMediaResponse,
+  GazeGuardSettings,
+} from "@/lib/types.ts";
+import { trackVideoElement } from "@/lib/videoTracker.ts";
+
+// Track element signatures to avoid re-scanning identical media URLs
+const scannedSignatures = new WeakMap<HTMLElement, string>();
+
+async function sendAnalyzeRequest(
+  request: AnalyzeMediaRequest,
+): Promise<AnalyzeMediaResponse> {
+  return browser.runtime.sendMessage<AnalyzeMediaRequest, AnalyzeMediaResponse>(
+    request,
+  );
+}
+
+function getElementSize(element: HTMLElement): {
+  width: number;
+  height: number;
+} {
+  if (element instanceof HTMLImageElement) {
+    return {
+      width: Math.max(element.naturalWidth, element.clientWidth),
+      height: Math.max(element.naturalHeight, element.clientHeight),
+    };
+  }
+  const rect = element.getBoundingClientRect();
+  return { width: rect.width, height: rect.height };
+}
+
+interface StaticPayload {
+  mediaKind: "image" | "background";
+  src: string;
+  dataUrl?: string;
+}
+
+function extractImagePayload(
+  element: HTMLImageElement,
+): StaticPayload | undefined {
+  if (!element.complete) return undefined;
+  const src = element.currentSrc || element.src;
+  if (isSkippableUrl(src)) return undefined;
+  const dataUrl = captureImageDataUrl(
+    element,
+    element.naturalWidth,
+    element.naturalHeight,
+  );
+  return { mediaKind: "image", src, ...(dataUrl ? { dataUrl } : {}) };
+}
+
+// Extract normalized media metadata and optional same-origin pixel capture
+function extractStaticPayload(
+  element: HTMLElement,
+  settings: GazeGuardSettings,
+): StaticPayload | undefined {
+  if (element instanceof HTMLImageElement) {
+    return extractImagePayload(element);
+  }
+  if (element instanceof HTMLCanvasElement) {
+    const dataUrl = captureImageDataUrl(element, element.width, element.height);
+    return dataUrl
+      ? { mediaKind: "image", src: dataUrl.slice(0, 128), dataUrl }
+      : undefined;
+  }
+  if (!settings.blurBackgrounds) return undefined;
+  const bgUrl = extractBackgroundUrl(getComputedStyle(element).backgroundImage);
+  return bgUrl && !isSkippableUrl(bgUrl)
+    ? { mediaKind: "background", src: bgUrl }
+    : undefined;
+}
+
+async function analyzeStaticElement(
+  element: HTMLElement,
+  settings: GazeGuardSettings,
+): Promise<void> {
+  const { width, height } = getElementSize(element);
+  if (!isEligibleDimensions(width, height, settings.minMediaSizePx)) return;
+  if (isDecorativeUiElement(element, width, height)) return;
+
+  const payload = extractStaticPayload(element, settings);
+  if (!payload) return;
+
+  // Cache element signature so repeated layout passes skip duplicate IPC
+  const signature = `${payload.mediaKind}:${payload.src}`;
+  if (scannedSignatures.get(element) === signature) return;
+  scannedSignatures.set(element, signature);
+
+  markPendingBlur(element, settings);
+  const response = await sendAnalyzeRequest({
+    type: "analyzeMedia",
+    key: buildMediaKey(payload.src, element),
+    mediaKind: payload.mediaKind,
+    src: payload.src,
+    ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
+  });
+
+  if (response.ok) {
+    applyDecision(element, response.decision, response.raw);
+  }
+}
 
 export default defineContentScript({
-  matches: ["*://*.google.com/*"],
-  main() {
-    console.warn("Hello content.");
+  matches: ["<all_urls>"],
+  runAt: "document_start",
+  allFrames: true,
+  async main() {
+    let settings = await loadSettings();
+    const hostname = globalThis.location.hostname;
+    const isSiteActive = (): boolean =>
+      settings.status === "active" &&
+      !isHostnameWhitelisted(hostname, settings.whitelist);
+
+    syncBlurStyles(settings);
+
+    const processElement = (element: HTMLElement, visible: boolean): void => {
+      if (!isSiteActive()) return;
+      if (element instanceof HTMLVideoElement) {
+        if (settings.blurVideos) {
+          trackVideoElement({
+            video: element,
+            visible,
+            getSettings: () => settings,
+            isSiteActive,
+            analyze: sendAnalyzeRequest,
+          });
+        }
+        return;
+      }
+      if (visible && settings.blurImages) {
+        void analyzeStaticElement(element, settings);
+      }
+    };
+
+    // Prioritize elements inside or near the viewport before off-screen media
+    const intersectionObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.target instanceof HTMLElement) {
+            processElement(entry.target, entry.isIntersecting);
+          }
+        }
+      },
+      { rootMargin: "300px" },
+    );
+
+    const observeNode = (root: ParentNode): void => {
+      for (const element of collectMediaElements(root)) {
+        intersectionObserver.observe(element);
+        if (element instanceof HTMLImageElement && !element.complete) {
+          element.addEventListener(
+            "load",
+            () => {
+              if (isSiteActive() && settings.blurImages) {
+                void analyzeStaticElement(element, settings);
+              }
+            },
+            { once: true },
+          );
+        }
+      }
+    };
+
+    // Observe added nodes and attribute updates across the page
+    const mutationObserver = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (
+          mutation.type === "attributes" &&
+          mutation.target instanceof HTMLElement
+        ) {
+          observeNode(mutation.target);
+          continue;
+        }
+        for (const node of mutation.addedNodes) {
+          if (node instanceof HTMLElement) {
+            observeNode(node);
+          }
+        }
+      }
+    });
+
+    const startObserving = (): void => {
+      const root = document.documentElement;
+      observeNode(root);
+      mutationObserver.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["src", "srcset", "poster", "style"],
+      });
+    };
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", startObserving, {
+        once: true,
+      });
+    } else {
+      startObserving();
+    }
+
+    // Alt+Click toggles manual reveal on a blurred element; Alt+G pauses/resumes protection
+    document.addEventListener("click", (event) => {
+      if (!event.altKey || !(event.target instanceof HTMLElement)) return;
+      if (toggleManualReveal(event.target)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.altKey && event.key.toLowerCase() === "g") {
+        const nextStatus = settings.status === "paused" ? "active" : "paused";
+        void saveSettings({ ...settings, status: nextStatus });
+      }
+    });
+
+    browser.storage.onChanged.addListener(() => {
+      void loadSettings().then((next) => {
+        settings = next;
+        reevaluateTrackedElements(settings, isSiteActive());
+        if (isSiteActive()) {
+          observeNode(document.documentElement);
+        }
+      });
+    });
   },
 });

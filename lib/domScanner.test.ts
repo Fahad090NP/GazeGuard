@@ -1,0 +1,49 @@
+// Unit tests for DOM media filtering and CSS background URL extraction.
+
+import { describe, expect, it } from "bun:test";
+
+import {
+  extractBackgroundUrl,
+  isEligibleDimensions,
+  isSkippableUrl,
+} from "./domScanner.ts";
+
+describe("extractBackgroundUrl", () => {
+  it("extracts quoted and unquoted CSS background URLs", () => {
+    expect(extractBackgroundUrl('url("https://cdn.test/photo.jpg")')).toBe(
+      "https://cdn.test/photo.jpg",
+    );
+    expect(extractBackgroundUrl("url('https://cdn.test/a.png')")).toBe(
+      "https://cdn.test/a.png",
+    );
+    expect(extractBackgroundUrl("url(https://cdn.test/b.webp)")).toBe(
+      "https://cdn.test/b.webp",
+    );
+  });
+
+  // Ensure gradients and none values do not produce false URLs
+  it("returns undefined for none or linear-gradient backgrounds", () => {
+    expect(extractBackgroundUrl("none")).toBeUndefined();
+    expect(
+      extractBackgroundUrl("linear-gradient(to right, #000, #fff)"),
+    ).toBeUndefined();
+  });
+});
+
+describe("isSkippableUrl", () => {
+  it("skips SVG, ICO, empty, and inline SVG data URLs", () => {
+    expect(isSkippableUrl("")).toBe(true);
+    expect(isSkippableUrl("data:image/svg+xml;utf8,<svg></svg>")).toBe(true);
+    expect(isSkippableUrl("https://site.com/logo.svg?v=2")).toBe(true);
+    expect(isSkippableUrl("https://site.com/favicon.ico")).toBe(true);
+    expect(isSkippableUrl("https://site.com/avatar.jpg")).toBe(false);
+  });
+});
+
+describe("isEligibleDimensions", () => {
+  it("rejects elements smaller than minSizePx", () => {
+    expect(isEligibleDimensions(32, 32, 40)).toBe(false);
+    expect(isEligibleDimensions(120, 24, 40)).toBe(false);
+    expect(isEligibleDimensions(64, 64, 40)).toBe(true);
+  });
+});
