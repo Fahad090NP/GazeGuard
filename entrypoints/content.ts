@@ -173,9 +173,11 @@ function getElementSize(
   height: number;
 } {
   if (element instanceof HTMLImageElement) {
+    const clientWidth = cachedRect ? cachedRect.width : element.clientWidth;
+    const clientHeight = cachedRect ? cachedRect.height : element.clientHeight;
     return {
-      width: Math.max(element.naturalWidth, element.clientWidth),
-      height: Math.max(element.naturalHeight, element.clientHeight),
+      width: Math.max(element.naturalWidth, clientWidth),
+      height: Math.max(element.naturalHeight, clientHeight),
     };
   }
   if (cachedRect) return { width: cachedRect.width, height: cachedRect.height };

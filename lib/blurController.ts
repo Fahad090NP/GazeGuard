@@ -330,13 +330,17 @@ function positionRegionRecord(item: OverlayMeasurement): void {
   }
 }
 
+// Reuse one measurement scratch array to avoid per-frame allocations
+const overlayMeasurements: OverlayMeasurement[] = [];
+
 // Batch all DOM geometry reads before style writes to prevent layout thrashing
 function syncAllOverlays(): void {
   syncRafId = 0;
   if (regionRecords.size === 0) return;
   const viewportWidth = window.innerWidth;
   const viewportHeight = window.innerHeight;
-  const measurements: OverlayMeasurement[] = [];
+  const measurements = overlayMeasurements;
+  measurements.length = 0;
 
   for (const [element, record] of regionRecords) {
     if (!element.isConnected) {
