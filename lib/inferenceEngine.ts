@@ -7,7 +7,11 @@ import {
 } from "@vladmandic/human";
 
 import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
-import { INFERENCE_CACHE_LIMIT, MODEL_INPUT_SIZE } from "./constants.ts";
+import {
+  FACE_INPUT_SIZE,
+  INFERENCE_CACHE_LIMIT,
+  MODEL_INPUT_SIZE,
+} from "./constants.ts";
 import { LruCache } from "./lruCache.ts";
 import type {
   AnalyzeMediaRequest,
@@ -20,9 +24,6 @@ import type {
 
 // Minimal TF.js runtime surface exposed by Human to avoid duplicate bundles
 interface TensorLike {
-  toFloat: () => TensorLike;
-  div: (divisor: number) => TensorLike;
-  expandDims: (axis: number) => TensorLike;
   data: () => Promise<Float32Array | Int32Array | Uint8Array>;
   dispose: () => void;
 }
@@ -37,6 +38,9 @@ interface TfRuntimeLike {
   loadGraphModel: (url: string) => Promise<GraphModelLike>;
   tidy: (fn: () => TensorLike) => TensorLike;
   dispose: (tensor: TensorLike) => void;
+  cast: (tensor: TensorLike, dtype: "float32") => TensorLike;
+  div: (tensor: TensorLike, divisor: number) => TensorLike;
+  expandDims: (tensor: TensorLike, axis: number) => TensorLike;
   browser: {
     fromPixels: (source: HTMLCanvasElement) => TensorLike;
   };
@@ -45,8 +49,10 @@ interface TfRuntimeLike {
 interface EngineState {
   human: Human;
   nsfwModel: GraphModelLike;
-  canvas: HTMLCanvasElement;
-  ctx: CanvasRenderingContext2D;
+  nsfwCanvas: HTMLCanvasElement;
+  nsfwCtx: CanvasRenderingContext2D;
+  faceCanvas: HTMLCanvasElement;
+  faceCtx: CanvasRenderingContext2D;
 }
 
 const predictionCache = new LruCache<string, RawPrediction>(
@@ -97,6 +103,20 @@ function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
   };
 }
 
+function createCanvasContext(size: number): {
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+} {
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error("Failed to acquire 2D context on inference canvas");
+  }
+  return { canvas, ctx };
+}
+
 async function createEngine(): Promise<EngineState> {
   let human = new Human(buildHumanConfig("humangl"));
   try {
@@ -115,25 +135,24 @@ async function createEngine(): Promise<EngineState> {
   const nsfwModelUrl = browser.runtime.getURL("/models/nsfwjs/model.json");
   const nsfwModel = await tf.loadGraphModel(nsfwModelUrl);
 
-  const canvas = document.createElement("canvas");
-  canvas.width = MODEL_INPUT_SIZE;
-  canvas.height = MODEL_INPUT_SIZE;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) {
-    throw new Error("Failed to acquire 2D context on inference canvas");
-  }
+  const { canvas: nsfwCanvas, ctx: nsfwCtx } =
+    createCanvasContext(MODEL_INPUT_SIZE);
+  const { canvas: faceCanvas, ctx: faceCtx } =
+    createCanvasContext(FACE_INPUT_SIZE);
 
   // Compile WebGL shaders once at startup so the first real image is fast
-  ctx.fillStyle = "#808080";
-  ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+  faceCtx.fillStyle = "#808080";
+  faceCtx.fillRect(0, 0, FACE_INPUT_SIZE, FACE_INPUT_SIZE);
+  nsfwCtx.fillStyle = "#808080";
+  nsfwCtx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   const warmupTensor = tf.zeros([1, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3]);
   const warmupOut = nsfwModel.predict(warmupTensor);
   await warmupOut.data();
   tf.dispose(warmupTensor);
   warmupOut.dispose();
-  await human.detect(canvas);
+  await human.detect(faceCanvas);
 
-  return { human, nsfwModel, canvas, ctx };
+  return { human, nsfwModel, nsfwCanvas, nsfwCtx, faceCanvas, faceCtx };
 }
 
 function getEngine(): Promise<EngineState> {
@@ -156,18 +175,19 @@ function enqueueGpuTask<T>(task: () => Promise<T>): Promise<T> {
 function drawLetterboxed(
   bitmap: ImageBitmap,
   ctx: CanvasRenderingContext2D,
+  targetSize: number,
 ): void {
   ctx.fillStyle = "#808080";
-  ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+  ctx.fillRect(0, 0, targetSize, targetSize);
 
   const scale = Math.min(
-    MODEL_INPUT_SIZE / Math.max(1, bitmap.width),
-    MODEL_INPUT_SIZE / Math.max(1, bitmap.height),
+    targetSize / Math.max(1, bitmap.width),
+    targetSize / Math.max(1, bitmap.height),
   );
   const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
   const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
-  const offsetX = Math.floor((MODEL_INPUT_SIZE - targetWidth) / 2);
-  const offsetY = Math.floor((MODEL_INPUT_SIZE - targetHeight) / 2);
+  const offsetX = Math.floor((targetSize - targetWidth) / 2);
+  const offsetY = Math.floor((targetSize - targetHeight) / 2);
 
   ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
 }
@@ -175,8 +195,10 @@ function drawLetterboxed(
 async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   const tf = engine.human.tf as unknown as TfRuntimeLike;
   const inputTensor = tf.tidy(() => {
-    const pixels = tf.browser.fromPixels(engine.canvas);
-    return pixels.toFloat().div(255).expandDims(0);
+    const pixels = tf.browser.fromPixels(engine.nsfwCanvas);
+    const floats = tf.cast(pixels, "float32");
+    const normalized = tf.div(floats, 255);
+    return tf.expandDims(normalized, 0);
   });
 
   const outputTensor = engine.nsfwModel.predict(inputTensor);
@@ -197,7 +219,7 @@ async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
 
 // Normalize Human face detections into compact policy-ready summaries
 function summarizeFaces(faces: readonly FaceResult[]): DetectedFaceSummary[] {
-  const canvasArea = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
+  const canvasArea = FACE_INPUT_SIZE * FACE_INPUT_SIZE;
   return faces.map((face) => {
     const width = face.box[2];
     const height = face.box[3];
@@ -206,7 +228,7 @@ function summarizeFaces(faces: readonly FaceResult[]): DetectedFaceSummary[] {
         ? face.gender
         : "unknown";
     return {
-      confidence: face.faceScore,
+      confidence: Math.max(face.boxScore, face.faceScore, face.score),
       gender,
       genderScore: face.genderScore ?? 0,
       age: face.age ?? 0,
@@ -239,7 +261,14 @@ async function runInference(
 
   return enqueueGpuTask(async () => {
     try {
-      drawLetterboxed(bitmap, engine.ctx);
+      drawLetterboxed(bitmap, engine.faceCtx, FACE_INPUT_SIZE);
+      engine.nsfwCtx.drawImage(
+        engine.faceCanvas,
+        0,
+        0,
+        MODEL_INPUT_SIZE,
+        MODEL_INPUT_SIZE,
+      );
     } finally {
       bitmap.close();
     }
@@ -247,13 +276,14 @@ async function runInference(
     const nsfw = await classifyNsfw(engine);
     const nsfwMatched =
       settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
+    const isPureDrawing = nsfw.drawing >= 0.7 && !nsfwMatched;
     const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
 
-    if (nsfwMatched || !needsFaces) {
+    if (nsfwMatched || isPureDrawing || !needsFaces) {
       return { nsfw, faces: [] };
     }
 
-    const humanResult = await engine.human.detect(engine.canvas);
+    const humanResult = await engine.human.detect(engine.faceCanvas);
     const faces = summarizeFaces(humanResult.face);
     return { nsfw, faces };
   });

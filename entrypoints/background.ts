@@ -84,17 +84,19 @@ async function recordAnalysisStats(
   scheduleStatsFlush();
 }
 
-// Forward media payloads to the offscreen document and record local stats
+// Forward media payloads and current settings to the offscreen document
 async function forwardAnalysis(
   request: AnalyzeMediaRequest,
 ): Promise<AnalyzeMediaResponse> {
   await ensureOffscreenDocument();
+  const settings = await loadSettings();
   const response = await browser.runtime.sendMessage<
     unknown,
     AnalyzeMediaResponse | undefined
   >({
     target: "offscreen",
     payload: request,
+    settings,
   });
 
   if (!response) {
@@ -176,14 +178,18 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
 }
 
 export default defineBackground(() => {
+  void ensureOffscreenDocument();
+
   browser.runtime.onInstalled.addListener(() => {
     registerContextMenus();
     void updateActionBadge();
+    void ensureOffscreenDocument();
   });
 
   browser.runtime.onStartup.addListener(() => {
     registerContextMenus();
     void updateActionBadge();
+    void ensureOffscreenDocument();
   });
 
   // Handle context menu actions for pausing or whitelisting the active site

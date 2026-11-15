@@ -60,7 +60,9 @@ export function evaluateFaces(
   }
 
   const faceThreshold = 0.58 - settings.strictness * 0.25;
-  const genderThreshold = 0.55 - settings.strictness * 0.25;
+
+  // Human reports genderScore as 2 * |p - 0.5|, so 0.17 corresponds to ~58.5% confidence
+  const genderThreshold = Math.max(0.08, 0.3 - settings.strictness * 0.24);
   let bestConfidence = 0;
 
   for (const face of faces) {

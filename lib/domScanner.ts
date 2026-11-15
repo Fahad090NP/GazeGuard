@@ -1,6 +1,40 @@
 // DOM media discovery, CSS background extraction, and false-positive filtering.
 
 const SKIPPABLE_SCHEMES = ["data:image/svg+xml", "about:", "javascript:"];
+const NON_MEDIA_TAGS = new Set([
+  "SCRIPT",
+  "STYLE",
+  "META",
+  "LINK",
+  "HEAD",
+  "TITLE",
+  "NOSCRIPT",
+  "TEMPLATE",
+  "BR",
+  "HR",
+  "SVG",
+  "PATH",
+  "CIRCLE",
+  "RECT",
+  "POLYGON",
+  "G",
+  "DEFS",
+  "INPUT",
+  "TEXTAREA",
+  "SELECT",
+  "OPTION",
+  "BUTTON",
+  "LABEL",
+  "P",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "CODE",
+  "PRE",
+]);
 
 // Extract the first url(...) value from a computed CSS background-image string
 export function extractBackgroundUrl(
@@ -55,23 +89,35 @@ export function isDecorativeUiElement(
   return false;
 }
 
+function hasBackgroundCandidate(el: HTMLElement): boolean {
+  if (el.dataset["ggScanned"] === "skip" || NON_MEDIA_TAGS.has(el.tagName)) {
+    return false;
+  }
+  if (el.style.backgroundImage) {
+    return Boolean(extractBackgroundUrl(el.style.backgroundImage));
+  }
+  if (el.childElementCount > 2 && el.getAttribute("role") !== "img") {
+    return false;
+  }
+  return Boolean(extractBackgroundUrl(getComputedStyle(el).backgroundImage));
+}
+
+function isDirectMediaElement(node: unknown): node is HTMLElement {
+  return (
+    node instanceof HTMLImageElement ||
+    node instanceof HTMLVideoElement ||
+    node instanceof HTMLCanvasElement
+  );
+}
+
 function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
   const elements = root.querySelectorAll("*");
   for (const el of elements) {
     if (
-      el instanceof HTMLImageElement ||
-      el instanceof HTMLVideoElement ||
-      el instanceof HTMLCanvasElement
+      el instanceof HTMLElement &&
+      (isDirectMediaElement(el) || hasBackgroundCandidate(el))
     ) {
       out.push(el);
-    } else if (
-      el instanceof HTMLElement &&
-      el.dataset["ggScanned"] !== "skip"
-    ) {
-      const bg = getComputedStyle(el).backgroundImage;
-      if (extractBackgroundUrl(bg)) {
-        out.push(el);
-      }
     }
     if (el.shadowRoot) {
       collectFromRoot(el.shadowRoot, out);
@@ -83,9 +129,8 @@ function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
 export function collectMediaElements(root: ParentNode): HTMLElement[] {
   const results: HTMLElement[] = [];
   if (
-    root instanceof HTMLImageElement ||
-    root instanceof HTMLVideoElement ||
-    root instanceof HTMLCanvasElement
+    root instanceof HTMLElement &&
+    (isDirectMediaElement(root) || hasBackgroundCandidate(root))
   ) {
     results.push(root);
   }

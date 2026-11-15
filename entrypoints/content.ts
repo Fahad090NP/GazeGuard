@@ -63,6 +63,9 @@ function extractImagePayload(
   element: HTMLImageElement,
 ): StaticPayload | undefined {
   if (!element.complete) return undefined;
+  if (element.naturalWidth < 16 || element.naturalHeight < 16) {
+    return undefined;
+  }
   const src = element.currentSrc || element.src;
   if (isSkippableUrl(src)) return undefined;
   const dataUrl = captureImageDataUrl(
@@ -166,6 +169,7 @@ export default defineContentScript({
     };
 
     const visibleElements = new WeakSet<HTMLElement>();
+    const observedElements = new WeakSet<HTMLElement>();
 
     // Prioritize elements inside or near the viewport before off-screen media
     const intersectionObserver = new IntersectionObserver(
@@ -185,21 +189,19 @@ export default defineContentScript({
 
     const observeNode = (root: ParentNode): void => {
       for (const element of collectMediaElements(root)) {
+        if (observedElements.has(element)) continue;
+        observedElements.add(element);
         intersectionObserver.observe(element);
-        if (element instanceof HTMLImageElement && !element.complete) {
-          element.addEventListener(
-            "load",
-            () => {
-              if (
-                visibleElements.has(element) &&
-                isSiteActive() &&
-                settings.blurImages
-              ) {
-                void analyzeStaticElement(element, settings);
-              }
-            },
-            { once: true },
-          );
+        if (element instanceof HTMLImageElement) {
+          element.addEventListener("load", () => {
+            if (
+              visibleElements.has(element) &&
+              isSiteActive() &&
+              settings.blurImages
+            ) {
+              void analyzeStaticElement(element, settings);
+            }
+          });
         }
       }
     };
