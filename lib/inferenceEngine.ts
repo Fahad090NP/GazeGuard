@@ -564,6 +564,25 @@ async function summarizeFacesAndBodies(
   return summaries;
 }
 
+interface NativeBase64 {
+  fromBase64?: (value: string) => Uint8Array<ArrayBuffer>;
+}
+
+function decodeBase64(source: string): Uint8Array<ArrayBuffer> {
+  const nativeFromBase64 = (Uint8Array as unknown as NativeBase64).fromBase64;
+  if (nativeFromBase64) {
+    return nativeFromBase64.call(Uint8Array, source);
+  }
+
+  const binary = atob(source);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    const code = binary.codePointAt(i) ?? 0;
+    bytes[i + 0] = code;
+  }
+  return bytes;
+}
+
 // Decode data URLs directly via atob+Blob to skip Fetch IPC, falling back to fetch for remote URLs
 export async function decodeMediaBitmap(
   request: AnalyzeMediaRequest,
@@ -575,12 +594,7 @@ export async function decodeMediaBitmap(
       const header = sourceUrl.slice(5, commaIdx);
       const rawMime = header.split(";")[0];
       const mimeType = rawMime && rawMime.length > 0 ? rawMime : "image/jpeg";
-      const binary = atob(sourceUrl.slice(commaIdx + 1));
-      const bytes = new Uint8Array(binary.length);
-      const view = new DataView(bytes.buffer);
-      for (let i = 0; i < binary.length; i += 1) {
-        view.setUint8(i, binary.codePointAt(i) ?? 0);
-      }
+      const bytes = decodeBase64(sourceUrl.slice(commaIdx + 1));
       return createImageBitmap(new Blob([bytes], { type: mimeType }));
     }
   }
