@@ -24,6 +24,7 @@ export function ensureOrtWasmEnv(): void {
   ort.env.wasm.wasmPaths = modelUrl.replace(/models\/genderage\.onnx$/, "ort/");
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
+  ort.env.logLevel = "error";
 }
 
 function getCropSurface(): CanvasRenderingContext2D {
@@ -75,6 +76,7 @@ export function createOrtSession(
     return ort.InferenceSession.create(modelUrl, {
       executionProviders: useWebGpu ? ["webgpu", "wasm"] : ["wasm"],
       graphOptimizationLevel: "all",
+      logSeverityLevel: 3,
     });
   });
   ortCreateQueue = task.catch(() => false);

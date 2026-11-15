@@ -68,11 +68,11 @@ export const predictionCache = new LruCache<string, RawPrediction>(
 const inFlightRequests = new Map<string, Promise<RawPrediction>>();
 let enginePromise: Promise<EngineState> | undefined;
 
-// Configure Human with only BlazeFace and FaceRes for minimal latency
+// Configure Human with only TF.js backend initialization and all built-in detectors disabled
 function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
   const modelBasePath = browser.runtime
-    .getURL("/models/human/blazeface.json")
-    .replace(/blazeface\.json$/, "");
+    .getURL("/offscreen.html")
+    .replace(/offscreen\.html$/, "models/");
 
   return {
     backend,

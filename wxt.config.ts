@@ -2,9 +2,26 @@
 
 import { defineConfig } from "wxt";
 
-// See https://wxt.dev/api/reference/wxt/interfaces/inlineconfig.html
+// Strip duplicate Vite-emitted ORT WASM assets since /ort/ serves asyncify
 export default defineConfig({
   modules: ["@wxt-dev/module-react"],
+  vite: () => ({
+    plugins: [
+      {
+        name: "skip-duplicate-ort-wasm",
+        generateBundle(_, bundle) {
+          for (const key of Object.keys(bundle)) {
+            if (
+              key.includes("ort-wasm-simd-threaded") &&
+              key.endsWith(".wasm")
+            ) {
+              Reflect.deleteProperty(bundle, key);
+            }
+          }
+        },
+      },
+    ],
+  }),
   manifest: {
     name: "GazeGuard",
     description:
