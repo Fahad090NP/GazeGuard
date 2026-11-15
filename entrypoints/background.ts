@@ -1,6 +1,6 @@
 // Background service worker managing offscreen inference, stats, and menus.
 
-import { DEFAULT_STATS } from "@/lib/constants.ts";
+import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   isHostnameWhitelisted,
   loadSettings,
@@ -295,8 +295,11 @@ export default defineBackground(() => {
     void updateActionBadge(tabId);
   });
 
-  browser.storage.onChanged.addListener((_changes, areaName) => {
-    if (areaName === "sync") cachedSettings = undefined;
+  browser.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
+      return;
+    }
+    cachedSettings = undefined;
     void updateActionBadge();
   });
 

@@ -10,7 +10,7 @@ import {
   syncBlurStyles,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
-import { MAX_BATCH_SIZE } from "@/lib/constants.ts";
+import { MAX_BATCH_SIZE, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   collectMediaElements,
   extractBackgroundUrl,
@@ -476,18 +476,23 @@ export default defineContentScript({
       }
     });
 
-    // Clear page-local cache and re-evaluate tracked media when settings change
-    browser.storage.onChanged.addListener(() => {
+    // Coalesce slider drags into one settings reload instead of a full re-scan per tick
+    let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;
+    browser.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
+        return;
+      }
       pageResponseCache.clear();
-      void loadSettings().then((next) => {
-        // Re-apply updated settings and resume DOM observation if active
-        settings = next;
-        siteWhitelisted = isHostnameWhitelisted(hostname, next.whitelist);
-        reevaluateTrackedElements(settings, isSiteActive());
-        if (isSiteActive()) {
-          observeNode(document.documentElement);
-        }
-      });
+      if (settingsReloadTimer !== undefined) return;
+      settingsReloadTimer = setTimeout(() => {
+        settingsReloadTimer = undefined;
+        void loadSettings().then((next) => {
+          // Re-apply updated settings to already tracked media without re-running ML
+          settings = next;
+          siteWhitelisted = isHostnameWhitelisted(hostname, next.whitelist);
+          reevaluateTrackedElements(settings, isSiteActive());
+        });
+      }, 120);
     });
   },
 });
