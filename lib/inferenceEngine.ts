@@ -1,19 +1,21 @@
-// Local WebGL/WASM inference engine combining Human face/gender and NSFWJS models.
+// Local WebGL/WASM inference engine combining SCRFD face, YOLOv8n body, InsightFace gender/age, and NSFWJS.
 
-import {
-  Human,
-  type Config as HumanConfig,
-  type FaceResult,
-} from "@vladmandic/human";
+import { Human, type Config as HumanConfig } from "@vladmandic/human";
 
 import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
+import { INFERENCE_CACHE_LIMIT, MODEL_INPUT_SIZE } from "./constants.ts";
 import {
-  FACE_INPUT_SIZE,
-  INFERENCE_CACHE_LIMIT,
-  MODEL_INPUT_SIZE,
-} from "./constants.ts";
+  detectFacesScrfd,
+  getFaceDetectorSession,
+  type ScrfdFaceDetection,
+} from "./faceDetector.ts";
 import { classifyFaceGenderAge, getGenderSession } from "./genderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
+import {
+  detectPersonsYolo,
+  getPersonDetectorSession,
+  type PersonDetection,
+} from "./personDetector.ts";
 import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
@@ -53,8 +55,6 @@ interface EngineState {
   nsfwModel: GraphModelLike;
   nsfwCanvas: HTMLCanvasElement;
   nsfwCtx: CanvasRenderingContext2D;
-  faceCanvas: HTMLCanvasElement;
-  faceCtx: CanvasRenderingContext2D;
 }
 
 const predictionCache = new LruCache<string, RawPrediction>(
@@ -77,26 +77,7 @@ function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
     warmup: "none",
     debug: false,
     filter: { enabled: false },
-    face: {
-      enabled: true,
-      detector: {
-        enabled: true,
-        modelPath: "blazeface.json",
-        maxDetected: 8,
-        minConfidence: 0.25,
-        iouThreshold: 0.3,
-        rotation: false,
-        return: false,
-      },
-      description: {
-        enabled: false,
-      },
-      mesh: { enabled: false },
-      iris: { enabled: false },
-      emotion: { enabled: false },
-      antispoof: { enabled: false },
-      liveness: { enabled: false },
-    },
+    face: { enabled: false },
     body: { enabled: false },
     hand: { enabled: false },
     object: { enabled: false },
@@ -137,17 +118,15 @@ async function createEngine(): Promise<EngineState> {
   const nsfwModelUrl = browser.runtime.getURL("/models/nsfwjs/model.json");
   const [nsfwModel] = await Promise.all([
     tf.loadGraphModel(nsfwModelUrl),
+    getFaceDetectorSession(),
+    getPersonDetectorSession(),
     getGenderSession(),
   ]);
 
   const { canvas: nsfwCanvas, ctx: nsfwCtx } =
     createCanvasContext(MODEL_INPUT_SIZE);
-  const { canvas: faceCanvas, ctx: faceCtx } =
-    createCanvasContext(FACE_INPUT_SIZE);
 
   // Compile WebGL shaders once at startup so the first real image is fast
-  faceCtx.fillStyle = "#808080";
-  faceCtx.fillRect(0, 0, FACE_INPUT_SIZE, FACE_INPUT_SIZE);
   nsfwCtx.fillStyle = "#808080";
   nsfwCtx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   const warmupTensor = tf.zeros([1, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3]);
@@ -155,9 +134,8 @@ async function createEngine(): Promise<EngineState> {
   await warmupOut.data();
   tf.dispose(warmupTensor);
   warmupOut.dispose();
-  await human.detect(faceCanvas);
 
-  return { human, nsfwModel, nsfwCanvas, nsfwCtx, faceCanvas, faceCtx };
+  return { human, nsfwModel, nsfwCanvas, nsfwCtx };
 }
 
 function getEngine(): Promise<EngineState> {
@@ -209,27 +187,110 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-function toNormalizedFaceBox(
+function toRawNormalizedBox(
   box: readonly [number, number, number, number],
   layout: LetterboxLayout,
 ): NormalizedBox {
-  const rawX = (box[0] - layout.offsetX) / layout.targetWidth;
-  const rawY = (box[1] - layout.offsetY) / layout.targetHeight;
-  const rawW = box[2] / layout.targetWidth;
-  const rawH = box[3] / layout.targetHeight;
-
-  // Pad face box to cover hair, ears, and neck without blurring the whole image
-  const x = clamp01(rawX - rawW * 0.25);
-  const y = clamp01(rawY - rawH * 0.3);
-  const right = clamp01(rawX + rawW * 1.25);
-  const bottom = clamp01(rawY + rawH * 1.35);
-
+  const x = clamp01((box[0] - layout.offsetX) / layout.targetWidth);
+  const y = clamp01((box[1] - layout.offsetY) / layout.targetHeight);
+  const right = clamp01(
+    (box[0] + box[2] - layout.offsetX) / layout.targetWidth,
+  );
+  const bottom = clamp01(
+    (box[1] + box[3] - layout.offsetY) / layout.targetHeight,
+  );
   return {
     x,
     y,
-    width: Math.max(0.02, right - x),
-    height: Math.max(0.02, bottom - y),
+    width: Math.max(0.01, right - x),
+    height: Math.max(0.01, bottom - y),
   };
+}
+
+// Expand unmatched face box downward and outward to cover torso and shoulders
+function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
+  const x = clamp01(face.x - face.width * 0.85);
+  const y = clamp01(face.y - face.height * 0.35);
+  const right = clamp01(face.x + face.width * 1.85);
+  const bottom = clamp01(face.y + face.height * 6.5);
+  return {
+    x,
+    y,
+    width: Math.max(0.04, right - x),
+    height: Math.max(0.06, bottom - y),
+  };
+}
+
+function findMatchingPersonIndex(
+  face: NormalizedBox,
+  persons: readonly PersonDetection[],
+): number {
+  const fcx = face.x + face.width / 2;
+  const fcy = face.y + face.height / 2;
+  let bestIdx = -1;
+  let bestScore = 0;
+
+  for (const [idx, person] of persons.entries()) {
+    const p = person.box;
+    const padX = p.width * 0.08;
+    const padY = p.height * 0.08;
+    const contains =
+      fcx >= p.x - padX &&
+      fcx <= p.x + p.width + padX &&
+      fcy >= p.y - padY &&
+      fcy <= p.y + p.height * 0.55;
+    if (!contains) continue;
+
+    // Prefer tightest containing person box near the upper body
+    const areaScore = 1 / Math.max(0.01, p.width * p.height);
+    if (areaScore > bestScore) {
+      bestScore = areaScore;
+      bestIdx = idx;
+    }
+  }
+  return bestIdx;
+}
+
+interface SummarizeInput {
+  scrfdFaces: readonly ScrfdFaceDetection[];
+  scrfdCanvas: HTMLCanvasElement;
+  layout: LetterboxLayout;
+  persons: readonly PersonDetection[];
+  nsfw: NsfwScores;
+  settings: GazeGuardSettings;
+}
+
+// Merge two normalized boxes so hair and head never peek above a person box
+function unionBoxes(a: NormalizedBox, b: NormalizedBox): NormalizedBox {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  const right = Math.max(a.x + a.width, b.x + b.width);
+  const bottom = Math.max(a.y + a.height, b.y + b.height);
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+function addUnclaimedPersons(
+  input: Pick<SummarizeInput, "persons" | "nsfw" | "settings">,
+  claimed: Set<number>,
+  summaries: DetectedFaceSummary[],
+): void {
+  const allowHeadless =
+    input.settings.strictness >= 0.75 ||
+    (input.settings.blurFemaleFaces && input.settings.blurMaleFaces) ||
+    input.nsfw.sexy + input.nsfw.porn + input.nsfw.hentai >= 0.2;
+  if (!allowHeadless) return;
+
+  for (const [idx, person] of input.persons.entries()) {
+    if (claimed.has(idx)) continue;
+    summaries.push({
+      confidence: person.confidence,
+      gender: input.settings.blurFemaleFaces ? "female" : "male",
+      genderScore: 0.6,
+      age: 25,
+      boxAreaRatio: person.box.width * person.box.height,
+      box: person.box,
+    });
+  }
 }
 
 async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
@@ -257,46 +318,58 @@ async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   }
 }
 
-// Normalize Human face detections and run InsightFace gender/age when needed
-async function summarizeFaces(
-  faces: readonly FaceResult[],
-  faceCanvas: HTMLCanvasElement,
-  layout: LetterboxLayout,
-  needsGender: boolean,
+// Combine SCRFD face boxes, 5-point aligned gender/age, and YOLOv8n full-body regions
+async function summarizeFacesAndBodies(
+  input: SummarizeInput,
 ): Promise<DetectedFaceSummary[]> {
-  const canvasArea = FACE_INPUT_SIZE * FACE_INPUT_SIZE;
+  const needsGender =
+    input.settings.blurFemaleFaces !== input.settings.blurMaleFaces;
+  const claimedPersons = new Set<number>();
   const summaries: DetectedFaceSummary[] = [];
 
-  for (const face of faces) {
-    const confidence = Math.max(face.boxScore, face.faceScore, face.score);
-    const width = face.box[2];
-    const height = face.box[3];
-    const boxAreaRatio = Math.max(0, (width * height) / canvasArea);
-    const box = toNormalizedFaceBox(face.box, layout);
+  for (const face of input.scrfdFaces) {
+    const rawFaceBox = toRawNormalizedBox(face.box, input.layout);
+    const boxAreaRatio = rawFaceBox.width * rawFaceBox.height;
+    const personIdx = findMatchingPersonIndex(rawFaceBox, input.persons);
+    const matchedPerson =
+      personIdx >= 0 ? input.persons.at(personIdx) : undefined;
+    if (personIdx >= 0) {
+      claimedPersons.add(personIdx);
+    }
+    const paddedFace: NormalizedBox = {
+      x: clamp01(rawFaceBox.x - rawFaceBox.width * 0.25),
+      y: clamp01(rawFaceBox.y - rawFaceBox.height * 0.55),
+      width: Math.min(1, rawFaceBox.width * 1.5),
+      height: Math.min(1, rawFaceBox.height * 1.8),
+    };
+    const bodyBox = matchedPerson
+      ? unionBoxes(matchedPerson.box, paddedFace)
+      : expandFaceToBodyBox(rawFaceBox);
 
     if (!needsGender) {
       summaries.push({
-        confidence,
+        confidence: face.confidence,
         gender: "unknown",
         genderScore: 0,
         age: 0,
         boxAreaRatio,
-        box,
+        box: bodyBox,
       });
       continue;
     }
 
-    const prediction = await classifyFaceGenderAge(faceCanvas, face.box);
+    const prediction = await classifyFaceGenderAge(input.scrfdCanvas, face.box);
     summaries.push({
-      confidence,
+      confidence: face.confidence,
       gender: prediction.gender,
       genderScore: prediction.genderScore,
       age: prediction.age,
       boxAreaRatio,
-      box,
+      box: bodyBox,
     });
   }
 
+  addUnclaimedPersons(input, claimedPersons, summaries);
   return summaries;
 }
 
@@ -323,40 +396,34 @@ async function runInference(
   const bitmap = await decodeMediaBitmap(request);
 
   return enqueueGpuTask(async () => {
-    let layout: LetterboxLayout;
     try {
-      layout = drawLetterboxed(bitmap, engine.faceCtx, FACE_INPUT_SIZE);
-      engine.nsfwCtx.drawImage(
-        engine.faceCanvas,
-        0,
-        0,
-        MODEL_INPUT_SIZE,
-        MODEL_INPUT_SIZE,
-      );
+      drawLetterboxed(bitmap, engine.nsfwCtx, MODEL_INPUT_SIZE);
+      const nsfw = await classifyNsfw(engine);
+      const nsfwMatched =
+        settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
+      const isPureDrawing = nsfw.drawing >= 0.7 && !nsfwMatched;
+      const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
+
+      if (nsfwMatched || isPureDrawing || !needsFaces) {
+        return { nsfw, faces: [] };
+      }
+
+      const [scrfdResult, persons] = await Promise.all([
+        detectFacesScrfd(bitmap),
+        detectPersonsYolo(bitmap),
+      ]);
+      const faces = await summarizeFacesAndBodies({
+        scrfdFaces: scrfdResult.faces,
+        scrfdCanvas: scrfdResult.canvas,
+        layout: scrfdResult.layout,
+        persons,
+        nsfw,
+        settings,
+      });
+      return { nsfw, faces };
     } finally {
       bitmap.close();
     }
-
-    const nsfw = await classifyNsfw(engine);
-    const nsfwMatched =
-      settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
-    const isPureDrawing = nsfw.drawing >= 0.7 && !nsfwMatched;
-    const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
-
-    if (nsfwMatched || isPureDrawing || !needsFaces) {
-      return { nsfw, faces: [] };
-    }
-
-    // Skip gender/age ONNX model when both genders are blurred
-    const needsGender = settings.blurFemaleFaces !== settings.blurMaleFaces;
-    const humanResult = await engine.human.detect(engine.faceCanvas);
-    const faces = await summarizeFaces(
-      humanResult.face,
-      engine.faceCanvas,
-      layout,
-      needsGender,
-    );
-    return { nsfw, faces };
   });
 }
 

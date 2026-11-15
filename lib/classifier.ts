@@ -42,7 +42,7 @@ function isAmbiguousFemaleFallback(
   settings: GazeGuardSettings,
 ): boolean {
   if (
-    settings.strictness < 0.75 ||
+    settings.strictness < 0.5 ||
     !settings.blurFemaleFaces ||
     settings.blurMaleFaces ||
     face.confidence < 0.5
@@ -50,8 +50,13 @@ function isAmbiguousFemaleFallback(
     return false;
   }
 
-  // Counter gender-model bias on older or darker-skinned faces at high strictness
-  const ambiguousLimit = settings.strictness >= 0.85 ? 0.18 : 0.12;
+  // Blur near-50/50 borderline detections in balanced mode and wider ambiguity at high strictness
+  let ambiguousLimit = 0.08;
+  if (settings.strictness >= 0.85) {
+    ambiguousLimit = 0.18;
+  } else if (settings.strictness >= 0.75) {
+    ambiguousLimit = 0.12;
+  }
   return face.gender === "unknown" || face.genderScore < ambiguousLimit;
 }
 
