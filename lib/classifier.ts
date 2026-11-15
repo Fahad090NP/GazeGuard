@@ -99,7 +99,7 @@ export function evaluateFaces(
     return { matched: false, confidence: 0, regions: [] };
   }
 
-  const minAreaRatio = Math.max(0.0008, 0.0045 - settings.strictness * 0.0037);
+  const minAreaRatio = Math.max(0.0003, 0.0018 - settings.strictness * 0.0018);
   const faceThreshold = Math.max(0.22, 0.52 - settings.strictness * 0.3);
 
   // Calibrated to 2 * |p - 0.5| from InsightFace genderage.onnx

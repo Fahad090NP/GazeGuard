@@ -57,7 +57,7 @@ describe("evaluateFaces", () => {
           gender: "female",
           genderScore: 0.9,
           age: 25,
-          boxAreaRatio: 0.002,
+          boxAreaRatio: 0.0002,
         },
         {
           confidence: 0.26,

@@ -7,7 +7,7 @@ import { ensureOrtWasmEnv } from "./genderClassifier.ts";
 const SCRFD_INPUT_SIZE = 384;
 const SCRFD_SCORE_THRESHOLD = 0.3;
 const SCRFD_NMS_IOU_THRESHOLD = 0.4;
-const SCRFD_MAX_FACES = 12;
+const SCRFD_MAX_FACES = 24;
 const STRIDES = [8, 16, 32] as const;
 
 export interface ScrfdFaceDetection {

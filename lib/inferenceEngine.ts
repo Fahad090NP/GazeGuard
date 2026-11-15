@@ -9,6 +9,7 @@ import {
   getFaceDetectorSession,
   type ScrfdFaceDetection,
 } from "./faceDetector.ts";
+import { verifyFemaleWithFairFace } from "./fairfaceVerifier.ts";
 import { classifyFaceGenderAge, getGenderSession } from "./genderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
 import {
@@ -318,6 +319,33 @@ async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   }
 }
 
+// Run fast genderage first, then verify non-female hits with FairFace 5-point alignment
+async function resolveFaceDemographics(
+  scrfdCanvas: HTMLCanvasElement,
+  face: ScrfdFaceDetection,
+  settings: GazeGuardSettings,
+): Promise<{
+  gender: "female" | "male" | "unknown";
+  genderScore: number;
+  age: number;
+}> {
+  const prediction = await classifyFaceGenderAge(scrfdCanvas, face.box);
+  if (
+    settings.blurFemaleFaces &&
+    !settings.blurMaleFaces &&
+    prediction.gender !== "female"
+  ) {
+    const isFemale = await verifyFemaleWithFairFace(
+      scrfdCanvas,
+      face.keypoints,
+    );
+    if (isFemale) {
+      return { ...prediction, gender: "female", genderScore: 0.78 };
+    }
+  }
+  return prediction;
+}
+
 // Combine SCRFD face boxes, 5-point aligned gender/age, and YOLOv8n full-body regions
 async function summarizeFacesAndBodies(
   input: SummarizeInput,
@@ -358,7 +386,12 @@ async function summarizeFacesAndBodies(
       continue;
     }
 
-    const prediction = await classifyFaceGenderAge(input.scrfdCanvas, face.box);
+    // Run fast genderage first and escalate non-female hits to FairFace
+    const prediction = await resolveFaceDemographics(
+      input.scrfdCanvas,
+      face,
+      input.settings,
+    );
     summaries.push({
       confidence: face.confidence,
       gender: prediction.gender,
@@ -427,6 +460,15 @@ async function runInference(
   });
 }
 
+let inferenceLock: Promise<unknown> = Promise.resolve();
+
+// Serialize ML inference so shared SCRFD/YOLO/gender canvases never overlap across requests
+function serializeInference<T>(task: () => Promise<T>): Promise<T> {
+  const result = inferenceLock.then(task);
+  inferenceLock = result.catch(() => false);
+  return result;
+}
+
 // Analyze a media payload with LRU caching and in-flight deduplication
 export async function analyzeMediaPayload(
   request: AnalyzeMediaRequest,
@@ -451,7 +493,9 @@ export async function analyzeMediaPayload(
   try {
     let pending = cacheable ? inFlightRequests.get(request.key) : undefined;
     if (!pending) {
-      pending = runInference(request, settings).finally(() => {
+      pending = serializeInference(() =>
+        runInference(request, settings),
+      ).finally(() => {
         if (cacheable) inFlightRequests.delete(request.key);
       });
       if (cacheable) inFlightRequests.set(request.key, pending);
