@@ -1,5 +1,6 @@
 // DOM media discovery, CSS background extraction, and false-positive filtering.
 
+// Non-rendering and inline text tags never host meaningful background media
 const NON_MEDIA_TAGS = new Set([
   "SCRIPT",
   "STYLE",
@@ -33,6 +34,22 @@ const NON_MEDIA_TAGS = new Set([
   "H6",
   "CODE",
   "PRE",
+  "SPAN",
+  "STRONG",
+  "EM",
+  "B",
+  "I",
+  "SMALL",
+  "CITE",
+  "ABBR",
+  "TIME",
+  "MARK",
+  "SUB",
+  "SUP",
+  "Q",
+  "KBD",
+  "SAMP",
+  "VAR",
 ]);
 
 const URL_START_TOKEN = "url(";
@@ -68,11 +85,13 @@ function findVisibleStart(value: string): number {
 }
 
 function hasSkippableScheme(value: string, start: number): boolean {
-  return (
-    matchesAsciiPrefix(value, start, SVG_DATA_SCHEME) ||
-    matchesAsciiPrefix(value, start, ABOUT_SCHEME) ||
-    matchesAsciiPrefix(value, start, JAVASCRIPT_SCHEME)
-  );
+  if (matchesAsciiPrefix(value, start, SVG_DATA_SCHEME)) return true;
+  if (matchesAsciiPrefix(value, start, ABOUT_SCHEME)) return true;
+  return matchesAsciiPrefix(value, start, JAVASCRIPT_SCHEME);
+}
+
+function isDataScheme(value: string, start: number): boolean {
+  return matchesAsciiPrefix(value, start, "data:");
 }
 
 // Locate where the query string or hash begins so extension checks stay in place
@@ -113,7 +132,11 @@ function hasSkippableExtension(value: string, start: number): boolean {
 export function isSkippableUrl(url: string): boolean {
   const start = findVisibleStart(url);
   if (start >= url.length) return true;
-  return hasSkippableScheme(url, start) || hasSkippableExtension(url, start);
+  if (hasSkippableScheme(url, start)) return true;
+
+  // Any other data: URL is already-decoded pixel or SVG-free binary content
+  if (isDataScheme(url, start)) return false;
+  return hasSkippableExtension(url, start);
 }
 
 // Extract the first url(...) value from a computed CSS background-image string
@@ -167,28 +190,34 @@ export function isDecorativeUiElement(
   return false;
 }
 
-// Cheap prefilter that defers getComputedStyle reads until an element is visible
-function isPotentialMediaElement(el: HTMLElement): boolean {
+function isDirectMediaElement(node: unknown): node is HTMLElement {
+  return (
+    node instanceof HTMLImageElement ||
+    node instanceof HTMLVideoElement ||
+    node instanceof HTMLCanvasElement
+  );
+}
+
+// Reject tags and containers that cannot host a meaningful background image
+function hasBackgroundCandidate(el: HTMLElement): boolean {
   if (NON_MEDIA_TAGS.has(el.tagName)) return false;
-  if (
-    el instanceof HTMLImageElement ||
-    el instanceof HTMLVideoElement ||
-    el instanceof HTMLCanvasElement
-  ) {
-    return true;
-  }
   if (el.getAttribute("aria-hidden") === "true") return false;
-  if (el.style.backgroundImage) return true;
-  if (el.getAttribute("role") !== "img" && el.childElementCount > 2) {
+  if (el.style.backgroundImage) {
+    return Boolean(extractBackgroundUrl(el.style.backgroundImage));
+  }
+  if (el.childElementCount > 2 && el.getAttribute("role") !== "img") {
     return false;
   }
-  return true;
+  return Boolean(extractBackgroundUrl(getComputedStyle(el).backgroundImage));
 }
 
 function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
   const elements = root.querySelectorAll("*");
   for (const el of elements) {
-    if (el instanceof HTMLElement && isPotentialMediaElement(el)) {
+    if (
+      el instanceof HTMLElement &&
+      (isDirectMediaElement(el) || hasBackgroundCandidate(el))
+    ) {
       out.push(el);
     }
     if (el.shadowRoot) {
@@ -197,10 +226,13 @@ function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
   }
 }
 
-// Collect candidate media elements across document and open Shadow DOM roots
+// Collect all candidate media elements across document and open Shadow DOM roots
 export function collectMediaElements(root: ParentNode): HTMLElement[] {
   const results: HTMLElement[] = [];
-  if (root instanceof HTMLElement && isPotentialMediaElement(root)) {
+  if (
+    root instanceof HTMLElement &&
+    (isDirectMediaElement(root) || hasBackgroundCandidate(root))
+  ) {
     results.push(root);
   }
   collectFromRoot(root, results);

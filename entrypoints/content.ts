@@ -48,34 +48,41 @@ interface QueuedAnalysis {
   isVisible: () => boolean;
 }
 
-let analysisQueue: QueuedAnalysis[] = [];
+const analysisQueue: QueuedAnalysis[] = [];
 let activeAnalyses = 0;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
 // Partition the queue once, preferring visible items without repeated splices
 function takeVisibleBatch(): QueuedAnalysis[] {
   const batch: QueuedAnalysis[] = [];
-  const deferred: QueuedAnalysis[] = [];
-  for (const item of analysisQueue) {
-    if (batch.length < MAX_BATCH_SIZE && item.isVisible()) {
+  const queue = analysisQueue;
+  let write = 0;
+  let read = 0;
+
+  for (; read < queue.length && batch.length < MAX_BATCH_SIZE; read += 1) {
+    // eslint-disable-next-line security/detect-object-injection -- read is bounded by queue.length
+    const item = queue[read];
+    if (!item) break;
+    if (item.isVisible()) {
       batch.push(item);
     } else {
-      deferred.push(item);
+      // eslint-disable-next-line security/detect-object-injection -- write never exceeds read
+      queue[write] = item;
+      write += 1;
     }
   }
 
-  // Fill any remaining slots with scrolled-past items in their original order
-  let remaining = MAX_BATCH_SIZE - batch.length;
-  const leftovers: QueuedAnalysis[] = [];
-  for (const item of deferred) {
-    if (remaining > 0) {
-      batch.push(item);
-      remaining -= 1;
-    } else {
-      leftovers.push(item);
-    }
+  // Reclaim the unconsumed tail with one native memmove instead of per-item shifts
+  if (read < queue.length) {
+    queue.copyWithin(write, read);
+    queue.length -= read - write;
+  } else {
+    queue.length = write;
   }
-  analysisQueue = leftovers;
+
+  if (batch.length < MAX_BATCH_SIZE) {
+    batch.push(...queue.splice(0, MAX_BATCH_SIZE - batch.length));
+  }
   return batch;
 }
 
