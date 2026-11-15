@@ -16,10 +16,42 @@ let cropCanvas: HTMLCanvasElement | undefined;
 let cropCtx: CanvasRenderingContext2D | undefined;
 let ortEnvConfigured = false;
 
+// Strip ignored powerPreference on Windows so Chrome does not log crbug.com/369219127 in offscreen.html
+function stripWindowsWebGpuPowerPreference(): void {
+  if (typeof navigator === "undefined" || !("gpu" in navigator)) return;
+  if (!navigator.userAgent.includes("Windows")) return;
+  const gpu = (
+    navigator as Navigator & {
+      gpu?: {
+        requestAdapter?: (
+          options?: Record<string, unknown>,
+        ) => Promise<unknown>;
+      };
+    }
+  ).gpu;
+  if (!gpu || typeof gpu.requestAdapter !== "function") return;
+  const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
+  Object.defineProperty(gpu, "requestAdapter", {
+    configurable: true,
+    writable: true,
+    value: (options?: Record<string, unknown>) => {
+      if (!options || !("powerPreference" in options)) {
+        return originalRequestAdapter(options);
+      }
+      const sanitized = { ...options };
+      Reflect.deleteProperty(sanitized, "powerPreference");
+      return originalRequestAdapter(
+        Object.keys(sanitized).length > 0 ? sanitized : undefined,
+      );
+    },
+  });
+}
+
 // Configure ONNX Runtime WASM paths and threading once before creating any session
 export function ensureOrtWasmEnv(): void {
   if (ortEnvConfigured) return;
   ortEnvConfigured = true;
+  stripWindowsWebGpuPowerPreference();
   const modelUrl = browser.runtime.getURL("/models/genderage.onnx");
   ort.env.wasm.wasmPaths = modelUrl.replace(/models\/genderage\.onnx$/, "ort/");
   ort.env.wasm.numThreads = 1;
@@ -237,6 +269,7 @@ interface BatchPixelInput {
   idx: number;
 }
 
+// Crop a single face into the shared batch CHW tensor buffer
 function fillBatchFacePixels(input: BatchPixelInput): void {
   const plane = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
   const [bx, by, bw, bh] = input.box;
