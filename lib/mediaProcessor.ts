@@ -40,11 +40,14 @@ export function captureImageDataUrl(
   try {
     const { canvas, ctx } = getCaptureSurface();
     const dims = scaledDimensions(naturalWidth, naturalHeight);
-    canvas.width = dims.width;
-    canvas.height = dims.height;
-    ctx.clearRect(0, 0, dims.width, dims.height);
+    if (canvas.width !== dims.width || canvas.height !== dims.height) {
+      canvas.width = dims.width;
+      canvas.height = dims.height;
+    } else {
+      ctx.clearRect(0, 0, dims.width, dims.height);
+    }
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/jpeg", 0.82);
+    return canvas.toDataURL("image/webp", 0.68);
   } catch {
     return undefined;
   }

@@ -28,6 +28,8 @@ const trackedElements = new Set<HTMLElement>();
 const regionRecords = new Map<HTMLElement, RegionRecord>();
 const hoverAttached = new WeakSet<HTMLElement>();
 const hoverTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
+const clipAncestorsCache = new WeakMap<HTMLElement, HTMLElement[]>();
+const objectFitCache = new WeakMap<HTMLImageElement, string>();
 
 let activeHoverDelayMs = 650;
 let activeRevealOnHover = true;
@@ -189,12 +191,11 @@ export function mergeOverlappingRegions(
 
 const CLIP_OVERFLOW_MODES = new Set(["hidden", "clip", "scroll", "auto"]);
 
-function getVisibleClipRect(element: HTMLElement, rect: DOMRect): PixelRect {
-  let left = Math.max(0, rect.left);
-  let top = Math.max(0, rect.top);
-  let right = Math.min(window.innerWidth, rect.right);
-  let bottom = Math.min(window.innerHeight, rect.bottom);
+function findClipAncestors(element: HTMLElement): HTMLElement[] {
+  const cached = clipAncestorsCache.get(element);
+  if (cached) return cached;
 
+  const ancestors: HTMLElement[] = [];
   let parent = element.parentElement;
   for (let depth = 0; parent && depth < 6; depth += 1) {
     const style = getComputedStyle(parent);
@@ -202,13 +203,26 @@ function getVisibleClipRect(element: HTMLElement, rect: DOMRect): PixelRect {
       CLIP_OVERFLOW_MODES.has(style.overflowX) ||
       CLIP_OVERFLOW_MODES.has(style.overflowY)
     ) {
-      const pRect = parent.getBoundingClientRect();
-      left = Math.max(left, pRect.left);
-      top = Math.max(top, pRect.top);
-      right = Math.min(right, pRect.right);
-      bottom = Math.min(bottom, pRect.bottom);
+      ancestors.push(parent);
     }
     parent = parent.parentElement;
+  }
+  clipAncestorsCache.set(element, ancestors);
+  return ancestors;
+}
+
+function getVisibleClipRect(element: HTMLElement, rect: DOMRect): PixelRect {
+  let left = Math.max(0, rect.left);
+  let top = Math.max(0, rect.top);
+  let right = Math.min(window.innerWidth, rect.right);
+  let bottom = Math.min(window.innerHeight, rect.bottom);
+
+  for (const parent of findClipAncestors(element)) {
+    const pRect = parent.getBoundingClientRect();
+    left = Math.max(left, pRect.left);
+    top = Math.max(top, pRect.top);
+    right = Math.min(right, pRect.right);
+    bottom = Math.min(bottom, pRect.bottom);
   }
 
   return {
@@ -250,6 +264,7 @@ interface OverlayMeasurement {
   clipRect: PixelRect;
 }
 
+// Position each overlay within the element's rendered and clipped bounds
 function positionRegionRecord(item: OverlayMeasurement): void {
   const hidden = isElementHiddenForOverlay(
     item.element,
@@ -303,15 +318,20 @@ function syncAllOverlays(): void {
     }
     const rect = element.getBoundingClientRect();
     const clipRect = getVisibleClipRect(element, rect);
-    const contentRect =
-      element instanceof HTMLImageElement
-        ? computeRenderedContentBox(
-            rect,
-            element.naturalWidth,
-            element.naturalHeight,
-            getComputedStyle(element).objectFit,
-          )
-        : rect;
+    let contentRect: PixelRect = rect;
+    if (element instanceof HTMLImageElement) {
+      let fit = objectFitCache.get(element);
+      if (!fit) {
+        fit = getComputedStyle(element).objectFit;
+        objectFitCache.set(element, fit);
+      }
+      contentRect = computeRenderedContentBox(
+        rect,
+        element.naturalWidth,
+        element.naturalHeight,
+        fit,
+      );
+    }
     measurements.push({ element, record, rect, contentRect, clipRect });
   }
 

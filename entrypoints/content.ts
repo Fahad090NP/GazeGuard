@@ -177,6 +177,11 @@ function extractImagePayload(
   }
   const src = element.currentSrc || element.src;
   if (isSkippableUrl(src)) return undefined;
+
+  // Pass compact inline data URLs directly to skip redundant canvas re-encoding
+  if (src.startsWith("data:image/") && src.length <= 24_000) {
+    return { mediaKind: "image", src, dataUrl: src };
+  }
   const dataUrl = captureImageDataUrl(
     element,
     element.naturalWidth,
