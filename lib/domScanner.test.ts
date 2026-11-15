@@ -38,6 +38,15 @@ describe("isSkippableUrl", () => {
     expect(isSkippableUrl("https://site.com/favicon.ico")).toBe(true);
     expect(isSkippableUrl("https://site.com/avatar.jpg")).toBe(false);
   });
+
+  // Keep the data-URL fast path from rescanning large base64 payloads
+  it("handles case-insensitive extensions and non-SVG data URLs", () => {
+    expect(isSkippableUrl("  HTTPS://SITE.COM/LOGO.SVG#frag")).toBe(true);
+    expect(isSkippableUrl("https://site.com/Favicon.ICO")).toBe(true);
+    expect(isSkippableUrl(`data:image/jpeg;base64,${"A".repeat(2048)}`)).toBe(
+      false,
+    );
+  });
 });
 
 describe("isEligibleDimensions", () => {
