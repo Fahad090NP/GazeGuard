@@ -133,11 +133,12 @@ function buildFairFaceTensor(
   const biasB = meanB / stdB;
 
   // Normalize RGB channels to ImageNet mean/std directly in CHW buffer
+  let offset = 0;
   for (let i = 0; i < planeSize; i += 1) {
-    const p = i * 4;
-    chw[i + 0] = (data[p + 0] ?? 0) * inv255StdR - biasR;
-    chw[planeSize + i] = (data[p + 1] ?? 0) * inv255StdG - biasG;
-    chw[planeSize * 2 + i] = (data[p + 2] ?? 0) * inv255StdB - biasB;
+    chw[i + 0] = (data[offset + 0] ?? 0) * inv255StdR - biasR;
+    chw[planeSize + i] = (data[offset + 1] ?? 0) * inv255StdG - biasG;
+    chw[planeSize * 2 + i] = (data[offset + 2] ?? 0) * inv255StdB - biasB;
+    offset += 4;
   }
 
   return new ort.Tensor("float32", chw, [

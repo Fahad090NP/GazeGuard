@@ -77,11 +77,12 @@ function buildYoloTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   const chw = yoloChwBuffer;
 
   // Normalize RGB channels to [0, 1] NCHW layout expected by YOLOv8
-  for (let i = 0; i < pixelCount; i++) {
-    const offset = i * 4;
+  let offset = 0;
+  for (let i = 0; i < pixelCount; i += 1) {
     chw[i + 0] = (data[offset + 0] ?? 0) * YOLO_INV_255;
     chw[pixelCount + i] = (data[offset + 1] ?? 0) * YOLO_INV_255;
     chw[2 * pixelCount + i] = (data[offset + 2] ?? 0) * YOLO_INV_255;
+    offset += 4;
   }
 
   return {
@@ -117,9 +118,10 @@ interface YoloLayout {
 
 // Suppress overlapping person detections keeping highest-confidence boxes
 function applyPersonNms(raw: PersonDetection[]): PersonDetection[] {
-  const sorted = raw.toSorted((a, b) => b.confidence - a.confidence);
+  if (raw.length <= 1) return raw;
+  raw.sort((a, b) => b.confidence - a.confidence);
   const kept: PersonDetection[] = [];
-  for (const candidate of sorted) {
+  for (const candidate of raw) {
     const overlaps = kept.some(
       (prev) => boxIou(prev.box, candidate.box) > YOLO_NMS_IOU_THRESHOLD,
     );

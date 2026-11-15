@@ -177,11 +177,12 @@ function buildInputTensor(
   const chw = new Float32Array(3 * pixelCount);
 
   // Convert RGBA HWC bytes to RGB NCHW float32 [0..255] expected by InsightFace genderage
+  let offset = 0;
   for (let i = 0; i < pixelCount; i++) {
-    const offset = i * 4;
     chw[i + 0] = data[offset + 0] ?? 0;
     chw[pixelCount + i] = data[offset + 1] ?? 0;
     chw[2 * pixelCount + i] = data[offset + 2] ?? 0;
+    offset += 4;
   }
 
   return new ort.Tensor("float32", chw, [
@@ -298,11 +299,12 @@ function fillBatchFacePixels(input: BatchPixelInput): void {
     GENDER_INPUT_SIZE,
   );
   const base = input.idx * 3 * plane;
+  let offset = 0;
   for (let i = 0; i < plane; i++) {
-    const offset = i * 4;
     input.batchChw[base + i] = data[offset + 0] ?? 0;
     input.batchChw[base + plane + i] = data[offset + 1] ?? 0;
     input.batchChw[base + 2 * plane + i] = data[offset + 2] ?? 0;
+    offset += 4;
   }
 }
 
