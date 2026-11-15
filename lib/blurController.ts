@@ -36,6 +36,7 @@ let activeRevealOnHover = true;
 let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
+let overlayRoot: HTMLDivElement | undefined;
 
 // Generate CSS rules for full-element filters, preload masking, and region overlays
 function buildCss(settings: GazeGuardSettings, activeForSite = true): string {
@@ -95,12 +96,17 @@ ${hoverRule}
 }
 
 function getOverlayRoot(): HTMLDivElement {
+  if (overlayRoot?.isConnected) return overlayRoot;
   const existing = document.querySelector(`#${OVERLAY_ROOT_ID}`);
-  if (existing instanceof HTMLDivElement) return existing;
-  const created = document.createElement("div");
-  created.id = OVERLAY_ROOT_ID;
-  document.documentElement.append(created);
-  return created;
+  overlayRoot =
+    existing instanceof HTMLDivElement
+      ? existing
+      : document.createElement("div");
+  if (!overlayRoot.isConnected) {
+    overlayRoot.id = OVERLAY_ROOT_ID;
+    document.documentElement.append(overlayRoot);
+  }
+  return overlayRoot;
 }
 
 interface PixelRect {
@@ -262,23 +268,41 @@ interface OverlayMeasurement {
   rect: DOMRect;
   contentRect: PixelRect;
   clipRect: PixelRect;
+  hidden: boolean;
+}
+
+// Hide every overlay in a record while skipping redundant style writes
+function hideOverlays(record: RegionRecord): void {
+  for (const overlay of record.overlays) {
+    if (overlay.style.display !== "none") overlay.style.display = "none";
+  }
+}
+
+function isOutsideViewport(
+  rect: DOMRect,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  return (
+    rect.width < 8 ||
+    rect.height < 8 ||
+    rect.bottom < 0 ||
+    rect.top > viewportHeight ||
+    rect.right < 0 ||
+    rect.left > viewportWidth
+  );
 }
 
 // Position each overlay within the element's rendered and clipped bounds
 function positionRegionRecord(item: OverlayMeasurement): void {
-  const hidden = isElementHiddenForOverlay(
-    item.element,
-    item.rect,
-    item.clipRect,
-  );
   const clipRight = item.clipRect.left + item.clipRect.width;
   const clipBottom = item.clipRect.top + item.clipRect.height;
 
   for (const [index, overlay] of item.record.overlays.entries()) {
     const box = item.record.regions.at(index);
     if (!box) continue;
-    if (hidden) {
-      overlay.style.display = "none";
+    if (item.hidden) {
+      if (overlay.style.display !== "none") overlay.style.display = "none";
       continue;
     }
 
@@ -295,11 +319,11 @@ function positionRegionRecord(item: OverlayMeasurement): void {
     const width = right - left;
     const height = bottom - top;
     if (width < 6 || height < 6) {
-      overlay.style.display = "none";
+      if (overlay.style.display !== "none") overlay.style.display = "none";
       continue;
     }
 
-    overlay.style.display = "block";
+    if (overlay.style.display !== "block") overlay.style.display = "block";
     overlay.style.transform = `translate3d(${String(Math.round(left))}px, ${String(Math.round(top))}px, 0)`;
     overlay.style.width = `${String(Math.round(width))}px`;
     overlay.style.height = `${String(Math.round(height))}px`;
@@ -309,6 +333,9 @@ function positionRegionRecord(item: OverlayMeasurement): void {
 // Batch all DOM geometry reads before style writes to prevent layout thrashing
 function syncAllOverlays(): void {
   syncRafId = 0;
+  if (regionRecords.size === 0) return;
+  const viewportWidth = window.innerWidth;
+  const viewportHeight = window.innerHeight;
   const measurements: OverlayMeasurement[] = [];
 
   for (const [element, record] of regionRecords) {
@@ -317,11 +344,17 @@ function syncAllOverlays(): void {
       continue;
     }
     const rect = element.getBoundingClientRect();
+
+    // Reject off-screen records before clip, visibility, and object-fit reads
+    if (isOutsideViewport(rect, viewportWidth, viewportHeight)) {
+      hideOverlays(record);
+      continue;
+    }
     const clipRect = getVisibleClipRect(element, rect);
     let contentRect: PixelRect = rect;
     if (element instanceof HTMLImageElement) {
       let fit = objectFitCache.get(element);
-      if (!fit) {
+      if (fit === undefined) {
         fit = getComputedStyle(element).objectFit;
         objectFitCache.set(element, fit);
       }
@@ -332,7 +365,14 @@ function syncAllOverlays(): void {
         fit,
       );
     }
-    measurements.push({ element, record, rect, contentRect, clipRect });
+    measurements.push({
+      element,
+      record,
+      rect,
+      contentRect,
+      clipRect,
+      hidden: isElementHiddenForOverlay(element, rect, clipRect),
+    });
   }
 
   for (const item of measurements) {
