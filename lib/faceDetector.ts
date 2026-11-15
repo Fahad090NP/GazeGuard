@@ -89,11 +89,12 @@ function buildScrfdTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   const chw = scrfdChwBuffer;
 
   // Normalize RGB channels with SCRFD mean 127.5 and scale 128.0
-  for (let i = 0; i < pixelCount; i++) {
-    const offset = i * 4;
+  let offset = 0;
+  for (let i = 0; i < pixelCount; i += 1) {
     chw[i + 0] = ((data[offset + 0] ?? 0) - 127.5) * SCRFD_INV_128;
     chw[pixelCount + i] = ((data[offset + 1] ?? 0) - 127.5) * SCRFD_INV_128;
     chw[2 * pixelCount + i] = ((data[offset + 2] ?? 0) - 127.5) * SCRFD_INV_128;
+    offset += 4;
   }
 
   return {
@@ -116,34 +117,61 @@ interface StrideDecodeInput {
   scores: Float32Array;
   bboxes: Float32Array;
   kps: Float32Array;
+  cx: number;
+  cy: number;
 }
 
-function readFloat(arr: Float32Array, index: number): number {
-  return arr.at(index) ?? 0;
+// Read a bounds-checked typed-array float without the overhead of .at() calls
+function sampleFloat(values: Float32Array, index: number): number {
+  // eslint-disable-next-line security/detect-object-injection -- typed-array index is loop-bounded
+  return values[index] ?? 0;
 }
 
-// Decode distance boxes and 5 keypoints relative to each anchor center
-function buildScrfdCandidate(
+// Decode one anchor's distance box and 5 keypoints without repeated .at() lookups
+function decodeAnchor(
   input: StrideDecodeInput,
-  cx: number,
-  cy: number,
   anchorIndex: number,
-): RawScrfdCandidate | undefined {
-  const score = readFloat(input.scores, anchorIndex);
-  if (score < SCRFD_SCORE_THRESHOLD) return undefined;
+  out: RawScrfdCandidate[],
+): void {
+  const score = sampleFloat(input.scores, anchorIndex);
+  if (score < SCRFD_SCORE_THRESHOLD) return;
 
-  const s = input.stride;
+  const stride = input.stride;
+  const bboxes = input.bboxes;
+  const kps = input.kps;
+  const cx = input.cx;
+  const cy = input.cy;
   const bOff = anchorIndex * 4;
   const kOff = anchorIndex * 10;
-  const x1 = cx - readFloat(input.bboxes, bOff) * s;
-  const y1 = cy - readFloat(input.bboxes, bOff + 1) * s;
-  const x2 = cx + readFloat(input.bboxes, bOff + 2) * s;
-  const y2 = cy + readFloat(input.bboxes, bOff + 3) * s;
-  const keypoints: [number, number][] = [0, 1, 2, 3, 4].map((k) => [
-    cx + readFloat(input.kps, kOff + k * 2) * s,
-    cy + readFloat(input.kps, kOff + k * 2 + 1) * s,
-  ]);
-  return { confidence: score, x1, y1, x2, y2, keypoints };
+  out.push({
+    confidence: score,
+    x1: cx - sampleFloat(bboxes, bOff + 0) * stride,
+    y1: cy - sampleFloat(bboxes, bOff + 1) * stride,
+    x2: cx + sampleFloat(bboxes, bOff + 2) * stride,
+    y2: cy + sampleFloat(bboxes, bOff + 3) * stride,
+    keypoints: [
+      [
+        cx + sampleFloat(kps, kOff + 0) * stride,
+        cy + sampleFloat(kps, kOff + 1) * stride,
+      ],
+      [
+        cx + sampleFloat(kps, kOff + 2) * stride,
+        cy + sampleFloat(kps, kOff + 3) * stride,
+      ],
+      [
+        cx + sampleFloat(kps, kOff + 4) * stride,
+        cy + sampleFloat(kps, kOff + 5) * stride,
+      ],
+      [
+        cx + sampleFloat(kps, kOff + 6) * stride,
+        cy + sampleFloat(kps, kOff + 7) * stride,
+      ],
+      [
+        cx + sampleFloat(kps, kOff + 8) * stride,
+        cy + sampleFloat(kps, kOff + 9) * stride,
+      ],
+    ],
+  });
 }
 
 function decodeStrideCandidates(
@@ -151,20 +179,18 @@ function decodeStrideCandidates(
   out: RawScrfdCandidate[],
 ): void {
   const cols = SCRFD_INPUT_SIZE / input.stride;
-  const rows = SCRFD_INPUT_SIZE / input.stride;
-  const totalAnchors = rows * cols * 2;
+  const rows = cols;
+  const stride = input.stride;
 
-  for (let anchorIndex = 0; anchorIndex < totalAnchors; anchorIndex++) {
-    const cell = Math.floor(anchorIndex / 2);
-    const r = Math.floor(cell / cols);
-    const c = cell % cols;
-    const candidate = buildScrfdCandidate(
-      input,
-      c * input.stride,
-      r * input.stride,
-      anchorIndex,
-    );
-    if (candidate) out.push(candidate);
+  for (let row = 0; row < rows; row += 1) {
+    input.cy = row * stride;
+    const rowBase = row * cols * 2;
+    for (let col = 0; col < cols; col += 1) {
+      const anchorIndex = rowBase + col * 2;
+      input.cx = col * stride;
+      decodeAnchor(input, anchorIndex, out);
+      decodeAnchor(input, anchorIndex + 1, out);
+    }
   }
 }
 
@@ -184,10 +210,11 @@ function computeIou(a: RawScrfdCandidate, b: RawScrfdCandidate): number {
 }
 
 function applyNms(candidates: RawScrfdCandidate[]): RawScrfdCandidate[] {
-  const sorted = candidates.toSorted((a, b) => b.confidence - a.confidence);
+  if (candidates.length <= 1) return candidates;
+  candidates.sort((a, b) => b.confidence - a.confidence);
   const kept: RawScrfdCandidate[] = [];
 
-  for (const candidate of sorted) {
+  for (const candidate of candidates) {
     const overlaps = kept.some(
       (prev) => computeIou(prev, candidate) > SCRFD_NMS_IOU_THRESHOLD,
     );
@@ -203,9 +230,9 @@ function collectCandidates(
   outputs: ort.InferenceSession.OnnxValueMapType,
   outputNames: readonly string[],
 ): RawScrfdCandidate[] {
-  const outputList = outputNames.map(
-    (name) => Object.entries(outputs).find(([k]) => k === name)?.[1],
-  );
+  const outputList = outputNames.map((name) => Reflect.get(outputs, name)) as (
+    ort.Tensor | undefined
+  )[];
   const candidates: RawScrfdCandidate[] = [];
 
   // SCRFD outputs 3 strides x (scores, bboxes, keypoints) grouped as [0..2], [3..5], [6..8]
@@ -214,7 +241,10 @@ function collectCandidates(
     const bboxes = outputList.at(idx + 3)?.data as Float32Array | undefined;
     const kps = outputList.at(idx + 6)?.data as Float32Array | undefined;
     if (scores && bboxes && kps) {
-      decodeStrideCandidates({ stride, scores, bboxes, kps }, candidates);
+      decodeStrideCandidates(
+        { stride, scores, bboxes, kps, cx: 0, cy: 0 },
+        candidates,
+      );
     }
   }
 
