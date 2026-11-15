@@ -36,3 +36,18 @@ for (const file of MODEL_FILES) {
 console.warn(
   `copyModels: copied ${String(MODEL_FILES.length)} files to public/models/human.`,
 );
+
+// Copy ONNX Runtime WebAssembly files for offline MV3 offscreen inference
+const ORT_SOURCE = path.join(ROOT, "node_modules", "onnxruntime-web", "dist");
+const ORT_TARGET = path.join(ROOT, "public", "ort");
+const ORT_FILES = ["ort-wasm-simd-threaded.wasm", "ort-wasm-simd-threaded.mjs"];
+
+if (existsSync(ORT_SOURCE)) {
+  mkdirSync(ORT_TARGET, { recursive: true });
+  for (const file of ORT_FILES) {
+    copyFileSync(path.join(ORT_SOURCE, file), path.join(ORT_TARGET, file));
+  }
+  console.warn(
+    `copyModels: copied ${String(ORT_FILES.length)} files to public/ort.`,
+  );
+}

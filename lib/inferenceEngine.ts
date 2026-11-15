@@ -12,12 +12,14 @@ import {
   INFERENCE_CACHE_LIMIT,
   MODEL_INPUT_SIZE,
 } from "./constants.ts";
+import { classifyFaceGenderAge, getGenderSession } from "./genderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
 import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   DetectedFaceSummary,
   GazeGuardSettings,
+  NormalizedBox,
   NsfwScores,
   RawPrediction,
 } from "./types.ts";
@@ -87,9 +89,7 @@ function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
         return: false,
       },
       description: {
-        enabled: true,
-        modelPath: "faceres.json",
-        minConfidence: 0,
+        enabled: false,
       },
       mesh: { enabled: false },
       iris: { enabled: false },
@@ -135,7 +135,10 @@ async function createEngine(): Promise<EngineState> {
   tf.enableProdMode();
 
   const nsfwModelUrl = browser.runtime.getURL("/models/nsfwjs/model.json");
-  const nsfwModel = await tf.loadGraphModel(nsfwModelUrl);
+  const [nsfwModel] = await Promise.all([
+    tf.loadGraphModel(nsfwModelUrl),
+    getGenderSession(),
+  ]);
 
   const { canvas: nsfwCanvas, ctx: nsfwCtx } =
     createCanvasContext(MODEL_INPUT_SIZE);
@@ -173,12 +176,19 @@ function enqueueGpuTask<T>(task: () => Promise<T>): Promise<T> {
   return next;
 }
 
+interface LetterboxLayout {
+  offsetX: number;
+  offsetY: number;
+  targetWidth: number;
+  targetHeight: number;
+}
+
 // Draw bitmap preserving aspect ratio with neutral gray letterboxing
 function drawLetterboxed(
   bitmap: ImageBitmap,
   ctx: CanvasRenderingContext2D,
   targetSize: number,
-): void {
+): LetterboxLayout {
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, targetSize, targetSize);
 
@@ -192,6 +202,34 @@ function drawLetterboxed(
   const offsetY = Math.floor((targetSize - targetHeight) / 2);
 
   ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
+  return { offsetX, offsetY, targetWidth, targetHeight };
+}
+
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+function toNormalizedFaceBox(
+  box: readonly [number, number, number, number],
+  layout: LetterboxLayout,
+): NormalizedBox {
+  const rawX = (box[0] - layout.offsetX) / layout.targetWidth;
+  const rawY = (box[1] - layout.offsetY) / layout.targetHeight;
+  const rawW = box[2] / layout.targetWidth;
+  const rawH = box[3] / layout.targetHeight;
+
+  // Pad face box to cover hair, ears, and neck without blurring the whole image
+  const x = clamp01(rawX - rawW * 0.25);
+  const y = clamp01(rawY - rawH * 0.3);
+  const right = clamp01(rawX + rawW * 1.25);
+  const bottom = clamp01(rawY + rawH * 1.35);
+
+  return {
+    x,
+    y,
+    width: Math.max(0.02, right - x),
+    height: Math.max(0.02, bottom - y),
+  };
 }
 
 async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
@@ -219,24 +257,47 @@ async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   }
 }
 
-// Normalize Human face detections into compact policy-ready summaries
-function summarizeFaces(faces: readonly FaceResult[]): DetectedFaceSummary[] {
+// Normalize Human face detections and run InsightFace gender/age when needed
+async function summarizeFaces(
+  faces: readonly FaceResult[],
+  faceCanvas: HTMLCanvasElement,
+  layout: LetterboxLayout,
+  needsGender: boolean,
+): Promise<DetectedFaceSummary[]> {
   const canvasArea = FACE_INPUT_SIZE * FACE_INPUT_SIZE;
-  return faces.map((face) => {
+  const summaries: DetectedFaceSummary[] = [];
+
+  for (const face of faces) {
+    const confidence = Math.max(face.boxScore, face.faceScore, face.score);
     const width = face.box[2];
     const height = face.box[3];
-    const gender =
-      face.gender === "male" || face.gender === "female"
-        ? face.gender
-        : "unknown";
-    return {
-      confidence: Math.max(face.boxScore, face.faceScore, face.score),
-      gender,
-      genderScore: face.genderScore ?? 0,
-      age: face.age ?? 0,
-      boxAreaRatio: Math.max(0, (width * height) / canvasArea),
-    };
-  });
+    const boxAreaRatio = Math.max(0, (width * height) / canvasArea);
+    const box = toNormalizedFaceBox(face.box, layout);
+
+    if (!needsGender) {
+      summaries.push({
+        confidence,
+        gender: "unknown",
+        genderScore: 0,
+        age: 0,
+        boxAreaRatio,
+        box,
+      });
+      continue;
+    }
+
+    const prediction = await classifyFaceGenderAge(faceCanvas, face.box);
+    summaries.push({
+      confidence,
+      gender: prediction.gender,
+      genderScore: prediction.genderScore,
+      age: prediction.age,
+      boxAreaRatio,
+      box,
+    });
+  }
+
+  return summaries;
 }
 
 // Fetch and decode remote or data-URL media into a bitmap before GPU queuing
@@ -262,8 +323,9 @@ async function runInference(
   const bitmap = await decodeMediaBitmap(request);
 
   return enqueueGpuTask(async () => {
+    let layout: LetterboxLayout;
     try {
-      drawLetterboxed(bitmap, engine.faceCtx, FACE_INPUT_SIZE);
+      layout = drawLetterboxed(bitmap, engine.faceCtx, FACE_INPUT_SIZE);
       engine.nsfwCtx.drawImage(
         engine.faceCanvas,
         0,
@@ -285,12 +347,15 @@ async function runInference(
       return { nsfw, faces: [] };
     }
 
-    // Skip gender/age FaceRes model when both genders are blurred (2x faster)
+    // Skip gender/age ONNX model when both genders are blurred
     const needsGender = settings.blurFemaleFaces !== settings.blurMaleFaces;
-    const humanResult = await engine.human.detect(engine.faceCanvas, {
-      face: { description: { enabled: needsGender } },
-    });
-    const faces = summarizeFaces(humanResult.face);
+    const humanResult = await engine.human.detect(engine.faceCanvas);
+    const faces = await summarizeFaces(
+      humanResult.face,
+      engine.faceCanvas,
+      layout,
+      needsGender,
+    );
     return { nsfw, faces };
   });
 }

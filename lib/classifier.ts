@@ -4,11 +4,12 @@ import type {
   DetectedFaceSummary,
   DetectionDecision,
   GazeGuardSettings,
+  NormalizedBox,
   NsfwScores,
   RawPrediction,
 } from "./types.ts";
 
-const MIN_ADULT_AGE = 8;
+const MIN_ADULT_AGE = 12;
 
 // Evaluate NSFW probabilities while suppressing false positives on neutral/drawing media
 export function evaluateNsfw(
@@ -72,34 +73,54 @@ function isTargetGender(
   );
 }
 
+function isEligibleAdultFace(
+  face: DetectedFaceSummary,
+  faceThreshold: number,
+  minAreaRatio: number,
+  strictness: number,
+): boolean {
+  if (face.confidence < faceThreshold || face.boxAreaRatio < minAreaRatio) {
+    return false;
+  }
+  return !(face.age > 0 && face.age < MIN_ADULT_AGE && strictness < 0.9);
+}
+
 // Evaluate detected faces against confidence, area, age, and gender thresholds
 export function evaluateFaces(
   faces: readonly DetectedFaceSummary[],
   settings: GazeGuardSettings,
-): { matched: boolean; confidence: number } {
+): { matched: boolean; confidence: number; regions: NormalizedBox[] } {
   if (!settings.blurFemaleFaces && !settings.blurMaleFaces) {
-    return { matched: false, confidence: 0 };
+    return { matched: false, confidence: 0, regions: [] };
   }
 
   const minAreaRatio = Math.max(0.0008, 0.0045 - settings.strictness * 0.0037);
   const faceThreshold = Math.max(0.22, 0.52 - settings.strictness * 0.3);
 
-  // Human reports genderScore as 2 * |p - 0.5|, so 0.14 corresponds to ~57% confidence
-  const genderThreshold = Math.max(0.05, 0.25 - settings.strictness * 0.2);
+  // Calibrated to 2 * |p - 0.5| from InsightFace genderage.onnx
+  const genderThreshold = Math.max(0.02, 0.06 - settings.strictness * 0.04);
   let bestConfidence = 0;
+  const regions: NormalizedBox[] = [];
 
   for (const face of faces) {
-    if (face.confidence < faceThreshold) continue;
-    if (face.boxAreaRatio < minAreaRatio) continue;
-    if (face.age > 0 && face.age < MIN_ADULT_AGE && settings.strictness < 0.9) {
+    if (
+      !isEligibleAdultFace(
+        face,
+        faceThreshold,
+        minAreaRatio,
+        settings.strictness,
+      ) ||
+      !isTargetGender(face, settings, genderThreshold)
+    ) {
       continue;
     }
-    if (isTargetGender(face, settings, genderThreshold)) {
-      bestConfidence = Math.max(bestConfidence, face.confidence);
+    bestConfidence = Math.max(bestConfidence, face.confidence);
+    if (face.box) {
+      regions.push(face.box);
     }
   }
 
-  return { matched: bestConfidence > 0, confidence: bestConfidence };
+  return { matched: bestConfidence > 0, confidence: bestConfidence, regions };
 }
 
 // Combine NSFW and face policies into a single deterministic decision
@@ -116,7 +137,12 @@ export function evaluatePrediction(
 
   const face = evaluateFaces(raw.faces, settings);
   if (face.matched) {
-    return { shouldBlur: true, reason: "face", confidence: face.confidence };
+    return {
+      shouldBlur: true,
+      reason: "face",
+      confidence: face.confidence,
+      ...(face.regions.length > 0 ? { regions: face.regions } : {}),
+    };
   }
 
   return { shouldBlur: false, reason: "clean", confidence: 0 };

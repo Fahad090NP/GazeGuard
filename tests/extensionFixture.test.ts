@@ -21,6 +21,8 @@ describe("bundled local models", () => {
       "public/models/human/blazeface.bin",
       "public/models/human/faceres.json",
       "public/models/human/faceres.bin",
+      "public/models/genderage.onnx",
+      "public/ort/ort-wasm-simd-threaded.wasm",
       "public/models/nsfwjs/model.json",
       "public/models/nsfwjs/group1-shard1of5.bin",
     ];

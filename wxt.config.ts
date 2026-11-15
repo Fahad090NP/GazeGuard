@@ -13,7 +13,7 @@ export default defineConfig({
     host_permissions: ["<all_urls>"],
     web_accessible_resources: [
       {
-        resources: ["models/*"],
+        resources: ["models/*", "ort/*"],
         matches: ["<all_urls>"],
       },
     ],

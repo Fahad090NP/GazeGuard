@@ -191,4 +191,53 @@ describe("evaluatePrediction", () => {
         .shouldBlur,
     ).toBe(true);
   });
+
+  // Verify targeted bounding regions are returned for face hits and omitted for whole-image NSFW hits
+  it("returns regions only for face decisions and omits them for nsfw decisions", () => {
+    const faceBox = { x: 0.2, y: 0.1, width: 0.3, height: 0.35 };
+    const faceDecision = evaluatePrediction(
+      {
+        nsfw: CLEAN_NSFW,
+        faces: [
+          {
+            confidence: 0.9,
+            gender: "female",
+            genderScore: 0.85,
+            age: 26,
+            boxAreaRatio: 0.12,
+            box: faceBox,
+          },
+        ],
+      },
+      DEFAULT_SETTINGS,
+    );
+    const nsfwDecision = evaluatePrediction(
+      {
+        nsfw: {
+          porn: 0.88,
+          hentai: 0.02,
+          sexy: 0.05,
+          neutral: 0.03,
+          drawing: 0.02,
+        },
+        faces: [
+          {
+            confidence: 0.9,
+            gender: "female",
+            genderScore: 0.85,
+            age: 26,
+            boxAreaRatio: 0.12,
+            box: faceBox,
+          },
+        ],
+      },
+      DEFAULT_SETTINGS,
+    );
+
+    // Confirm face hits include bounding regions while whole-image NSFW omits regions
+    expect(faceDecision.reason).toBe("face");
+    expect(faceDecision.regions).toEqual([faceBox]);
+    expect(nsfwDecision.reason).toBe("nsfw");
+    expect(nsfwDecision.regions).toBeUndefined();
+  });
 });

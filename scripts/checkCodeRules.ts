@@ -310,7 +310,7 @@ const sourceFiles = trackedFiles.filter((file) =>
 );
 
 const issues = trackedFiles.flatMap((file) => {
-  if (file.startsWith("tmp/")) return [];
+  if (file.startsWith("tmp/") || file.startsWith("public/ort/")) return [];
   const ext = path.extname(file);
   if (BANNED_EXTENSIONS.has(ext)) {
     return [`${file}: banned ${ext} extension; use .ts or .tsx`];

@@ -42,12 +42,20 @@ export interface NsfwScores {
   drawing: number;
 }
 
+export interface NormalizedBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface DetectedFaceSummary {
   confidence: number;
   gender: "male" | "female" | "unknown";
   genderScore: number;
   age: number;
   boxAreaRatio: number;
+  box?: NormalizedBox;
 }
 
 export interface RawPrediction {
@@ -59,6 +67,7 @@ export interface DetectionDecision {
   shouldBlur: boolean;
   reason: DetectionReason;
   confidence: number;
+  regions?: NormalizedBox[];
 }
 
 // IPC payloads exchanged between content, background, and offscreen scripts

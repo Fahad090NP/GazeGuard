@@ -28,6 +28,7 @@
   "dependencies": {
     "@vladmandic/human": "^3.3.6",
     "@vladmandic/human-models": "^3.0.4",
+    "onnxruntime-web": "^1.31.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
