@@ -80,14 +80,16 @@ function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
       detector: {
         enabled: true,
         modelPath: "blazeface.json",
-        maxDetected: 6,
-        minConfidence: 0.35,
+        maxDetected: 8,
+        minConfidence: 0.25,
         iouThreshold: 0.3,
+        rotation: false,
         return: false,
       },
       description: {
         enabled: true,
         modelPath: "faceres.json",
+        minConfidence: 0,
       },
       mesh: { enabled: false },
       iris: { enabled: false },
@@ -283,7 +285,11 @@ async function runInference(
       return { nsfw, faces: [] };
     }
 
-    const humanResult = await engine.human.detect(engine.faceCanvas);
+    // Skip gender/age FaceRes model when both genders are blurred (2x faster)
+    const needsGender = settings.blurFemaleFaces !== settings.blurMaleFaces;
+    const humanResult = await engine.human.detect(engine.faceCanvas, {
+      face: { description: { enabled: needsGender } },
+    });
     const faces = summarizeFaces(humanResult.face);
     return { nsfw, faces };
   });

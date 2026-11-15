@@ -120,6 +120,51 @@ describe("evaluateFaces", () => {
     expect(adultResult.matched).toBe(true);
     expect(childResult.matched).toBe(false);
   });
+
+  // Verify medium-shot and ambiguous adult faces are caught at max strictness
+  it("catches medium-shot faces and ambiguous adult faces at high strictness", () => {
+    const highStrictSettings = { ...DEFAULT_SETTINGS, strictness: 1 };
+    const mediumShot = evaluateFaces(
+      [
+        {
+          confidence: 0.72,
+          gender: "female",
+          genderScore: 0.25,
+          age: 28,
+          boxAreaRatio: 0.002,
+        },
+      ],
+      highStrictSettings,
+    );
+    const ambiguousAdult = evaluateFaces(
+      [
+        {
+          confidence: 0.65,
+          gender: "male",
+          genderScore: 0.1,
+          age: 58,
+          boxAreaRatio: 0.05,
+        },
+      ],
+      highStrictSettings,
+    );
+    const clearMale = evaluateFaces(
+      [
+        {
+          confidence: 0.85,
+          gender: "male",
+          genderScore: 0.55,
+          age: 34,
+          boxAreaRatio: 0.08,
+        },
+      ],
+      highStrictSettings,
+    );
+
+    expect(mediumShot.matched).toBe(true);
+    expect(ambiguousAdult.matched).toBe(true);
+    expect(clearMale.matched).toBe(false);
+  });
 });
 
 // Verify instant policy re-evaluation without re-running model inference

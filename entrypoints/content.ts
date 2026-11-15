@@ -30,6 +30,41 @@ import { trackVideoElement } from "@/lib/videoTracker.ts";
 
 // Track element signatures to avoid re-scanning identical media URLs
 const scannedSignatures = new WeakMap<HTMLElement, string>();
+const MAX_CONCURRENT_ANALYSES = 4;
+interface QueuedAnalysis {
+  element: HTMLElement;
+  isVisible: () => boolean;
+  task: () => Promise<void>;
+}
+
+const analysisQueue: QueuedAnalysis[] = [];
+let activeAnalyses = 0;
+
+function pumpAnalysisQueue(): void {
+  while (activeAnalyses < MAX_CONCURRENT_ANALYSES && analysisQueue.length > 0) {
+    // Prioritize currently visible elements ahead of scrolled-past ones
+    const visibleIndex = analysisQueue.findIndex((item) => item.isVisible());
+    const nextIndex = visibleIndex === -1 ? 0 : visibleIndex;
+    const [nextItem] = analysisQueue.splice(nextIndex, 1);
+    if (!nextItem) break;
+
+    activeAnalyses += 1;
+    void nextItem.task().finally(() => {
+      activeAnalyses -= 1;
+      pumpAnalysisQueue();
+    });
+  }
+}
+
+// Dispatch queued element analyses while keeping active IPC within GPU limits
+function enqueueElementAnalysis(
+  element: HTMLElement,
+  isVisible: () => boolean,
+  task: () => Promise<void>,
+): void {
+  analysisQueue.push({ element, isVisible, task });
+  pumpAnalysisQueue();
+}
 
 async function sendAnalyzeRequest(
   request: AnalyzeMediaRequest,
@@ -97,10 +132,11 @@ function extractStaticPayload(
     : undefined;
 }
 
-async function analyzeStaticElement(
+function analyzeStaticElement(
   element: HTMLElement,
   settings: GazeGuardSettings,
-): Promise<void> {
+  isVisible: () => boolean,
+): void {
   const { width, height } = getElementSize(element);
   if (!isEligibleDimensions(width, height, settings.minMediaSizePx)) return;
   if (isDecorativeUiElement(element, width, height)) return;
@@ -115,25 +151,27 @@ async function analyzeStaticElement(
 
   markPendingBlur(element, settings);
 
-  // Always clear pending blur if background/offscreen inference fails
-  try {
-    const response = await sendAnalyzeRequest({
-      type: "analyzeMedia",
-      key: buildMediaKey(payload.src, element),
-      mediaKind: payload.mediaKind,
-      src: payload.src,
-      ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
-    });
+  enqueueElementAnalysis(element, isVisible, async () => {
+    // Always clear pending blur if background/offscreen inference fails
+    try {
+      const response = await sendAnalyzeRequest({
+        type: "analyzeMedia",
+        key: buildMediaKey(payload.src, element),
+        mediaKind: payload.mediaKind,
+        src: payload.src,
+        ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
+      });
 
-    if (response.ok) {
-      applyDecision(element, response.decision, response.raw);
-      return;
+      if (response.ok) {
+        applyDecision(element, response.decision, response.raw);
+        return;
+      }
+      clearBlur(element);
+    } catch (error) {
+      clearBlur(element);
+      console.warn("[GazeGuard] Static element analysis failed:", error);
     }
-    clearBlur(element);
-  } catch (error) {
-    clearBlur(element);
-    console.warn("[GazeGuard] Static element analysis failed:", error);
-  }
+  });
 }
 
 export default defineContentScript({
@@ -164,7 +202,9 @@ export default defineContentScript({
         return;
       }
       if (visible && settings.blurImages) {
-        void analyzeStaticElement(element, settings);
+        analyzeStaticElement(element, settings, () =>
+          visibleElements.has(element),
+        );
       }
     };
 
@@ -199,7 +239,9 @@ export default defineContentScript({
               isSiteActive() &&
               settings.blurImages
             ) {
-              void analyzeStaticElement(element, settings);
+              analyzeStaticElement(element, settings, () =>
+                visibleElements.has(element),
+              );
             }
           });
         }
@@ -216,7 +258,9 @@ export default defineContentScript({
         isSiteActive() &&
         settings.blurImages
       ) {
-        void analyzeStaticElement(target, settings);
+        analyzeStaticElement(target, settings, () =>
+          visibleElements.has(target),
+        );
       }
     };
 

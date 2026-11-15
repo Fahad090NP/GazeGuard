@@ -8,8 +8,7 @@ import type {
   RawPrediction,
 } from "./types.ts";
 
-const MIN_FACE_AREA_RATIO = 0.008;
-const MIN_ADULT_AGE = 13;
+const MIN_ADULT_AGE = 8;
 
 // Evaluate NSFW probabilities while suppressing false positives on neutral/drawing media
 export function evaluateNsfw(
@@ -17,7 +16,7 @@ export function evaluateNsfw(
   strictness: number,
 ): { matched: boolean; confidence: number } {
   const explicitScore = scores.porn + scores.hentai;
-  const explicitThreshold = 0.55 - strictness * 0.4;
+  const explicitThreshold = Math.max(0.12, 0.55 - strictness * 0.42);
   if (explicitScore >= explicitThreshold) {
     return { matched: true, confidence: Math.min(1, explicitScore) };
   }
@@ -27,8 +26,9 @@ export function evaluateNsfw(
     return { matched: false, confidence: 0 };
   }
 
-  const sexyThreshold = 0.78 - strictness * 0.42;
-  const outweighsNeutral = scores.sexy > scores.neutral * 0.85;
+  const sexyThreshold = Math.max(0.22, 0.72 - strictness * 0.48);
+  const neutralRatio = Math.max(0.35, 0.95 - strictness * 0.55);
+  const outweighsNeutral = scores.sexy > scores.neutral * neutralRatio;
   if (scores.sexy >= sexyThreshold && outweighsNeutral) {
     return { matched: true, confidence: scores.sexy };
   }
@@ -36,18 +36,40 @@ export function evaluateNsfw(
   return { matched: false, confidence: 0 };
 }
 
+function isAmbiguousFemaleFallback(
+  face: DetectedFaceSummary,
+  settings: GazeGuardSettings,
+): boolean {
+  if (
+    settings.strictness < 0.75 ||
+    !settings.blurFemaleFaces ||
+    settings.blurMaleFaces ||
+    face.confidence < 0.5
+  ) {
+    return false;
+  }
+
+  // Counter gender-model bias on older or darker-skinned faces at high strictness
+  const ambiguousLimit = settings.strictness >= 0.85 ? 0.18 : 0.12;
+  return face.gender === "unknown" || face.genderScore < ambiguousLimit;
+}
+
 function isTargetGender(
   face: DetectedFaceSummary,
   settings: GazeGuardSettings,
   genderThreshold: number,
 ): boolean {
-  if (face.gender === "female" && settings.blurFemaleFaces) {
-    return face.genderScore >= genderThreshold;
-  }
-  if (face.gender === "male" && settings.blurMaleFaces) {
-    return face.genderScore >= genderThreshold;
-  }
-  return false;
+  const matchedFemale =
+    face.gender === "female" &&
+    settings.blurFemaleFaces &&
+    face.genderScore >= genderThreshold;
+  const matchedMale =
+    face.gender === "male" &&
+    settings.blurMaleFaces &&
+    face.genderScore >= genderThreshold;
+  return (
+    matchedFemale || matchedMale || isAmbiguousFemaleFallback(face, settings)
+  );
 }
 
 // Evaluate detected faces against confidence, area, age, and gender thresholds
@@ -59,15 +81,16 @@ export function evaluateFaces(
     return { matched: false, confidence: 0 };
   }
 
-  const faceThreshold = 0.58 - settings.strictness * 0.25;
+  const minAreaRatio = Math.max(0.0008, 0.0045 - settings.strictness * 0.0037);
+  const faceThreshold = Math.max(0.22, 0.52 - settings.strictness * 0.3);
 
-  // Human reports genderScore as 2 * |p - 0.5|, so 0.17 corresponds to ~58.5% confidence
-  const genderThreshold = Math.max(0.08, 0.3 - settings.strictness * 0.24);
+  // Human reports genderScore as 2 * |p - 0.5|, so 0.14 corresponds to ~57% confidence
+  const genderThreshold = Math.max(0.05, 0.25 - settings.strictness * 0.2);
   let bestConfidence = 0;
 
   for (const face of faces) {
     if (face.confidence < faceThreshold) continue;
-    if (face.boxAreaRatio < MIN_FACE_AREA_RATIO) continue;
+    if (face.boxAreaRatio < minAreaRatio) continue;
     if (face.age > 0 && face.age < MIN_ADULT_AGE && settings.strictness < 0.9) {
       continue;
     }
