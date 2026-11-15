@@ -4,6 +4,9 @@ import * as ort from "onnxruntime-web/webgpu";
 
 const GENDER_INPUT_SIZE = 96;
 const CROP_SCALE = 1.25;
+const GENDER_PLANE = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
+const singleChwBuffer = new Float32Array(3 * GENDER_PLANE);
+const batchChwBuffers = new Map<number, Float32Array>();
 
 interface GenderPrediction {
   gender: "male" | "female";
@@ -173,8 +176,8 @@ function buildInputTensor(
   ctx.restore();
 
   const { data } = ctx.getImageData(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
-  const pixelCount = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
-  const chw = new Float32Array(3 * pixelCount);
+  const pixelCount = GENDER_PLANE;
+  const chw = singleChwBuffer;
 
   // Convert RGBA HWC bytes to RGB NCHW float32 [0..255] expected by InsightFace genderage
   let offset = 0;
@@ -308,6 +311,15 @@ function fillBatchFacePixels(input: BatchPixelInput): void {
   }
 }
 
+// Reuse one bucket buffer per batch size to avoid multi-megabyte allocations
+function getBatchBuffer(bucket: number): Float32Array {
+  const existing = batchChwBuffers.get(bucket);
+  if (existing) return existing;
+  const created = new Float32Array(bucket * 3 * GENDER_PLANE);
+  batchChwBuffers.set(bucket, created);
+  return created;
+}
+
 // Classify a batch of face crops in one ONNX call using bucketed sizes on WebGPU
 export async function classifyFaceBatchGenderAge(
   items: readonly BatchGenderItem[],
@@ -318,8 +330,7 @@ export async function classifyFaceBatchGenderAge(
   const bucket = useWebGpu
     ? ([4, 8, 16, 32].find((size) => size >= items.length) ?? items.length)
     : items.length;
-  const plane = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
-  const batchChw = new Float32Array(bucket * 3 * plane);
+  const batchChw = getBatchBuffer(bucket);
   const ctx = getCropSurface();
 
   for (const [idx, item] of items.entries()) {
