@@ -27,6 +27,7 @@ let offscreenCreating: Promise<void> | undefined;
 let offscreenReady: Promise<void> | undefined;
 let cachedStats: GazeGuardStats | undefined;
 let cachedSettings: GazeGuardSettings | undefined;
+let settingsGeneration = 0;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
 let statsWriteQueue: Promise<void> = Promise.resolve();
 
@@ -40,8 +41,11 @@ async function hasOffscreenDocument(): Promise<boolean> {
 
 // Load settings once per service-worker lifetime and refresh on storage changes
 async function getSettings(): Promise<GazeGuardSettings> {
-  cachedSettings ??= await loadSettings();
-  return cachedSettings;
+  if (cachedSettings) return cachedSettings;
+  const generation = settingsGeneration;
+  const loaded = await loadSettings();
+  if (generation === settingsGeneration) cachedSettings = loaded;
+  return loaded;
 }
 
 // Wait until offscreen.html has registered its runtime.onMessage listener
@@ -299,6 +303,7 @@ export default defineBackground(() => {
     if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
       return;
     }
+    settingsGeneration += 1;
     cachedSettings = undefined;
     void updateActionBadge();
   });
