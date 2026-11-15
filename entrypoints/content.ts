@@ -38,9 +38,12 @@ import { trackVideoElement } from "@/lib/videoTracker.ts";
 const scannedSignatures = new WeakMap<HTMLElement, string>();
 const MAX_CONCURRENT_ANALYSES = 4;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
+const CAPTURE_CACHE_LIMIT = 96;
+const CAPTURE_CACHE_MAX_URL_LENGTH = 2048;
 const pageResponseCache = new LruCache<string, AnalyzeMediaResponse>(
   PAGE_RESPONSE_CACHE_LIMIT,
 );
+const capturedPayloadCache = new LruCache<string, string>(CAPTURE_CACHE_LIMIT);
 interface QueuedAnalysis {
   element: HTMLElement;
   signature: string;
@@ -186,6 +189,22 @@ interface StaticPayload {
   dataUrl?: string;
 }
 
+// Reuse captured pixels for repeated image URLs such as avatars and gallery cards
+function captureImageDataUrlCached(
+  element: HTMLImageElement,
+  src: string,
+): string | undefined {
+  const cached = capturedPayloadCache.get(src);
+  if (cached !== undefined) return cached.length > 0 ? cached : undefined;
+  const dataUrl = captureImageDataUrl(
+    element,
+    element.naturalWidth,
+    element.naturalHeight,
+  );
+  capturedPayloadCache.set(src, dataUrl ?? "");
+  return dataUrl;
+}
+
 function extractImagePayload(
   element: HTMLImageElement,
 ): StaticPayload | undefined {
@@ -200,11 +219,14 @@ function extractImagePayload(
   if (src.startsWith("data:image/") && src.length <= 24_000) {
     return { mediaKind: "image", src, dataUrl: src };
   }
-  const dataUrl = captureImageDataUrl(
-    element,
-    element.naturalWidth,
-    element.naturalHeight,
-  );
+  const dataUrl =
+    src.length <= CAPTURE_CACHE_MAX_URL_LENGTH
+      ? captureImageDataUrlCached(element, src)
+      : captureImageDataUrl(
+          element,
+          element.naturalWidth,
+          element.naturalHeight,
+        );
   return { mediaKind: "image", src, ...(dataUrl ? { dataUrl } : {}) };
 }
 
