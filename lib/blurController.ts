@@ -57,6 +57,7 @@ html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover {
 `
     : "";
 
+  // Return full-element and feathered region-overlay CSS rules
   return `
 ${preloadRule}
 .${CLASS_BLUR},
@@ -79,11 +80,13 @@ ${preloadRule}
   top: 0 !important;
   left: 0 !important;
   pointer-events: none !important;
-  border-radius: 16px !important;
+  border-radius: 24px !important;
   backdrop-filter: ${blurFilter} !important;
   -webkit-backdrop-filter: ${blurFilter} !important;
-  background: rgba(15, 23, 42, 0.12) !important;
-  will-change: transform, width, height !important;
+  background: rgba(15, 23, 42, 0.22) !important;
+  -webkit-mask-image: radial-gradient(ellipse 94% 94% at 50% 50%, #000 70%, transparent 100%) !important;
+  mask-image: radial-gradient(ellipse 94% 94% at 50% 50%, #000 70%, transparent 100%) !important;
+  will-change: transform !important;
 }
 ${hoverRule}
 `;
@@ -98,44 +101,189 @@ function getOverlayRoot(): HTMLDivElement {
   return created;
 }
 
-// Hide overlays when host element is detached, offscreen, or temporarily revealed
+interface PixelRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+// Map normalized image boxes through CSS object-fit so cropped thumbnails align accurately
+export function computeRenderedContentBox(
+  rect: PixelRect,
+  naturalWidth: number,
+  naturalHeight: number,
+  objectFit: string,
+): PixelRect {
+  if (
+    naturalWidth <= 0 ||
+    naturalHeight <= 0 ||
+    rect.width <= 0 ||
+    rect.height <= 0
+  ) {
+    return rect;
+  }
+  if (
+    objectFit !== "contain" &&
+    objectFit !== "cover" &&
+    objectFit !== "scale-down"
+  ) {
+    return rect;
+  }
+
+  const scaleX = rect.width / naturalWidth;
+  const scaleY = rect.height / naturalHeight;
+  let scale =
+    objectFit === "cover" ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+  if (objectFit === "scale-down") {
+    scale = Math.min(1, scale);
+  }
+  const width = naturalWidth * scale;
+  const height = naturalHeight * scale;
+  return {
+    left: rect.left + (rect.width - width) / 2,
+    top: rect.top + (rect.height - height) / 2,
+    width,
+    height,
+  };
+}
+
+function boxesOverlap(a: NormalizedBox, b: NormalizedBox): boolean {
+  const ix = Math.max(
+    0,
+    Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x),
+  );
+  const iy = Math.max(
+    0,
+    Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y),
+  );
+  const inter = ix * iy;
+  if (inter <= 0) return false;
+  const minArea = Math.min(a.width * a.height, b.width * b.height);
+  return minArea > 0 && inter / minArea >= 0.35;
+}
+
+// Merge overlapping region boxes to minimize GPU backdrop-filter compositing layers
+export function mergeOverlappingRegions(
+  regions: readonly NormalizedBox[],
+): NormalizedBox[] {
+  const merged: NormalizedBox[] = [];
+  for (const box of regions) {
+    const matchIdx = merged.findIndex((existing) =>
+      boxesOverlap(existing, box),
+    );
+    if (matchIdx === -1) {
+      merged.push({ ...box });
+      continue;
+    }
+    const existing = merged.at(matchIdx);
+    if (!existing) continue;
+    const x = Math.min(existing.x, box.x);
+    const y = Math.min(existing.y, box.y);
+    const right = Math.max(existing.x + existing.width, box.x + box.width);
+    const bottom = Math.max(existing.y + existing.height, box.y + box.height);
+    merged.splice(matchIdx, 1, { x, y, width: right - x, height: bottom - y });
+  }
+  return merged;
+}
+
+const CLIP_OVERFLOW_MODES = new Set(["hidden", "clip", "scroll", "auto"]);
+
+function getVisibleClipRect(element: HTMLElement, rect: DOMRect): PixelRect {
+  let left = Math.max(0, rect.left);
+  let top = Math.max(0, rect.top);
+  let right = Math.min(window.innerWidth, rect.right);
+  let bottom = Math.min(window.innerHeight, rect.bottom);
+
+  let parent = element.parentElement;
+  for (let depth = 0; parent && depth < 6; depth += 1) {
+    const style = getComputedStyle(parent);
+    if (
+      CLIP_OVERFLOW_MODES.has(style.overflowX) ||
+      CLIP_OVERFLOW_MODES.has(style.overflowY)
+    ) {
+      const pRect = parent.getBoundingClientRect();
+      left = Math.max(left, pRect.left);
+      top = Math.max(top, pRect.top);
+      right = Math.min(right, pRect.right);
+      bottom = Math.min(bottom, pRect.bottom);
+    }
+    parent = parent.parentElement;
+  }
+
+  return {
+    left,
+    top,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
+  };
+}
+
+// Hide overlays when host element is detached, occluded, offscreen, or temporarily revealed
 function isElementHiddenForOverlay(
   element: HTMLElement,
   rect: DOMRect,
+  clipRect: PixelRect,
 ): boolean {
+  const invisible = !element.checkVisibility({
+    checkOpacity: true,
+    checkVisibilityCSS: true,
+  });
   const offscreen =
     rect.width < 8 ||
     rect.height < 8 ||
-    rect.bottom < 0 ||
-    rect.top > window.innerHeight ||
-    rect.right < 0 ||
-    rect.left > window.innerWidth;
+    clipRect.width < 6 ||
+    clipRect.height < 6;
   return (
+    invisible ||
     offscreen ||
     element.classList.contains(CLASS_REVEALED) ||
     element.dataset["ggHoverRevealed"] === "true"
   );
 }
 
-function positionRegionRecord(
-  element: HTMLElement,
-  record: RegionRecord,
-  rect: DOMRect,
-): void {
-  const hidden = isElementHiddenForOverlay(element, rect);
+interface OverlayMeasurement {
+  element: HTMLElement;
+  record: RegionRecord;
+  rect: DOMRect;
+  contentRect: PixelRect;
+  clipRect: PixelRect;
+}
 
-  for (const [index, overlay] of record.overlays.entries()) {
-    const box = record.regions.at(index);
+function positionRegionRecord(item: OverlayMeasurement): void {
+  const hidden = isElementHiddenForOverlay(
+    item.element,
+    item.rect,
+    item.clipRect,
+  );
+  const clipRight = item.clipRect.left + item.clipRect.width;
+  const clipBottom = item.clipRect.top + item.clipRect.height;
+
+  for (const [index, overlay] of item.record.overlays.entries()) {
+    const box = item.record.regions.at(index);
     if (!box) continue;
     if (hidden) {
       overlay.style.display = "none";
       continue;
     }
 
-    const left = rect.left + box.x * rect.width;
-    const top = rect.top + box.y * rect.height;
-    const width = Math.max(12, box.width * rect.width);
-    const height = Math.max(12, box.height * rect.height);
+    const rawLeft = item.contentRect.left + box.x * item.contentRect.width;
+    const rawTop = item.contentRect.top + box.y * item.contentRect.height;
+    const rawRight = rawLeft + Math.max(12, box.width * item.contentRect.width);
+    const rawBottom =
+      rawTop + Math.max(12, box.height * item.contentRect.height);
+
+    const left = Math.max(rawLeft, item.clipRect.left);
+    const top = Math.max(rawTop, item.clipRect.top);
+    const right = Math.min(rawRight, clipRight);
+    const bottom = Math.min(rawBottom, clipBottom);
+    const width = right - left;
+    const height = bottom - top;
+    if (width < 6 || height < 6) {
+      overlay.style.display = "none";
+      continue;
+    }
+
     overlay.style.display = "block";
     overlay.style.transform = `translate3d(${String(Math.round(left))}px, ${String(Math.round(top))}px, 0)`;
     overlay.style.width = `${String(Math.round(width))}px`;
@@ -146,26 +294,29 @@ function positionRegionRecord(
 // Batch all DOM geometry reads before style writes to prevent layout thrashing
 function syncAllOverlays(): void {
   syncRafId = 0;
-  const measurements: {
-    element: HTMLElement;
-    record: RegionRecord;
-    rect: DOMRect;
-  }[] = [];
+  const measurements: OverlayMeasurement[] = [];
 
   for (const [element, record] of regionRecords) {
     if (!element.isConnected) {
       clearRegionOverlays(element);
       continue;
     }
-    measurements.push({
-      element,
-      record,
-      rect: element.getBoundingClientRect(),
-    });
+    const rect = element.getBoundingClientRect();
+    const clipRect = getVisibleClipRect(element, rect);
+    const contentRect =
+      element instanceof HTMLImageElement
+        ? computeRenderedContentBox(
+            rect,
+            element.naturalWidth,
+            element.naturalHeight,
+            getComputedStyle(element).objectFit,
+          )
+        : rect;
+    measurements.push({ element, record, rect, contentRect, clipRect });
   }
 
   for (const item of measurements) {
-    positionRegionRecord(item.element, item.record, item.rect);
+    positionRegionRecord(item);
   }
 }
 
@@ -199,6 +350,7 @@ function clearRegionOverlays(element: HTMLElement): void {
   delete element.dataset["ggHoverRevealed"];
 }
 
+// Delay hover-reveal on region overlays and re-hide immediately on leave
 function attachHoverListeners(element: HTMLElement): void {
   if (hoverAttached.has(element)) return;
   hoverAttached.add(element);
@@ -232,15 +384,16 @@ function applyRegionOverlays(
   ensureOverlayListeners();
   clearRegionOverlays(element);
 
+  const mergedRegions = mergeOverlappingRegions(regions);
   const root = getOverlayRoot();
-  const overlays = regions.map(() => {
+  const overlays = mergedRegions.map(() => {
     const overlay = document.createElement("div");
     overlay.className = CLASS_REGION_OVERLAY;
     root.append(overlay);
     return overlay;
   });
 
-  regionRecords.set(element, { regions, overlays });
+  regionRecords.set(element, { regions: mergedRegions, overlays });
   element.classList.add(CLASS_REGION_BLUR);
   resizeObserver?.observe(element);
   attachHoverListeners(element);
