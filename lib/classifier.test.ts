@@ -90,6 +90,36 @@ describe("evaluateFaces", () => {
 
     expect(result.matched).toBe(true);
   });
+
+  it("handles Human genderScore scale and skips young children in balanced mode", () => {
+    const adultResult = evaluateFaces(
+      [
+        {
+          confidence: 0.91,
+          gender: "female",
+          genderScore: 0.17,
+          age: 29.3,
+          boxAreaRatio: 0.018,
+        },
+      ],
+      DEFAULT_SETTINGS,
+    );
+    const childResult = evaluateFaces(
+      [
+        {
+          confidence: 0.9,
+          gender: "female",
+          genderScore: 0.28,
+          age: 4.1,
+          boxAreaRatio: 0.21,
+        },
+      ],
+      DEFAULT_SETTINGS,
+    );
+
+    expect(adultResult.matched).toBe(true);
+    expect(childResult.matched).toBe(false);
+  });
 });
 
 // Verify instant policy re-evaluation without re-running model inference
