@@ -2,7 +2,7 @@
 
 import * as ort from "onnxruntime-web/wasm";
 
-import { ensureOrtWasmEnv } from "./genderClassifier.ts";
+import { createOrtSession } from "./genderClassifier.ts";
 import type { NormalizedBox } from "./types.ts";
 
 const YOLO_INPUT_SIZE = 640;
@@ -10,6 +10,8 @@ const YOLO_PERSON_THRESHOLD = 0.28;
 const YOLO_NMS_IOU_THRESHOLD = 0.45;
 const YOLO_MAX_PERSONS = 16;
 const YOLO_NUM_ANCHORS = 8400;
+const YOLO_INV_255 = 1 / 255;
+const yoloChwBuffer = new Float32Array(3 * YOLO_INPUT_SIZE * YOLO_INPUT_SIZE);
 
 export interface PersonDetection {
   confidence: number;
@@ -36,16 +38,12 @@ function getYoloContext(): CanvasRenderingContext2D {
 
 // Lazily load and cache the local YOLOv8n ONNX session
 export function getPersonDetectorSession(): Promise<ort.InferenceSession> {
-  yoloSessionPromise ??= (async () => {
-    ensureOrtWasmEnv();
-    const modelUrl = browser.runtime.getURL("/models/yolov8n.onnx");
-    return ort.InferenceSession.create(modelUrl, {
-      executionProviders: ["wasm"],
-    });
-  })().catch((error: unknown) => {
-    yoloSessionPromise = undefined;
-    throw error;
-  });
+  yoloSessionPromise ??= createOrtSession("/models/yolov8n.onnx").catch(
+    (error: unknown) => {
+      yoloSessionPromise = undefined;
+      throw error;
+    },
+  );
   return yoloSessionPromise;
 }
 
@@ -76,14 +74,14 @@ function buildYoloTensor(bitmap: ImageBitmap): {
 
   const { data } = ctx.getImageData(0, 0, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE);
   const pixelCount = YOLO_INPUT_SIZE * YOLO_INPUT_SIZE;
-  const chw = new Float32Array(3 * pixelCount);
+  const chw = yoloChwBuffer;
 
   // Normalize RGB channels to [0, 1] NCHW layout expected by YOLOv8
   for (let i = 0; i < pixelCount; i++) {
     const offset = i * 4;
-    chw[i + 0] = (data[offset + 0] ?? 0) / 255;
-    chw[pixelCount + i] = (data[offset + 1] ?? 0) / 255;
-    chw[2 * pixelCount + i] = (data[offset + 2] ?? 0) / 255;
+    chw[i + 0] = (data[offset + 0] ?? 0) * YOLO_INV_255;
+    chw[pixelCount + i] = (data[offset + 1] ?? 0) * YOLO_INV_255;
+    chw[2 * pixelCount + i] = (data[offset + 2] ?? 0) * YOLO_INV_255;
   }
 
   return {

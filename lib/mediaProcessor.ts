@@ -44,7 +44,7 @@ export function captureImageDataUrl(
     canvas.height = dims.height;
     ctx.clearRect(0, 0, dims.width, dims.height);
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/webp", 0.75);
+    return canvas.toDataURL("image/jpeg", 0.82);
   } catch {
     return undefined;
   }

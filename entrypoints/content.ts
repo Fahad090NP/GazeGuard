@@ -30,7 +30,20 @@ import { trackVideoElement } from "@/lib/videoTracker.ts";
 
 // Track element signatures to avoid re-scanning identical media URLs
 const scannedSignatures = new WeakMap<HTMLElement, string>();
-const MAX_CONCURRENT_ANALYSES = 4;
+const MAX_CONCURRENT_ANALYSES = 1;
+const PAGE_RESPONSE_CACHE_LIMIT = 500;
+const pageResponseCache = new Map<string, AnalyzeMediaResponse>();
+
+function cachePageResponse(
+  signature: string,
+  response: AnalyzeMediaResponse,
+): void {
+  if (pageResponseCache.size >= PAGE_RESPONSE_CACHE_LIMIT) {
+    const oldest = pageResponseCache.keys().next().value;
+    if (oldest !== undefined) pageResponseCache.delete(oldest);
+  }
+  pageResponseCache.set(signature, response);
+}
 interface QueuedAnalysis {
   element: HTMLElement;
   isVisible: () => boolean;
@@ -132,6 +145,18 @@ function extractStaticPayload(
     : undefined;
 }
 
+function tryApplyCachedImage(element: HTMLElement): boolean {
+  if (!(element instanceof HTMLImageElement)) return false;
+  const src = element.currentSrc || element.src;
+  if (!src || isSkippableUrl(src)) return false;
+  const quickSig = `image:${src}`;
+  const cached = pageResponseCache.get(quickSig);
+  if (!cached) return false;
+  scannedSignatures.set(element, quickSig);
+  applyDecision(element, cached.decision, cached.raw);
+  return true;
+}
+
 function analyzeStaticElement(
   element: HTMLElement,
   settings: GazeGuardSettings,
@@ -140,6 +165,7 @@ function analyzeStaticElement(
   const { width, height } = getElementSize(element);
   if (!isEligibleDimensions(width, height, settings.minMediaSizePx)) return;
   if (isDecorativeUiElement(element, width, height)) return;
+  if (tryApplyCachedImage(element)) return;
 
   const payload = extractStaticPayload(element, settings);
   if (!payload) return;
@@ -148,6 +174,12 @@ function analyzeStaticElement(
   const signature = `${payload.mediaKind}:${payload.src}`;
   if (scannedSignatures.get(element) === signature) return;
   scannedSignatures.set(element, signature);
+
+  const cached = pageResponseCache.get(signature);
+  if (cached) {
+    applyDecision(element, cached.decision, cached.raw);
+    return;
+  }
 
   markPendingBlur(element, settings);
 
@@ -163,6 +195,7 @@ function analyzeStaticElement(
       });
 
       if (response.ok) {
+        cachePageResponse(signature, response);
         applyDecision(element, response.decision, response.raw);
         return;
       }
@@ -317,7 +350,9 @@ export default defineContentScript({
       }
     });
 
+    // Clear page-local cache and re-evaluate tracked media when settings change
     browser.storage.onChanged.addListener(() => {
+      pageResponseCache.clear();
       void loadSettings().then((next) => {
         settings = next;
         reevaluateTrackedElements(settings, isSiteActive());

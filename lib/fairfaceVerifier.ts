@@ -1,12 +1,16 @@
 // FairFace ONNX Stage-2 gender verifier using 5-point ArcFace landmark alignment.
 
 import * as ort from "onnxruntime-web/wasm";
-import { browser } from "wxt/browser";
+
+import { createOrtSession } from "./genderClassifier.ts";
 
 const FAIRFACE_INPUT_SIZE = 224;
 const FAIRFACE_MEAN = [0.485, 0.456, 0.406] as const;
 const FAIRFACE_STD = [0.229, 0.224, 0.225] as const;
 const FAIRFACE_FEMALE_CLASS_ID = 1;
+const fairfaceChwBuffer = new Float32Array(
+  3 * FAIRFACE_INPUT_SIZE * FAIRFACE_INPUT_SIZE,
+);
 
 // FairFace 224x224 5-point reference landmarks (~0.25 bbox padding for hair and jawline context)
 const ARCFACE_224_TEMPLATE: readonly (readonly [number, number])[] = [
@@ -38,16 +42,13 @@ function getAlignContext(): {
   return { canvas: alignCanvas, ctx: alignCtx };
 }
 
-function getFairFaceSession(): Promise<ort.InferenceSession> {
-  fairfaceSessionPromise ??= (async () => {
-    const modelUrl = browser.runtime.getURL("/models/fairface.onnx");
-    return ort.InferenceSession.create(modelUrl, {
-      executionProviders: ["wasm"],
-    });
-  })().catch((error: unknown) => {
-    fairfaceSessionPromise = undefined;
-    throw error;
-  });
+export function getFairFaceSession(): Promise<ort.InferenceSession> {
+  fairfaceSessionPromise ??= createOrtSession("/models/fairface.onnx").catch(
+    (error: unknown) => {
+      fairfaceSessionPromise = undefined;
+      throw error;
+    },
+  );
   return fairfaceSessionPromise;
 }
 
@@ -121,24 +122,23 @@ function buildFairFaceTensor(
     FAIRFACE_INPUT_SIZE,
   );
   const planeSize = FAIRFACE_INPUT_SIZE * FAIRFACE_INPUT_SIZE;
-  const chw = new Float32Array(3 * planeSize);
+  const chw = fairfaceChwBuffer;
   const [meanR, meanG, meanB] = FAIRFACE_MEAN;
   const [stdR, stdG, stdB] = FAIRFACE_STD;
+  const inv255StdR = 1 / (255 * stdR);
+  const inv255StdG = 1 / (255 * stdG);
+  const inv255StdB = 1 / (255 * stdB);
+  const biasR = meanR / stdR;
+  const biasG = meanG / stdG;
+  const biasB = meanB / stdB;
 
-  const rChannel: number[] = [];
-  const gChannel: number[] = [];
-  const bChannel: number[] = [];
-
-  // Normalize RGB channels to ImageNet mean/std in CHW layout
+  // Normalize RGB channels to ImageNet mean/std directly in CHW buffer
   for (let i = 0; i < planeSize; i += 1) {
     const p = i * 4;
-    rChannel.push(((data.at(p) ?? 0) / 255 - meanR) / stdR);
-    gChannel.push(((data.at(p + 1) ?? 0) / 255 - meanG) / stdG);
-    bChannel.push(((data.at(p + 2) ?? 0) / 255 - meanB) / stdB);
+    chw[i + 0] = (data[p + 0] ?? 0) * inv255StdR - biasR;
+    chw[planeSize + i] = (data[p + 1] ?? 0) * inv255StdG - biasG;
+    chw[planeSize * 2 + i] = (data[p + 2] ?? 0) * inv255StdB - biasB;
   }
-  chw.set(rChannel, 0);
-  chw.set(gChannel, planeSize);
-  chw.set(bChannel, planeSize * 2);
 
   return new ort.Tensor("float32", chw, [
     1,

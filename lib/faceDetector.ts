@@ -2,13 +2,17 @@
 
 import * as ort from "onnxruntime-web/wasm";
 
-import { ensureOrtWasmEnv } from "./genderClassifier.ts";
+import { createOrtSession } from "./genderClassifier.ts";
 
 const SCRFD_INPUT_SIZE = 384;
 const SCRFD_SCORE_THRESHOLD = 0.3;
 const SCRFD_NMS_IOU_THRESHOLD = 0.4;
 const SCRFD_MAX_FACES = 24;
 const STRIDES = [8, 16, 32] as const;
+const SCRFD_INV_128 = 1 / 128;
+const scrfdChwBuffer = new Float32Array(
+  3 * SCRFD_INPUT_SIZE * SCRFD_INPUT_SIZE,
+);
 
 export interface ScrfdFaceDetection {
   confidence: number;
@@ -29,6 +33,7 @@ let scrfdSessionPromise: Promise<ort.InferenceSession> | undefined;
 let scrfdCanvas: HTMLCanvasElement | undefined;
 let scrfdCtx: CanvasRenderingContext2D | undefined;
 
+// Lazily allocate and reuse the SCRFD preprocessing canvas context
 function getScrfdContext(): {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
@@ -48,16 +53,12 @@ function getScrfdContext(): {
 
 // Lazily load and cache the local SCRFD-500M ONNX inference session
 export function getFaceDetectorSession(): Promise<ort.InferenceSession> {
-  scrfdSessionPromise ??= (async () => {
-    ensureOrtWasmEnv();
-    const modelUrl = browser.runtime.getURL("/models/det_500m.onnx");
-    return ort.InferenceSession.create(modelUrl, {
-      executionProviders: ["wasm"],
-    });
-  })().catch((error: unknown) => {
-    scrfdSessionPromise = undefined;
-    throw error;
-  });
+  scrfdSessionPromise ??= createOrtSession("/models/det_500m.onnx").catch(
+    (error: unknown) => {
+      scrfdSessionPromise = undefined;
+      throw error;
+    },
+  );
   return scrfdSessionPromise;
 }
 
@@ -85,14 +86,14 @@ function buildScrfdTensor(bitmap: ImageBitmap): {
 
   const { data } = ctx.getImageData(0, 0, SCRFD_INPUT_SIZE, SCRFD_INPUT_SIZE);
   const pixelCount = SCRFD_INPUT_SIZE * SCRFD_INPUT_SIZE;
-  const chw = new Float32Array(3 * pixelCount);
+  const chw = scrfdChwBuffer;
 
   // Normalize RGB channels with SCRFD mean 127.5 and scale 128.0
   for (let i = 0; i < pixelCount; i++) {
     const offset = i * 4;
-    chw[i + 0] = ((data[offset + 0] ?? 0) - 127.5) / 128;
-    chw[pixelCount + i] = ((data[offset + 1] ?? 0) - 127.5) / 128;
-    chw[2 * pixelCount + i] = ((data[offset + 2] ?? 0) - 127.5) / 128;
+    chw[i + 0] = ((data[offset + 0] ?? 0) - 127.5) * SCRFD_INV_128;
+    chw[pixelCount + i] = ((data[offset + 1] ?? 0) - 127.5) * SCRFD_INV_128;
+    chw[2 * pixelCount + i] = ((data[offset + 2] ?? 0) - 127.5) * SCRFD_INV_128;
   }
 
   return {

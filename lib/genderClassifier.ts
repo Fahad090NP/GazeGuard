@@ -40,13 +40,29 @@ function getCropSurface(): CanvasRenderingContext2D {
   return cropCtx;
 }
 
-// Initialize ONNX Runtime WASM session for InsightFace genderage model
-async function createGenderSession(): Promise<ort.InferenceSession> {
-  ensureOrtWasmEnv();
-  const modelUrl = browser.runtime.getURL("/models/genderage.onnx");
-  return ort.InferenceSession.create(modelUrl, {
-    executionProviders: ["wasm"],
+let ortCreateQueue: Promise<unknown> = Promise.resolve();
+
+// Create an ONNX Runtime WASM session serialized so initWasm never races
+export function createOrtSession(
+  modelPath: string,
+): Promise<ort.InferenceSession> {
+  const task = ortCreateQueue.then(async () => {
+    ensureOrtWasmEnv();
+    const modelUrl = browser.runtime.getURL(
+      modelPath as Parameters<typeof browser.runtime.getURL>[0],
+    );
+    return ort.InferenceSession.create(modelUrl, {
+      executionProviders: ["wasm"],
+      graphOptimizationLevel: "all",
+    });
   });
+  ortCreateQueue = task.catch(() => false);
+  return task;
+}
+
+// Initialize ONNX Runtime session for InsightFace genderage model
+async function createGenderSession(): Promise<ort.InferenceSession> {
+  return createOrtSession("/models/genderage.onnx");
 }
 
 export function getGenderSession(): Promise<ort.InferenceSession> {
@@ -163,7 +179,7 @@ export async function classifyFaceGenderAge(
   const session = await getGenderSession();
   const primary = await runSingleGenderPass(session, sourceCanvas, box, false);
   const primaryScore = Math.abs(primary.probFemale - 0.5) * 2;
-  if (primaryScore >= 0.7) {
+  if (primaryScore >= 0.5) {
     return toGenderPrediction(primary.probFemale, primary.age);
   }
 
