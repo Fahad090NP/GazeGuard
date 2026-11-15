@@ -576,7 +576,11 @@ export async function decodeMediaBitmap(
       const rawMime = header.split(";")[0];
       const mimeType = rawMime && rawMime.length > 0 ? rawMime : "image/jpeg";
       const binary = atob(sourceUrl.slice(commaIdx + 1));
-      const bytes = Uint8Array.from(binary, (ch) => ch.codePointAt(0) ?? 0);
+      const bytes = new Uint8Array(binary.length);
+      const view = new DataView(bytes.buffer);
+      for (let i = 0; i < binary.length; i += 1) {
+        view.setUint8(i, binary.codePointAt(i) ?? 0);
+      }
       return createImageBitmap(new Blob([bytes], { type: mimeType }));
     }
   }

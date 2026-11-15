@@ -250,7 +250,7 @@ async function checkFairFaceIfNeeded(
   top: CellFaceEntry | undefined,
 ): Promise<void> {
   if (!settings.blurFemaleFaces || settings.blurMaleFaces || !top) return;
-  if (top.gender === "female" || top.genderScore >= 0.92) return;
+  if (top.gender === "female" || top.genderScore >= 0.8) return;
 
   const isFemale = await verifyFemaleWithFairFace(
     scrfdCanvas,

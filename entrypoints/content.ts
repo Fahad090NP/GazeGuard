@@ -33,7 +33,7 @@ import { trackVideoElement } from "@/lib/videoTracker.ts";
 
 // Track element signatures to avoid re-scanning identical media URLs
 const scannedSignatures = new WeakMap<HTMLElement, string>();
-const MAX_CONCURRENT_ANALYSES = 1;
+const MAX_CONCURRENT_ANALYSES = 4;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
 const pageResponseCache = new Map<string, AnalyzeMediaResponse>();
 
@@ -111,17 +111,18 @@ async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
 
 function pumpAnalysisQueue(): void {
   flushScheduled = false;
-  if (activeAnalyses >= MAX_CONCURRENT_ANALYSES || analysisQueue.length === 0) {
-    return;
-  }
-  const batch = takeVisibleBatch();
-  if (batch.length === 0) return;
 
-  activeAnalyses += 1;
-  void processQueuedBatch(batch).finally(() => {
-    activeAnalyses -= 1;
-    pumpAnalysisQueue();
-  });
+  // Pipeline up to MAX_CONCURRENT_ANALYSES batches of 10 simultaneously
+  while (activeAnalyses < MAX_CONCURRENT_ANALYSES && analysisQueue.length > 0) {
+    const batch = takeVisibleBatch();
+    if (batch.length === 0) break;
+
+    activeAnalyses += 1;
+    void processQueuedBatch(batch).finally(() => {
+      activeAnalyses -= 1;
+      pumpAnalysisQueue();
+    });
+  }
 }
 
 // Micro-batch queued elements so initial page scans run in one GPU atlas pass
@@ -398,6 +399,7 @@ export default defineContentScript({
     browser.storage.onChanged.addListener(() => {
       pageResponseCache.clear();
       void loadSettings().then((next) => {
+        // Re-apply updated settings and resume DOM observation if active
         settings = next;
         reevaluateTrackedElements(settings, isSiteActive());
         if (isSiteActive()) {
