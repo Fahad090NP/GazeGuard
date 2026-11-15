@@ -115,41 +115,52 @@ async function sampleVideoFrame(
   }
 }
 
-async function processTick(state: VideoState): Promise<void> {
-  const { video, options } = state;
-  if (state.disposed || !video.isConnected) {
-    state.disposed = true;
-    clearScheduledTick(state);
-    return;
-  }
+interface TickPlan {
+  nextDelay: number;
+  shouldSample: boolean;
+}
 
-  const settings = options.getSettings();
-  if (!options.isSiteActive() || !settings.blurVideos) {
-    clearBlur(video);
-    scheduleTick(state, IDLE_CHECK_MS);
-    return;
-  }
-
-  // Paused or off-screen videos only need an occasional settings re-check
+// Decide whether this tick samples and when the next tick should run
+function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
+  const video = state.video;
   if (!state.visible || video.paused || video.ended) {
-    scheduleTick(state, IDLE_CHECK_MS);
-    return;
+    return { nextDelay: IDLE_CHECK_MS, shouldSample: false };
   }
 
   const intervalMs = 1000 / Math.max(1, settings.maxVideoFps);
-  if (state.inFlight) {
-    scheduleTick(state, intervalMs);
-    return;
-  }
+  if (state.inFlight) return { nextDelay: intervalMs, shouldSample: false };
 
   const waitMs = state.lastSampleMs + intervalMs - performance.now();
-  if (waitMs > 0) {
-    scheduleTick(state, waitMs);
-    return;
-  }
+  if (waitMs > 0) return { nextDelay: waitMs, shouldSample: false };
+  return { nextDelay: intervalMs, shouldSample: true };
+}
 
-  await sampleVideoFrame(state, options.analyze, performance.now());
-  scheduleTick(state, intervalMs);
+async function processTick(state: VideoState): Promise<void> {
+  let nextDelay = IDLE_CHECK_MS;
+  try {
+    const { video, options } = state;
+    if (state.disposed || !video.isConnected) {
+      state.disposed = true;
+      return;
+    }
+
+    const settings = options.getSettings();
+    if (!options.isSiteActive() || !settings.blurVideos) {
+      clearBlur(video);
+      return;
+    }
+
+    const plan = planTick(state, settings);
+    nextDelay = plan.nextDelay;
+    if (plan.shouldSample) {
+      await sampleVideoFrame(state, options.analyze, performance.now());
+    }
+  } catch (error) {
+    console.warn("[GazeGuard] Video tick failed:", error);
+  } finally {
+    // Always keep the loop alive, even after a transient capture or IPC failure
+    scheduleTick(state, nextDelay);
+  }
 }
 
 // Start or update visibility for a video element without mutating its DOM attributes
