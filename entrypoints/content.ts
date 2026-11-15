@@ -8,6 +8,7 @@ import {
   syncBlurStyles,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
+import { MAX_BATCH_SIZE } from "@/lib/constants.ts";
 import {
   collectMediaElements,
   extractBackgroundUrl,
@@ -22,6 +23,8 @@ import {
   saveSettings,
 } from "@/lib/storage.ts";
 import type {
+  AnalyzeBatchRequest,
+  AnalyzeBatchResponse,
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   GazeGuardSettings,
@@ -46,37 +49,88 @@ function cachePageResponse(
 }
 interface QueuedAnalysis {
   element: HTMLElement;
+  signature: string;
+  request: AnalyzeMediaRequest;
   isVisible: () => boolean;
-  task: () => Promise<void>;
 }
 
 const analysisQueue: QueuedAnalysis[] = [];
 let activeAnalyses = 0;
+let flushScheduled = false;
 
-function pumpAnalysisQueue(): void {
-  while (activeAnalyses < MAX_CONCURRENT_ANALYSES && analysisQueue.length > 0) {
+function takeVisibleBatch(): QueuedAnalysis[] {
+  const batch: QueuedAnalysis[] = [];
+  while (batch.length < MAX_BATCH_SIZE && analysisQueue.length > 0) {
     // Prioritize currently visible elements ahead of scrolled-past ones
     const visibleIndex = analysisQueue.findIndex((item) => item.isVisible());
     const nextIndex = visibleIndex === -1 ? 0 : visibleIndex;
     const [nextItem] = analysisQueue.splice(nextIndex, 1);
-    if (!nextItem) break;
+    if (nextItem) batch.push(nextItem);
+  }
+  return batch;
+}
 
-    activeAnalyses += 1;
-    void nextItem.task().finally(() => {
-      activeAnalyses -= 1;
-      pumpAnalysisQueue();
-    });
+function applyBatchResults(
+  batch: readonly QueuedAnalysis[],
+  response: AnalyzeBatchResponse | undefined,
+): void {
+  if (!response?.ok) {
+    console.warn(
+      "[GazeGuard] Batch response not ok:",
+      response?.error ?? "undefined",
+    );
+  }
+  for (const [idx, entry] of batch.entries()) {
+    const result = response?.ok ? response.results.at(idx) : undefined;
+    if (result?.ok) {
+      cachePageResponse(entry.signature, result);
+      applyDecision(entry.element, result.decision, result.raw);
+    } else {
+      clearBlur(entry.element);
+    }
   }
 }
 
-// Dispatch queued element analyses while keeping active IPC within GPU limits
-function enqueueElementAnalysis(
-  element: HTMLElement,
-  isVisible: () => boolean,
-  task: () => Promise<void>,
-): void {
-  analysisQueue.push({ element, isVisible, task });
-  pumpAnalysisQueue();
+async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
+  try {
+    const response = await browser.runtime.sendMessage<
+      AnalyzeBatchRequest,
+      AnalyzeBatchResponse | undefined
+    >({
+      type: "analyzeBatch",
+      items: batch.map((entry) => entry.request),
+    });
+    applyBatchResults(batch, response);
+  } catch (error) {
+    for (const entry of batch) {
+      clearBlur(entry.element);
+    }
+    console.warn("[GazeGuard] Batch analysis failed:", error);
+  }
+}
+
+function pumpAnalysisQueue(): void {
+  flushScheduled = false;
+  if (activeAnalyses >= MAX_CONCURRENT_ANALYSES || analysisQueue.length === 0) {
+    return;
+  }
+  const batch = takeVisibleBatch();
+  if (batch.length === 0) return;
+
+  activeAnalyses += 1;
+  void processQueuedBatch(batch).finally(() => {
+    activeAnalyses -= 1;
+    pumpAnalysisQueue();
+  });
+}
+
+// Micro-batch queued elements so initial page scans run in one GPU atlas pass
+function enqueueElementAnalysis(item: QueuedAnalysis): void {
+  analysisQueue.push(item);
+  if (!flushScheduled) {
+    flushScheduled = true;
+    queueMicrotask(pumpAnalysisQueue);
+  }
 }
 
 async function sendAnalyzeRequest(
@@ -183,27 +237,17 @@ function analyzeStaticElement(
 
   markPendingBlur(element, settings);
 
-  enqueueElementAnalysis(element, isVisible, async () => {
-    // Always clear pending blur if background/offscreen inference fails
-    try {
-      const response = await sendAnalyzeRequest({
-        type: "analyzeMedia",
-        key: buildMediaKey(payload.src, element),
-        mediaKind: payload.mediaKind,
-        src: payload.src,
-        ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
-      });
-
-      if (response.ok) {
-        cachePageResponse(signature, response);
-        applyDecision(element, response.decision, response.raw);
-        return;
-      }
-      clearBlur(element);
-    } catch (error) {
-      clearBlur(element);
-      console.warn("[GazeGuard] Static element analysis failed:", error);
-    }
+  enqueueElementAnalysis({
+    element,
+    signature,
+    isVisible,
+    request: {
+      type: "analyzeMedia",
+      key: buildMediaKey(payload.src, element),
+      mediaKind: payload.mediaKind,
+      src: payload.src,
+      ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
+    },
   });
 }
 

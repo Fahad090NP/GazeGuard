@@ -88,8 +88,22 @@ export interface AnalyzeMediaResponse {
   error?: string;
 }
 
+export interface AnalyzeBatchRequest {
+  type: "analyzeBatch";
+  items: readonly AnalyzeMediaRequest[];
+}
+
+export interface AnalyzeBatchResponse {
+  ok: boolean;
+  results: AnalyzeMediaResponse[];
+  batchLatencyMs: number;
+  error?: string;
+}
+
+// Union of all runtime messages exchanged between content, background, and offscreen
 export type RuntimeMessage =
   | AnalyzeMediaRequest
+  | AnalyzeBatchRequest
   | { type: "pingOffscreen" }
   | { type: "getStats" }
   | { type: "resetStats" }

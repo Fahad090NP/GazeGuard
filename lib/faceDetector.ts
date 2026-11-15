@@ -1,8 +1,8 @@
 // InsightFace SCRFD-500M ONNX face detector with 5-point similarity alignment.
 
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web/webgpu";
 
-import { createOrtSession } from "./genderClassifier.ts";
+import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 
 const SCRFD_INPUT_SIZE = 384;
 const SCRFD_SCORE_THRESHOLD = 0.3;
@@ -62,7 +62,7 @@ export function getFaceDetectorSession(): Promise<ort.InferenceSession> {
   return scrfdSessionPromise;
 }
 
-function buildScrfdTensor(bitmap: ImageBitmap): {
+function buildScrfdTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   tensor: ort.Tensor;
   scale: number;
   offsetX: number;
@@ -225,7 +225,9 @@ function collectCandidates(
 }
 
 // Detect faces and 5-point landmarks on the letterboxed SCRFD canvas
-export async function detectFacesScrfd(bitmap: ImageBitmap): Promise<{
+export async function detectFacesScrfd(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+): Promise<{
   faces: ScrfdFaceDetection[];
   canvas: HTMLCanvasElement;
   layout: {
@@ -240,7 +242,9 @@ export async function detectFacesScrfd(bitmap: ImageBitmap): Promise<{
   const prepared = buildScrfdTensor(bitmap);
 
   try {
-    const outputs = await session.run({ [inputName]: prepared.tensor });
+    const outputs = await runOrtSession(session, {
+      [inputName]: prepared.tensor,
+    });
     const candidates = collectCandidates(outputs, session.outputNames);
 
     const faces = applyNms(candidates).map((c) => ({

@@ -1,8 +1,8 @@
 // YOLOv8n ONNX person detector returning normalized full-body bounding boxes.
 
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web/webgpu";
 
-import { createOrtSession } from "./genderClassifier.ts";
+import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 import type { NormalizedBox } from "./types.ts";
 
 const YOLO_INPUT_SIZE = 640;
@@ -51,7 +51,7 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-function buildYoloTensor(bitmap: ImageBitmap): {
+function buildYoloTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   tensor: ort.Tensor;
   offsetX: number;
   offsetY: number;
@@ -163,14 +163,16 @@ function decodePersonBoxes(
 
 // Detect full-body person bounding boxes in normalized [0..1] image coordinates
 export async function detectPersonsYolo(
-  bitmap: ImageBitmap,
+  bitmap: ImageBitmap | HTMLCanvasElement,
 ): Promise<PersonDetection[]> {
   const session = await getPersonDetectorSession();
   const inputName = session.inputNames[0] ?? "images";
   const prepared = buildYoloTensor(bitmap);
 
   try {
-    const outputs = await session.run({ [inputName]: prepared.tensor });
+    const outputs = await runOrtSession(session, {
+      [inputName]: prepared.tensor,
+    });
     const outputTensor = Object.values(outputs)[0];
     const data = outputTensor?.data as Float32Array | undefined;
     const persons = data ? decodePersonBoxes(data, prepared) : [];

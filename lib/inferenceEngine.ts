@@ -49,19 +49,20 @@ interface TfRuntimeLike {
   cast: (tensor: TensorLike, dtype: "float32") => TensorLike;
   div: (tensor: TensorLike, divisor: number) => TensorLike;
   expandDims: (tensor: TensorLike, axis: number) => TensorLike;
+  stack: (tensors: TensorLike[]) => TensorLike;
   browser: {
     fromPixels: (source: HTMLCanvasElement) => TensorLike;
   };
 }
 
-interface EngineState {
+export interface EngineState {
   human: Human;
   nsfwModel: GraphModelLike;
   nsfwCanvas: HTMLCanvasElement;
   nsfwCtx: CanvasRenderingContext2D;
 }
 
-const predictionCache = new LruCache<string, RawPrediction>(
+export const predictionCache = new LruCache<string, RawPrediction>(
   INFERENCE_CACHE_LIMIT,
 );
 const inFlightRequests = new Map<string, Promise<RawPrediction>>();
@@ -130,19 +131,26 @@ async function createEngine(): Promise<EngineState> {
   const { canvas: nsfwCanvas, ctx: nsfwCtx } =
     createCanvasContext(MODEL_INPUT_SIZE);
 
-  // Compile WebGL shaders once at startup so the first real image is fast
+  // Compile WebGL shaders once at startup for batch 1 and batch 4 so dynamic sizes never stall
   nsfwCtx.fillStyle = "#808080";
   nsfwCtx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
-  const warmupTensor = tf.zeros([1, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE, 3]);
-  const warmupOut = nsfwModel.predict(warmupTensor);
-  await warmupOut.data();
-  tf.dispose(warmupTensor);
-  warmupOut.dispose();
+  for (const batch of [1, 4]) {
+    const warmupTensor = tf.zeros([
+      batch,
+      MODEL_INPUT_SIZE,
+      MODEL_INPUT_SIZE,
+      3,
+    ]);
+    const warmupOut = nsfwModel.predict(warmupTensor);
+    await warmupOut.data();
+    tf.dispose(warmupTensor);
+    warmupOut.dispose();
+  }
 
   return { human, nsfwModel, nsfwCanvas, nsfwCtx };
 }
 
-function getEngine(): Promise<EngineState> {
+export function getEngine(): Promise<EngineState> {
   enginePromise ??= createEngine().catch((error: unknown) => {
     enginePromise = undefined;
     throw error;
@@ -158,7 +166,7 @@ interface LetterboxLayout {
 }
 
 // Draw bitmap preserving aspect ratio with neutral gray letterboxing
-function drawLetterboxed(
+export function drawLetterboxed(
   bitmap: ImageBitmap,
   ctx: CanvasRenderingContext2D,
   targetSize: number,
@@ -204,7 +212,7 @@ function toRawNormalizedBox(
 }
 
 // Expand unmatched face box downward and outward to cover torso and shoulders
-function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
+export function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
   const x = clamp01(face.x - face.width * 0.85);
   const y = clamp01(face.y - face.height * 0.35);
   const right = clamp01(face.x + face.width * 1.85);
@@ -304,7 +312,7 @@ function addUnclaimedPersons(ctx: UnclaimedPersonContext): void {
   }
 }
 
-async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
+export async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   const tf = engine.human.tf as unknown as TfRuntimeLike;
   const inputTensor = tf.tidy(() => {
     const pixels = tf.browser.fromPixels(engine.nsfwCanvas);
@@ -329,6 +337,70 @@ async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   }
 }
 
+// Pad partial chunks up to 4 slices so TF.js reuses one pre-compiled shader
+async function runNsfwBatch4Chunk(
+  engine: EngineState,
+  tf: TfRuntimeLike,
+  chunk: readonly ImageBitmap[],
+): Promise<NsfwScores[]> {
+  const inputTensor = tf.tidy(() => {
+    const slices = chunk.map((bitmap) => {
+      drawLetterboxed(bitmap, engine.nsfwCtx, MODEL_INPUT_SIZE);
+      const pixels = tf.browser.fromPixels(engine.nsfwCanvas);
+      return tf.div(tf.cast(pixels, "float32"), 255);
+    });
+    const last = slices.at(-1);
+    while (slices.length < 4 && last) {
+      slices.push(last);
+    }
+    return tf.stack(slices);
+  });
+
+  const outputTensor = engine.nsfwModel.predict(inputTensor);
+  try {
+    const probs = await outputTensor.data();
+    return chunk.map((_, idx) => {
+      const base = idx * 5;
+      return {
+        drawing: probs.at(base) ?? 0,
+        hentai: probs.at(base + 1) ?? 0,
+        neutral: probs.at(base + 2) ?? 0,
+        porn: probs.at(base + 3) ?? 0,
+        sexy: probs.at(base + 4) ?? 0,
+      };
+    });
+  } finally {
+    tf.dispose(inputTensor);
+    outputTensor.dispose();
+  }
+}
+
+// Classify multiple bitmaps in fixed batch-4 WebGL passes to avoid shader recompiles
+export async function classifyNsfwBatch(
+  engine: EngineState,
+  bitmaps: readonly ImageBitmap[],
+): Promise<NsfwScores[]> {
+  if (bitmaps.length === 0) return [];
+  if (bitmaps.length === 1) {
+    const first = bitmaps.at(0);
+    if (!first) return [];
+    drawLetterboxed(first, engine.nsfwCtx, MODEL_INPUT_SIZE);
+    return [await classifyNsfw(engine)];
+  }
+
+  const tf = engine.human.tf as unknown as TfRuntimeLike;
+  const scores: NsfwScores[] = [];
+  for (let start = 0; start < bitmaps.length; start += 4) {
+    const chunkScores = await runNsfwBatch4Chunk(
+      engine,
+      tf,
+      bitmaps.slice(start, start + 4),
+    );
+    scores.push(...chunkScores);
+  }
+  return scores;
+}
+
 interface ResolvedDemographic {
   gender: "female" | "male" | "unknown";
   genderScore: number;
@@ -344,6 +416,8 @@ async function resolveFaceDemographics(
   allowFairFace = true,
 ): Promise<ResolvedDemographic> {
   const prediction = await classifyFaceGenderAge(scrfdCanvas, face.box);
+
+  // Re-verify ambiguous non-female faces using 5-point aligned FairFace
   if (
     allowFairFace &&
     settings.blurFemaleFaces &&
@@ -490,11 +564,22 @@ async function summarizeFacesAndBodies(
   return summaries;
 }
 
-// Fetch and decode remote or data-URL media into a bitmap before GPU queuing
-async function decodeMediaBitmap(
+// Decode data URLs directly via atob+Blob to skip Fetch IPC, falling back to fetch for remote URLs
+export async function decodeMediaBitmap(
   request: AnalyzeMediaRequest,
 ): Promise<ImageBitmap> {
   const sourceUrl = request.dataUrl ?? request.src;
+  if (sourceUrl.startsWith("data:")) {
+    const commaIdx = sourceUrl.indexOf(",");
+    if (commaIdx !== -1 && sourceUrl.slice(0, commaIdx).includes(";base64")) {
+      const header = sourceUrl.slice(5, commaIdx);
+      const rawMime = header.split(";")[0];
+      const mimeType = rawMime && rawMime.length > 0 ? rawMime : "image/jpeg";
+      const binary = atob(sourceUrl.slice(commaIdx + 1));
+      const bytes = Uint8Array.from(binary, (ch) => ch.codePointAt(0) ?? 0);
+      return createImageBitmap(new Blob([bytes], { type: mimeType }));
+    }
+  }
   const response = await fetch(sourceUrl);
   if (!response.ok) {
     throw new Error(
@@ -549,7 +634,7 @@ async function runInference(
 let inferenceLock: Promise<unknown> = Promise.resolve();
 
 // Serialize ML inference so shared SCRFD/YOLO/gender canvases never overlap across requests
-function serializeInference<T>(task: () => Promise<T>): Promise<T> {
+export function serializeInference<T>(task: () => Promise<T>): Promise<T> {
   const result = inferenceLock.then(task);
   inferenceLock = result.catch(() => false);
   return result;

@@ -1,8 +1,8 @@
 // FairFace ONNX Stage-2 gender verifier using 5-point ArcFace landmark alignment.
 
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web/webgpu";
 
-import { createOrtSession } from "./genderClassifier.ts";
+import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 
 const FAIRFACE_INPUT_SIZE = 224;
 const FAIRFACE_MEAN = [0.485, 0.456, 0.406] as const;
@@ -166,7 +166,7 @@ export async function verifyFemaleWithFairFace(
   const tensor = buildFairFaceTensor(sourceCanvas, keypoints);
 
   // FairFace outputs gender_id with 1 for female and 0 for male
-  const outputs = await session.run({ [inputName]: tensor });
+  const outputs = await runOrtSession(session, { [inputName]: tensor });
   const genderTensor = outputs["gender_id"];
   if (!genderTensor) {
     return false;

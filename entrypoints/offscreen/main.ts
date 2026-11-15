@@ -1,11 +1,14 @@
 // Offscreen document entrypoint handling WebGL/WASM inference requests.
 
+import { analyzeBatchPayload } from "@/lib/batchEngine.ts";
 import { DEFAULT_SETTINGS } from "@/lib/constants.ts";
 import {
   analyzeMediaPayload,
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
 import type {
+  AnalyzeBatchRequest,
+  AnalyzeBatchResponse,
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   GazeGuardSettings,
@@ -13,15 +16,20 @@ import type {
 
 interface OffscreenEnvelope {
   target?: string;
-  payload?: AnalyzeMediaRequest | { type: "pingOffscreen" };
+  payload?:
+    AnalyzeMediaRequest | AnalyzeBatchRequest | { type: "pingOffscreen" };
   settings?: GazeGuardSettings;
 }
 
 async function handleAnalyze(
-  request: AnalyzeMediaRequest,
+  request: AnalyzeMediaRequest | AnalyzeBatchRequest,
   settings?: GazeGuardSettings,
-): Promise<AnalyzeMediaResponse> {
-  return analyzeMediaPayload(request, settings ?? DEFAULT_SETTINGS);
+): Promise<AnalyzeMediaResponse | AnalyzeBatchResponse> {
+  const effective = settings ?? DEFAULT_SETTINGS;
+  if (request.type === "analyzeBatch") {
+    return analyzeBatchPayload(request, effective);
+  }
+  return analyzeMediaPayload(request, effective);
 }
 
 // Register listener immediately so early messages queue cleanly during warmup

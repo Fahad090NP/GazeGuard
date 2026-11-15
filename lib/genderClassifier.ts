@@ -1,6 +1,6 @@
 // ONNX InsightFace gender and age classifier replacing biased FaceRes predictions.
 
-import * as ort from "onnxruntime-web/wasm";
+import * as ort from "onnxruntime-web/webgpu";
 
 const GENDER_INPUT_SIZE = 96;
 const CROP_SCALE = 1.25;
@@ -41,22 +41,53 @@ function getCropSurface(): CanvasRenderingContext2D {
 }
 
 let ortCreateQueue: Promise<unknown> = Promise.resolve();
+let ortRunQueue: Promise<unknown> = Promise.resolve();
+let webGpuAvailablePromise: Promise<boolean> | undefined;
 
-// Create an ONNX Runtime WASM session serialized so initWasm never races
+// Probe WebGPU adapter once so GPU-capable browsers bypass CPU WASM bottlenecks
+export function hasWebGpu(): Promise<boolean> {
+  webGpuAvailablePromise ??= (async () => {
+    if (!("gpu" in navigator)) return false;
+    try {
+      const gpu = (
+        navigator as unknown as {
+          gpu: { requestAdapter: () => Promise<unknown> };
+        }
+      ).gpu;
+      return Boolean(await gpu.requestAdapter());
+    } catch {
+      return false;
+    }
+  })();
+  return webGpuAvailablePromise;
+}
+
+// Create an ONNX Runtime session using WebGPU when available, serialized to avoid init races
 export function createOrtSession(
   modelPath: string,
 ): Promise<ort.InferenceSession> {
   const task = ortCreateQueue.then(async () => {
     ensureOrtWasmEnv();
+    const useWebGpu = await hasWebGpu();
     const modelUrl = browser.runtime.getURL(
       modelPath as Parameters<typeof browser.runtime.getURL>[0],
     );
     return ort.InferenceSession.create(modelUrl, {
-      executionProviders: ["wasm"],
+      executionProviders: useWebGpu ? ["webgpu", "wasm"] : ["wasm"],
       graphOptimizationLevel: "all",
     });
   });
   ortCreateQueue = task.catch(() => false);
+  return task;
+}
+
+// Serialize all ORT session.run calls so WebGPU command encoders never collide
+export function runOrtSession(
+  session: ort.InferenceSession,
+  feeds: Record<string, ort.Tensor>,
+): Promise<ort.InferenceSession.OnnxValueMapType> {
+  const task = ortRunQueue.then(() => session.run(feeds));
+  ortRunQueue = task.catch(() => false);
   return task;
 }
 
@@ -160,7 +191,8 @@ async function runSingleGenderPass(
   const inputTensor = buildInputTensor(sourceCanvas, box, flipX);
 
   try {
-    const outputs = await session.run({ [inputName]: inputTensor });
+    // Execute batched gender-age inference and slice out padded slots
+    const outputs = await runOrtSession(session, { [inputName]: inputTensor });
     const outputTensor = Object.values(outputs)[0];
     const logits = outputTensor?.data as Float32Array | undefined;
     const raw = decodeGenderAgeRaw(logits ?? new Float32Array(3));
@@ -188,4 +220,103 @@ export async function classifyFaceGenderAge(
     (primary.probFemale + flipped.probFemale) / 2,
     Math.round((primary.age + flipped.age) / 2),
   );
+}
+
+export interface BatchGenderItem {
+  source: HTMLCanvasElement | ImageBitmap;
+  box: readonly [number, number, number, number];
+}
+
+interface BatchPixelInput {
+  ctx: CanvasRenderingContext2D;
+  source: HTMLCanvasElement | ImageBitmap;
+  box: readonly [number, number, number, number];
+  batchChw: Float32Array;
+  idx: number;
+}
+
+function fillBatchFacePixels(input: BatchPixelInput): void {
+  const plane = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
+  const [bx, by, bw, bh] = input.box;
+  const side = Math.max(bw, bh) * CROP_SCALE;
+  const sx = bx + bw / 2 - side / 2;
+  const sy = by + bh * 0.55 - side / 2;
+
+  input.ctx.fillStyle = "#000000";
+  input.ctx.fillRect(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
+  input.ctx.drawImage(
+    input.source,
+    sx,
+    sy,
+    side,
+    side,
+    0,
+    0,
+    GENDER_INPUT_SIZE,
+    GENDER_INPUT_SIZE,
+  );
+
+  const { data } = input.ctx.getImageData(
+    0,
+    0,
+    GENDER_INPUT_SIZE,
+    GENDER_INPUT_SIZE,
+  );
+  const base = input.idx * 3 * plane;
+  for (let i = 0; i < plane; i++) {
+    const offset = i * 4;
+    input.batchChw[base + i] = data[offset + 0] ?? 0;
+    input.batchChw[base + plane + i] = data[offset + 1] ?? 0;
+    input.batchChw[base + 2 * plane + i] = data[offset + 2] ?? 0;
+  }
+}
+
+// Classify a batch of face crops in one ONNX call using bucketed sizes on WebGPU
+export async function classifyFaceBatchGenderAge(
+  items: readonly BatchGenderItem[],
+): Promise<GenderPrediction[]> {
+  if (items.length === 0) return [];
+  const session = await getGenderSession();
+  const useWebGpu = await hasWebGpu();
+  const bucket = useWebGpu
+    ? ([4, 8, 16, 32].find((size) => size >= items.length) ?? items.length)
+    : items.length;
+  const plane = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
+  const batchChw = new Float32Array(bucket * 3 * plane);
+  const ctx = getCropSurface();
+
+  for (const [idx, item] of items.entries()) {
+    fillBatchFacePixels({
+      ctx,
+      source: item.source,
+      box: item.box,
+      batchChw,
+      idx,
+    });
+  }
+
+  const inputName = session.inputNames[0] ?? "data";
+  const inputTensor = new ort.Tensor("float32", batchChw, [
+    bucket,
+    3,
+    GENDER_INPUT_SIZE,
+    GENDER_INPUT_SIZE,
+  ]);
+
+  try {
+    // Execute batched gender-age inference and slice out padded slots
+    const outputs = await runOrtSession(session, { [inputName]: inputTensor });
+    const outputTensor = Object.values(outputs)[0];
+    const logits =
+      (outputTensor?.data as Float32Array | undefined) ??
+      new Float32Array(bucket * 3);
+    const results = items.map((_, idx) => {
+      const raw = decodeGenderAgeRaw(logits.subarray(idx * 3, idx * 3 + 3));
+      return toGenderPrediction(raw.probFemale, raw.age);
+    });
+    outputTensor?.dispose();
+    return results;
+  } finally {
+    inputTensor.dispose();
+  }
 }

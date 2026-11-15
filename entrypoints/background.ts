@@ -10,6 +10,8 @@ import {
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
 import type {
+  AnalyzeBatchRequest,
+  AnalyzeBatchResponse,
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   GazeGuardStats,
@@ -32,19 +34,41 @@ async function hasOffscreenDocument(): Promise<boolean> {
   return contexts.length > 0;
 }
 
+// Wait until offscreen.html has registered its runtime.onMessage listener
+async function waitForOffscreenReady(): Promise<void> {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    try {
+      const pong = await browser.runtime.sendMessage<
+        unknown,
+        { ok?: boolean } | undefined
+      >({
+        target: "offscreen",
+        payload: { type: "pingOffscreen" },
+      });
+      if (pong?.ok) return;
+    } catch {
+      // Offscreen script is still parsing; retry briefly
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+}
+
 // Serialize offscreen creation so concurrent media bursts never race
 async function ensureOffscreenDocument(): Promise<void> {
-  if (await hasOffscreenDocument()) return;
-  offscreenCreating ??= browser.offscreen
-    .createDocument({
-      url: OFFSCREEN_PATH,
-      reasons: ["BLOBS"],
-      justification: "Run local WebGL/WASM vision models for media filtering.",
-    })
-    .finally(() => {
-      offscreenCreating = undefined;
-    });
-  await offscreenCreating;
+  if (!(await hasOffscreenDocument())) {
+    offscreenCreating ??= browser.offscreen
+      .createDocument({
+        url: OFFSCREEN_PATH,
+        reasons: ["BLOBS"],
+        justification:
+          "Run local WebGL/WASM vision models for media filtering.",
+      })
+      .finally(() => {
+        offscreenCreating = undefined;
+      });
+    await offscreenCreating;
+  }
+  await waitForOffscreenReady();
 }
 
 function scheduleStatsFlush(): void {
@@ -113,6 +137,36 @@ async function forwardAnalysis(
   return response;
 }
 
+// Forward a batch of media items to the offscreen Spatial Atlas engine
+async function forwardBatchAnalysis(
+  request: AnalyzeBatchRequest,
+): Promise<AnalyzeBatchResponse> {
+  await ensureOffscreenDocument();
+  const settings = await loadSettings();
+  const response = await browser.runtime.sendMessage<
+    unknown,
+    AnalyzeBatchResponse | undefined
+  >({
+    target: "offscreen",
+    payload: request,
+    settings,
+  });
+
+  if (!response) {
+    return {
+      ok: false,
+      results: [],
+      batchLatencyMs: 0,
+      error: "No response from offscreen inference document",
+    };
+  }
+
+  for (const item of response.results) {
+    void recordAnalysisStats(item);
+  }
+  return response;
+}
+
 // Update the toolbar badge to reflect global pause or per-site whitelist state
 async function updateActionBadge(tabId?: number): Promise<void> {
   const settings = await loadSettings();
@@ -158,9 +212,13 @@ function registerContextMenus(): void {
 }
 
 async function handleMessage(message: RuntimeMessage): Promise<unknown> {
+  // Route media analysis, batching, and stats requests from content and popup scripts
   switch (message.type) {
     case "analyzeMedia": {
       return forwardAnalysis(message);
+    }
+    case "analyzeBatch": {
+      return forwardBatchAnalysis(message);
     }
     case "getStats": {
       cachedStats ??= await loadStats();
@@ -232,6 +290,7 @@ export default defineBackground(() => {
       }
       if (
         payload.type !== "analyzeMedia" &&
+        payload.type !== "analyzeBatch" &&
         payload.type !== "getStats" &&
         payload.type !== "resetStats"
       ) {
@@ -243,11 +302,13 @@ export default defineBackground(() => {
           sendResponse(result);
         })
         .catch((error: unknown) => {
+          // Surface offscreen errors cleanly to the caller
           sendResponse({
             ok: false,
             error: error instanceof Error ? error.message : String(error),
           });
         });
+
       return true;
     },
   );
