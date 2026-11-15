@@ -14,6 +14,7 @@ import type {
   AnalyzeBatchResponse,
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
+  GazeGuardSettings,
   GazeGuardStats,
   RuntimeMessage,
 } from "@/lib/types.ts";
@@ -23,8 +24,11 @@ const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
 
 let offscreenCreating: Promise<void> | undefined;
+let offscreenReady: Promise<void> | undefined;
 let cachedStats: GazeGuardStats | undefined;
+let cachedSettings: GazeGuardSettings | undefined;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
+let statsWriteQueue: Promise<void> = Promise.resolve();
 
 async function hasOffscreenDocument(): Promise<boolean> {
   const contexts = await browser.runtime.getContexts({
@@ -32,6 +36,12 @@ async function hasOffscreenDocument(): Promise<boolean> {
     documentUrls: [browser.runtime.getURL(OFFSCREEN_PATH)],
   });
   return contexts.length > 0;
+}
+
+// Load settings once per service-worker lifetime and refresh on storage changes
+async function getSettings(): Promise<GazeGuardSettings> {
+  cachedSettings ??= await loadSettings();
+  return cachedSettings;
 }
 
 // Wait until offscreen.html has registered its runtime.onMessage listener
@@ -55,20 +65,26 @@ async function waitForOffscreenReady(): Promise<void> {
 
 // Serialize offscreen creation so concurrent media bursts never race
 async function ensureOffscreenDocument(): Promise<void> {
-  if (!(await hasOffscreenDocument())) {
-    offscreenCreating ??= browser.offscreen
-      .createDocument({
-        url: OFFSCREEN_PATH,
-        reasons: ["BLOBS"],
-        justification:
-          "Run local WebGL/WASM vision models for media filtering.",
-      })
-      .finally(() => {
-        offscreenCreating = undefined;
-      });
-    await offscreenCreating;
-  }
-  await waitForOffscreenReady();
+  offscreenReady ??= (async () => {
+    if (!(await hasOffscreenDocument())) {
+      offscreenCreating ??= browser.offscreen
+        .createDocument({
+          url: OFFSCREEN_PATH,
+          reasons: ["BLOBS"],
+          justification:
+            "Run local WebGL/WASM vision models for media filtering.",
+        })
+        .finally(() => {
+          offscreenCreating = undefined;
+        });
+      await offscreenCreating;
+    }
+    await waitForOffscreenReady();
+  })().catch((error: unknown) => {
+    offscreenReady = undefined;
+    throw error;
+  });
+  return offscreenReady;
 }
 
 function scheduleStatsFlush(): void {
@@ -80,32 +96,38 @@ function scheduleStatsFlush(): void {
   }, 1500);
 }
 
-async function recordAnalysisStats(
-  response: AnalyzeMediaResponse,
-): Promise<void> {
-  if (!response.ok) return;
-  cachedStats ??= await loadStats();
-  const nextScanned = cachedStats.scanned + 1;
-  const nextBlurred =
-    cachedStats.blurred + (response.decision.shouldBlur ? 1 : 0);
-  const nextCacheHits = cachedStats.cacheHits + (response.cached ? 1 : 0);
+function applyAnalysisStats(responses: readonly AnalyzeMediaResponse[]): void {
+  if (!cachedStats) return;
+  let { scanned, blurred, cacheHits, avgLatencyMs } = cachedStats;
+  for (const response of responses) {
+    if (!response.ok) continue;
+    scanned += 1;
+    if (response.decision.shouldBlur) blurred += 1;
+    if (response.cached) cacheHits += 1;
 
-  // Average latency only over actual uncached inference calls
-  const uncachedCount = nextScanned - nextCacheHits;
-  let nextAvg = cachedStats.avgLatencyMs;
-  if (!response.cached && uncachedCount > 0) {
-    const prevUncachedCount = Math.max(0, uncachedCount - 1);
-    const prevTotal = cachedStats.avgLatencyMs * prevUncachedCount;
-    nextAvg = Math.round((prevTotal + response.latencyMs) / uncachedCount);
+    // Average latency only over actual uncached inference calls
+    const uncachedCount = scanned - cacheHits;
+    if (!response.cached && uncachedCount > 0) {
+      const prevTotal = avgLatencyMs * (uncachedCount - 1);
+      avgLatencyMs = Math.round(
+        (prevTotal + response.latencyMs) / uncachedCount,
+      );
+    }
   }
-
-  cachedStats = {
-    scanned: nextScanned,
-    blurred: nextBlurred,
-    cacheHits: nextCacheHits,
-    avgLatencyMs: nextAvg,
-  };
+  cachedStats = { scanned, blurred, cacheHits, avgLatencyMs };
   scheduleStatsFlush();
+}
+
+// Serialize stat updates so concurrent batches never lose increments
+function recordAnalysisStats(responses: readonly AnalyzeMediaResponse[]): void {
+  statsWriteQueue = statsWriteQueue
+    .then(async () => {
+      cachedStats ??= await loadStats();
+      applyAnalysisStats(responses);
+    })
+    .catch((error: unknown) => {
+      console.error("GazeGuard stats update failed", error);
+    });
 }
 
 // Forward media payloads and current settings to the offscreen document
@@ -113,7 +135,7 @@ async function forwardAnalysis(
   request: AnalyzeMediaRequest,
 ): Promise<AnalyzeMediaResponse> {
   await ensureOffscreenDocument();
-  const settings = await loadSettings();
+  const settings = await getSettings();
   const response = await browser.runtime.sendMessage<
     unknown,
     AnalyzeMediaResponse | undefined
@@ -133,7 +155,7 @@ async function forwardAnalysis(
     };
   }
 
-  void recordAnalysisStats(response);
+  recordAnalysisStats([response]);
   return response;
 }
 
@@ -142,7 +164,7 @@ async function forwardBatchAnalysis(
   request: AnalyzeBatchRequest,
 ): Promise<AnalyzeBatchResponse> {
   await ensureOffscreenDocument();
-  const settings = await loadSettings();
+  const settings = await getSettings();
   const response = await browser.runtime.sendMessage<
     unknown,
     AnalyzeBatchResponse | undefined
@@ -161,15 +183,13 @@ async function forwardBatchAnalysis(
     };
   }
 
-  for (const item of response.results) {
-    void recordAnalysisStats(item);
-  }
+  recordAnalysisStats(response.results);
   return response;
 }
 
 // Update the toolbar badge to reflect global pause or per-site whitelist state
 async function updateActionBadge(tabId?: number): Promise<void> {
-  const settings = await loadSettings();
+  const settings = await getSettings();
   if (settings.status === "paused") {
     await browser.action.setBadgeText({ text: "OFF" });
     await browser.action.setBadgeBackgroundColor({ color: "#b45309" });
@@ -221,10 +241,12 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
       return forwardBatchAnalysis(message);
     }
     case "getStats": {
+      await statsWriteQueue;
       cachedStats ??= await loadStats();
       return cachedStats;
     }
     case "resetStats": {
+      await statsWriteQueue;
       cachedStats = { ...DEFAULT_STATS };
       await saveStats(cachedStats);
       return cachedStats;
@@ -253,7 +275,7 @@ export default defineBackground(() => {
   // Handle context menu actions for pausing or whitelisting the active site
   browser.contextMenus.onClicked.addListener((info, tab) => {
     void (async () => {
-      const settings = await loadSettings();
+      const settings = await getSettings();
       if (info.menuItemId === MENU_TOGGLE_PAUSE) {
         const nextStatus = settings.status === "paused" ? "active" : "paused";
         await saveSettings({ ...settings, status: nextStatus });
@@ -273,7 +295,8 @@ export default defineBackground(() => {
     void updateActionBadge(tabId);
   });
 
-  browser.storage.onChanged.addListener(() => {
+  browser.storage.onChanged.addListener((_changes, areaName) => {
+    if (areaName === "sync") cachedSettings = undefined;
     void updateActionBadge();
   });
 
