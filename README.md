@@ -4,7 +4,7 @@ Privacy-first, local AI Chrome/MV3 extension for real-time face, gender, and NSF
 
 ## Architecture
 
-- **Content Script (`entrypoints/content.ts`)**: Viewport-prioritized scanning (`IntersectionObserver` + `MutationObserver` + Shadow DOM + `allFrames`), smart decorative/UI icon filtering, same-origin pixel capture, and per-video `requestVideoFrameCallback` sampling with temporal hysteresis.
+- **Content Script (`entrypoints/content.ts`)**: Viewport-prioritized scanning (`IntersectionObserver` + `MutationObserver` + Shadow DOM + `allFrames`), smart decorative/UI icon filtering, same-origin pixel capture, and per-video throttled frame sampling with temporal hysteresis.
 - **Background Service Worker (`entrypoints/background.ts`)**: Singleton offscreen lifecycle lock, IPC routing, context menus, toolbar badge status, and debounced local statistics.
 - **Offscreen Inference (`entrypoints/offscreen/`)**: Runs `@vladmandic/human` (`blazeface` + `faceres`) and `nsfwjs` on a single shared WebGL/WASM TF.js runtime with 100% locally bundled models (`public/models/`), aspect-preserving letterboxing, and an O(1) LRU prediction cache.
 - **Popup (`entrypoints/popup/`)**: Preset modes (`Balanced`, `Strict`, `NSFW`, `Custom`), per-site whitelist toggle, live sliders, and local telemetry.

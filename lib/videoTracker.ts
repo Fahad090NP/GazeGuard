@@ -1,4 +1,4 @@
-// Per-video frame sampling and temporal hysteresis controller.
+// Per-video throttled frame sampling and temporal hysteresis controller.
 
 import { applyDecision, clearBlur } from "./blurController.ts";
 import {
@@ -24,17 +24,23 @@ export interface TrackVideoOptions {
   analyze: AnalyzeFn;
 }
 
+type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
+
+const IDLE_CHECK_MS = 1000;
+
 // Track per-video sampling state without mutating DOM attributes
 interface VideoState {
   video: HTMLVideoElement;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
+  options: VideoLoopOptions;
   visible: boolean;
   inFlight: boolean;
   lastSampleMs: number;
   positiveStreak: number;
   negativeStreak: number;
   disposed: boolean;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
@@ -60,25 +66,23 @@ function applyTemporalDecision(
   }
 }
 
-// Schedule the next video frame check using requestVideoFrameCallback when supported
-function scheduleNextFrame(
-  state: VideoState,
-  options: Omit<TrackVideoOptions, "video" | "visible">,
-): void {
-  if (state.disposed || !state.video.isConnected) {
-    state.disposed = true;
-    return;
-  }
+function clearScheduledTick(state: VideoState): void {
+  if (state.timer === undefined) return;
+  clearTimeout(state.timer);
+  state.timer = undefined;
+}
 
-  const tick = (): void => {
-    void processTick(state, options);
-  };
-
-  if ("requestVideoFrameCallback" in state.video) {
-    state.video.requestVideoFrameCallback(tick);
-  } else {
-    requestAnimationFrame(tick);
-  }
+// Schedule a single timer per video instead of waking on every rendered frame
+function scheduleTick(state: VideoState, delayMs: number): void {
+  clearScheduledTick(state);
+  if (state.disposed) return;
+  state.timer = setTimeout(
+    () => {
+      state.timer = undefined;
+      void processTick(state);
+    },
+    Math.max(0, delayMs),
+  );
 }
 
 async function sampleVideoFrame(
@@ -111,36 +115,41 @@ async function sampleVideoFrame(
   }
 }
 
-async function processTick(
-  state: VideoState,
-  options: Omit<TrackVideoOptions, "video" | "visible">,
-): Promise<void> {
-  if (state.disposed || !state.video.isConnected) {
+async function processTick(state: VideoState): Promise<void> {
+  const { video, options } = state;
+  if (state.disposed || !video.isConnected) {
     state.disposed = true;
+    clearScheduledTick(state);
     return;
   }
 
   const settings = options.getSettings();
   if (!options.isSiteActive() || !settings.blurVideos) {
-    clearBlur(state.video);
-    scheduleNextFrame(state, options);
+    clearBlur(video);
+    scheduleTick(state, IDLE_CHECK_MS);
     return;
   }
 
-  const now = performance.now();
-  const minIntervalMs = 1000 / Math.max(1, settings.maxVideoFps);
-  const canSample =
-    state.visible &&
-    !state.video.paused &&
-    !state.video.ended &&
-    !state.inFlight &&
-    now - state.lastSampleMs >= minIntervalMs;
-
-  if (canSample) {
-    await sampleVideoFrame(state, options.analyze, now);
+  // Paused or off-screen videos only need an occasional settings re-check
+  if (!state.visible || video.paused || video.ended) {
+    scheduleTick(state, IDLE_CHECK_MS);
+    return;
   }
 
-  scheduleNextFrame(state, options);
+  const intervalMs = 1000 / Math.max(1, settings.maxVideoFps);
+  if (state.inFlight) {
+    scheduleTick(state, intervalMs);
+    return;
+  }
+
+  const waitMs = state.lastSampleMs + intervalMs - performance.now();
+  if (waitMs > 0) {
+    scheduleTick(state, waitMs);
+    return;
+  }
+
+  await sampleVideoFrame(state, options.analyze, performance.now());
+  scheduleTick(state, intervalMs);
 }
 
 // Start or update visibility for a video element without mutating its DOM attributes
@@ -148,6 +157,9 @@ export function trackVideoElement(options: TrackVideoOptions): void {
   const existing = trackers.get(options.video);
   if (existing) {
     existing.visible = options.visible;
+    if (options.visible && existing.timer === undefined) {
+      scheduleTick(existing, 0);
+    }
     return;
   }
 
@@ -159,19 +171,21 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     video: options.video,
     canvas,
     ctx,
+    options: {
+      getSettings: options.getSettings,
+      isSiteActive: options.isSiteActive,
+      analyze: options.analyze,
+    },
     visible: options.visible,
     inFlight: false,
     lastSampleMs: 0,
     positiveStreak: 0,
     negativeStreak: 0,
     disposed: false,
+    timer: undefined,
   };
 
-  // Initialize per-video offscreen canvas and start frame monitoring
+  // Initialize per-video offscreen canvas and start the throttled frame loop
   trackers.set(options.video, state);
-  scheduleNextFrame(state, {
-    getSettings: options.getSettings,
-    isSiteActive: options.isSiteActive,
-    analyze: options.analyze,
-  });
+  scheduleTick(state, 0);
 }
