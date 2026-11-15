@@ -3,6 +3,8 @@
 import {
   applyDecision,
   clearBlur,
+  injectPreloadBlurCss,
+  markElementChecked,
   markPendingBlur,
   reevaluateTrackedElements,
   syncBlurStyles,
@@ -56,7 +58,7 @@ interface QueuedAnalysis {
 
 const analysisQueue: QueuedAnalysis[] = [];
 let activeAnalyses = 0;
-let flushScheduled = false;
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
 function takeVisibleBatch(): QueuedAnalysis[] {
   const batch: QueuedAnalysis[] = [];
@@ -110,7 +112,10 @@ async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
 }
 
 function pumpAnalysisQueue(): void {
-  flushScheduled = false;
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
 
   // Pipeline up to MAX_CONCURRENT_ANALYSES batches of 10 simultaneously
   while (activeAnalyses < MAX_CONCURRENT_ANALYSES && analysisQueue.length > 0) {
@@ -125,13 +130,14 @@ function pumpAnalysisQueue(): void {
   }
 }
 
-// Micro-batch queued elements so initial page scans run in one GPU atlas pass
+// Coalesce burst img.onload arrivals over 16ms so images pack into 10-image atlases
 function enqueueElementAnalysis(item: QueuedAnalysis): void {
   analysisQueue.push(item);
-  if (!flushScheduled) {
-    flushScheduled = true;
+  if (analysisQueue.length >= MAX_BATCH_SIZE) {
     queueMicrotask(pumpAnalysisQueue);
+    return;
   }
+  flushTimer ??= setTimeout(pumpAnalysisQueue, 16);
 }
 
 async function sendAnalyzeRequest(
@@ -218,12 +224,22 @@ function analyzeStaticElement(
   isVisible: () => boolean,
 ): void {
   const { width, height } = getElementSize(element);
-  if (!isEligibleDimensions(width, height, settings.minMediaSizePx)) return;
-  if (isDecorativeUiElement(element, width, height)) return;
+  if (
+    !isEligibleDimensions(width, height, settings.minMediaSizePx) ||
+    isDecorativeUiElement(element, width, height)
+  ) {
+    markElementChecked(element);
+    return;
+  }
   if (tryApplyCachedImage(element)) return;
 
   const payload = extractStaticPayload(element, settings);
-  if (!payload) return;
+  if (!payload) {
+    if (element instanceof HTMLImageElement && element.complete) {
+      markElementChecked(element);
+    }
+    return;
+  }
 
   // Cache element signature so repeated layout passes skip duplicate IPC
   const signature = `${payload.mediaKind}:${payload.src}`;
@@ -257,13 +273,16 @@ export default defineContentScript({
   runAt: "document_start",
   allFrames: true,
   async main() {
+    // Blur unverified media from frame 0 at document_start before settings/DOM settle
+    injectPreloadBlurCss();
+
     let settings = await loadSettings();
     const hostname = globalThis.location.hostname;
     const isSiteActive = (): boolean =>
       settings.status === "active" &&
       !isHostnameWhitelisted(hostname, settings.whitelist);
 
-    syncBlurStyles(settings);
+    syncBlurStyles(settings, isSiteActive());
 
     const processElement = (element: HTMLElement, visible: boolean): void => {
       if (!isSiteActive()) return;
@@ -302,7 +321,7 @@ export default defineContentScript({
           processElement(entry.target, entry.isIntersecting);
         }
       },
-      { rootMargin: "300px" },
+      { rootMargin: "2500px" },
     );
 
     const observeNode = (root: ParentNode): void => {
@@ -371,13 +390,8 @@ export default defineContentScript({
       });
     };
 
-    if (document.readyState === "loading") {
-      document.addEventListener("DOMContentLoaded", startObserving, {
-        once: true,
-      });
-    } else {
-      startObserving();
-    }
+    // Start observing immediately at document_start as HTML streams in
+    startObserving();
 
     // Alt+Click toggles manual reveal on a blurred element; Alt+G pauses/resumes protection
     document.addEventListener("click", (event) => {

@@ -22,7 +22,7 @@ export const DEFAULT_SETTINGS: GazeGuardSettings = {
   strictness: 0.55,
   blurRadiusPx: 22,
   grayscale: true,
-  blurryStart: false,
+  blurryStart: true,
   revealOnHover: true,
   hoverDelayMs: 650,
   minMediaSizePx: 40,
@@ -46,7 +46,7 @@ export const PRESET_OVERRIDES: Record<
     blurMaleFaces: false,
     blurNsfw: true,
     strictness: 0.55,
-    blurryStart: false,
+    blurryStart: true,
     minMediaSizePx: 40,
   },
   strict: {

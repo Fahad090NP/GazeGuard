@@ -9,6 +9,7 @@ import type {
 } from "./types.ts";
 
 const STYLE_ID = "gazeguard-style";
+const PRELOAD_STYLE_ID = "gazeguard-preload-style";
 const OVERLAY_ROOT_ID = "gazeguard-overlay-root";
 const CLASS_BLUR = "gg-blur";
 const CLASS_REGION_BLUR = "gg-region-blur";
@@ -34,10 +35,19 @@ let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
 
-// Generate CSS rules for full-element filters and targeted region backdrop overlays
-function buildCss(settings: GazeGuardSettings): string {
+// Generate CSS rules for full-element filters, preload masking, and region overlays
+function buildCss(settings: GazeGuardSettings, activeForSite = true): string {
   const gray = settings.grayscale ? " grayscale(100%)" : "";
   const blurFilter = `blur(${String(settings.blurRadiusPx)}px)${gray}`;
+  const preloadRule =
+    activeForSite && settings.status === "active" && settings.blurryStart
+      ? `
+img:not([data-gg-checked]),
+video:not([data-gg-checked]) {
+  filter: ${blurFilter} !important;
+}
+`
+      : "";
   const hoverRule = settings.revealOnHover
     ? `
 html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover {
@@ -48,6 +58,7 @@ html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover {
     : "";
 
   return `
+${preloadRule}
 .${CLASS_BLUR},
 .${CLASS_PENDING} {
   filter: ${blurFilter} !important;
@@ -236,10 +247,33 @@ function applyRegionOverlays(
   scheduleOverlaySync();
 }
 
+// Inject synchronous document_start CSS so unverified media never flashes unblurred
+export function injectPreloadBlurCss(): void {
+  const root = document.documentElement;
+  if (document.querySelector(`#${PRELOAD_STYLE_ID}`)) return;
+  const style = document.createElement("style");
+  style.id = PRELOAD_STYLE_ID;
+  style.textContent =
+    "img:not([data-gg-checked]),video:not([data-gg-checked]){filter:blur(22px) grayscale(100%) !important;}";
+  root.append(style);
+}
+
+export function removePreloadBlurCss(): void {
+  document.querySelector(`#${PRELOAD_STYLE_ID}`)?.remove();
+}
+
+export function markElementChecked(element: HTMLElement): void {
+  element.dataset["ggChecked"] = "1";
+}
+
 // Inject or update the single page stylesheet without touching inline element styles
-export function syncBlurStyles(settings: GazeGuardSettings): void {
+export function syncBlurStyles(
+  settings: GazeGuardSettings,
+  activeForSite = true,
+): void {
   activeHoverDelayMs = settings.hoverDelayMs;
   activeRevealOnHover = settings.revealOnHover;
+  removePreloadBlurCss();
 
   const root = document.documentElement;
   root.classList.toggle(CLASS_HOVER_ENABLED, settings.revealOnHover);
@@ -251,7 +285,7 @@ export function syncBlurStyles(settings: GazeGuardSettings): void {
     const target = document.querySelector("head") ?? root;
     target.append(style);
   }
-  style.textContent = buildCss(settings);
+  style.textContent = buildCss(settings, activeForSite);
 }
 
 export function markPendingBlur(
@@ -267,6 +301,7 @@ export function clearBlur(element: HTMLElement): void {
   element.classList.remove(CLASS_BLUR, CLASS_PENDING);
   clearRegionOverlays(element);
   delete element.dataset["ggReason"];
+  element.dataset["ggChecked"] = "1";
 }
 
 // Apply targeted region overlays for face hits or fallback to full-element blur for NSFW
@@ -280,6 +315,7 @@ export function applyDecision(
     rawPredictions.set(element, raw);
   }
   element.classList.remove(CLASS_PENDING);
+  element.dataset["ggChecked"] = "1";
 
   if (!decision.shouldBlur) {
     clearBlur(element);
@@ -316,7 +352,7 @@ export function reevaluateTrackedElements(
   settings: GazeGuardSettings,
   activeForSite: boolean,
 ): void {
-  syncBlurStyles(settings);
+  syncBlurStyles(settings, activeForSite);
   for (const element of trackedElements) {
     if (!element.isConnected) {
       trackedElements.delete(element);
