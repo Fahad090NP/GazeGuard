@@ -91,6 +91,13 @@ async function ensureOffscreenDocument(): Promise<void> {
   return offscreenReady;
 }
 
+// Start the offscreen document without leaving a rejected promise unobserved
+function startOffscreen(): void {
+  void ensureOffscreenDocument().catch((error: unknown) => {
+    console.error("GazeGuard offscreen startup failed", error);
+  });
+}
+
 function scheduleStatsFlush(): void {
   statsFlushTimer ??= setTimeout(() => {
     statsFlushTimer = undefined;
@@ -262,18 +269,18 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
 }
 
 export default defineBackground(() => {
-  void ensureOffscreenDocument();
+  startOffscreen();
 
   browser.runtime.onInstalled.addListener(() => {
     registerContextMenus();
     void updateActionBadge();
-    void ensureOffscreenDocument();
+    startOffscreen();
   });
 
   browser.runtime.onStartup.addListener(() => {
     registerContextMenus();
     void updateActionBadge();
-    void ensureOffscreenDocument();
+    startOffscreen();
   });
 
   // Handle context menu actions for pausing or whitelisting the active site
