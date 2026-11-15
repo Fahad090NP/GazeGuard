@@ -18,6 +18,7 @@ import {
   isEligibleDimensions,
   isSkippableUrl,
 } from "@/lib/domScanner.ts";
+import { LruCache } from "@/lib/lruCache.ts";
 import { buildMediaKey, captureImageDataUrl } from "@/lib/mediaProcessor.ts";
 import {
   isHostnameWhitelisted,
@@ -37,18 +38,9 @@ import { trackVideoElement } from "@/lib/videoTracker.ts";
 const scannedSignatures = new WeakMap<HTMLElement, string>();
 const MAX_CONCURRENT_ANALYSES = 4;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
-const pageResponseCache = new Map<string, AnalyzeMediaResponse>();
-
-function cachePageResponse(
-  signature: string,
-  response: AnalyzeMediaResponse,
-): void {
-  if (pageResponseCache.size >= PAGE_RESPONSE_CACHE_LIMIT) {
-    const oldest = pageResponseCache.keys().next().value;
-    if (oldest !== undefined) pageResponseCache.delete(oldest);
-  }
-  pageResponseCache.set(signature, response);
-}
+const pageResponseCache = new LruCache<string, AnalyzeMediaResponse>(
+  PAGE_RESPONSE_CACHE_LIMIT,
+);
 interface QueuedAnalysis {
   element: HTMLElement;
   signature: string;
@@ -56,19 +48,34 @@ interface QueuedAnalysis {
   isVisible: () => boolean;
 }
 
-const analysisQueue: QueuedAnalysis[] = [];
+let analysisQueue: QueuedAnalysis[] = [];
 let activeAnalyses = 0;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
+// Partition the queue once, preferring visible items without repeated splices
 function takeVisibleBatch(): QueuedAnalysis[] {
   const batch: QueuedAnalysis[] = [];
-  while (batch.length < MAX_BATCH_SIZE && analysisQueue.length > 0) {
-    // Prioritize currently visible elements ahead of scrolled-past ones
-    const visibleIndex = analysisQueue.findIndex((item) => item.isVisible());
-    const nextIndex = visibleIndex === -1 ? 0 : visibleIndex;
-    const [nextItem] = analysisQueue.splice(nextIndex, 1);
-    if (nextItem) batch.push(nextItem);
+  const deferred: QueuedAnalysis[] = [];
+  for (const item of analysisQueue) {
+    if (batch.length < MAX_BATCH_SIZE && item.isVisible()) {
+      batch.push(item);
+    } else {
+      deferred.push(item);
+    }
   }
+
+  // Fill any remaining slots with scrolled-past items in their original order
+  let remaining = MAX_BATCH_SIZE - batch.length;
+  const leftovers: QueuedAnalysis[] = [];
+  for (const item of deferred) {
+    if (remaining > 0) {
+      batch.push(item);
+      remaining -= 1;
+    } else {
+      leftovers.push(item);
+    }
+  }
+  analysisQueue = leftovers;
   return batch;
 }
 
@@ -85,7 +92,7 @@ function applyBatchResults(
   for (const [idx, entry] of batch.entries()) {
     const result = response?.ok ? response.results.at(idx) : undefined;
     if (result?.ok) {
-      cachePageResponse(entry.signature, result);
+      pageResponseCache.set(entry.signature, result);
       applyDecision(entry.element, result.decision, result.raw);
     } else {
       clearBlur(entry.element);
@@ -148,7 +155,10 @@ async function sendAnalyzeRequest(
   );
 }
 
-function getElementSize(element: HTMLElement): {
+function getElementSize(
+  element: HTMLElement,
+  cachedRect?: DOMRectReadOnly,
+): {
   width: number;
   height: number;
 } {
@@ -158,6 +168,7 @@ function getElementSize(element: HTMLElement): {
       height: Math.max(element.naturalHeight, element.clientHeight),
     };
   }
+  if (cachedRect) return { width: cachedRect.width, height: cachedRect.height };
   const rect = element.getBoundingClientRect();
   return { width: rect.width, height: rect.height };
 }
@@ -227,8 +238,9 @@ function analyzeStaticElement(
   element: HTMLElement,
   settings: GazeGuardSettings,
   isVisible: () => boolean,
+  cachedRect?: DOMRectReadOnly,
 ): void {
-  const { width, height } = getElementSize(element);
+  const { width, height } = getElementSize(element, cachedRect);
   if (
     !isEligibleDimensions(width, height, settings.minMediaSizePx) ||
     isDecorativeUiElement(element, width, height)
@@ -283,13 +295,17 @@ export default defineContentScript({
 
     let settings = await loadSettings();
     const hostname = globalThis.location.hostname;
+    let siteWhitelisted = isHostnameWhitelisted(hostname, settings.whitelist);
     const isSiteActive = (): boolean =>
-      settings.status === "active" &&
-      !isHostnameWhitelisted(hostname, settings.whitelist);
+      settings.status === "active" && !siteWhitelisted;
 
     syncBlurStyles(settings, isSiteActive());
 
-    const processElement = (element: HTMLElement, visible: boolean): void => {
+    const processElement = (
+      element: HTMLElement,
+      visible: boolean,
+      cachedRect?: DOMRectReadOnly,
+    ): void => {
       if (!isSiteActive()) return;
       if (element instanceof HTMLVideoElement) {
         if (settings.blurVideos) {
@@ -303,11 +319,19 @@ export default defineContentScript({
         }
         return;
       }
-      if (visible && settings.blurImages) {
-        analyzeStaticElement(element, settings, () =>
-          visibleElements.has(element),
-        );
-      }
+      if (!visible || !settings.blurImages) return;
+
+      // Background-only candidates skip style work entirely when disabled
+      const isDirectMedia =
+        element instanceof HTMLImageElement ||
+        element instanceof HTMLCanvasElement;
+      if (!isDirectMedia && !settings.blurBackgrounds) return;
+      analyzeStaticElement(
+        element,
+        settings,
+        () => visibleElements.has(element),
+        cachedRect,
+      );
     };
 
     const visibleElements = new WeakSet<HTMLElement>();
@@ -323,35 +347,44 @@ export default defineContentScript({
           } else {
             visibleElements.delete(entry.target);
           }
-          processElement(entry.target, entry.isIntersecting);
+          processElement(
+            entry.target,
+            entry.isIntersecting,
+            entry.boundingClientRect,
+          );
         }
       },
       { rootMargin: "2500px" },
     );
 
-    const observeNode = (root: ParentNode): void => {
-      for (const element of collectMediaElements(root)) {
-        if (observedElements.has(element)) continue;
-        observedElements.add(element);
-        intersectionObserver.observe(element);
-        if (element instanceof HTMLImageElement) {
-          element.addEventListener("load", () => {
-            if (
-              visibleElements.has(element) &&
-              isSiteActive() &&
-              settings.blurImages
-            ) {
-              analyzeStaticElement(element, settings, () =>
-                visibleElements.has(element),
-              );
-            }
-          });
-        }
+    const observeElement = (element: HTMLElement): void => {
+      if (observedElements.has(element)) return;
+      observedElements.add(element);
+      intersectionObserver.observe(element);
+      if (element instanceof HTMLImageElement) {
+        element.addEventListener("load", () => {
+          if (
+            visibleElements.has(element) &&
+            isSiteActive() &&
+            settings.blurImages
+          ) {
+            analyzeStaticElement(element, settings, () =>
+              visibleElements.has(element),
+            );
+          }
+        });
       }
     };
 
+    const observeNode = (root: ParentNode): void => {
+      for (const element of collectMediaElements(root)) {
+        observeElement(element);
+      }
+    };
+
+    // Attribute changes only affect the target element, not its whole subtree
     const handleAttributeMutation = (target: HTMLElement): void => {
-      observeNode(target);
+      if (!observedElements.has(target)) observeElement(target);
       const isReadyImage =
         !(target instanceof HTMLImageElement) || target.complete;
       if (
@@ -420,6 +453,7 @@ export default defineContentScript({
       void loadSettings().then((next) => {
         // Re-apply updated settings and resume DOM observation if active
         settings = next;
+        siteWhitelisted = isHostnameWhitelisted(hostname, next.whitelist);
         reevaluateTrackedElements(settings, isSiteActive());
         if (isSiteActive()) {
           observeNode(document.documentElement);

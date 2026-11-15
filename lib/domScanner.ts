@@ -1,6 +1,5 @@
 // DOM media discovery, CSS background extraction, and false-positive filtering.
 
-const SKIPPABLE_SCHEMES = ["data:image/svg+xml", "about:", "javascript:"];
 const NON_MEDIA_TAGS = new Set([
   "SCRIPT",
   "STYLE",
@@ -36,16 +35,103 @@ const NON_MEDIA_TAGS = new Set([
   "PRE",
 ]);
 
+const URL_START_TOKEN = "url(";
+const SVG_DATA_SCHEME = "data:image/svg+xml";
+const ABOUT_SCHEME = "about:";
+const JAVASCRIPT_SCHEME = "javascript:";
+
+// Read an ASCII code point without repeating nullish fallbacks at call sites
+function codeAt(value: string, index: number): number {
+  return value.codePointAt(index) ?? 0;
+}
+
+// Compare a prefix case-insensitively without allocating a lowercased copy
+function matchesAsciiPrefix(
+  value: string,
+  start: number,
+  lowerLiteral: string,
+): boolean {
+  if (value.length - start < lowerLiteral.length) return false;
+  for (let i = 0; i < lowerLiteral.length; i += 1) {
+    if ((codeAt(value, start + i) | 32) !== lowerLiteral.codePointAt(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function findVisibleStart(value: string): number {
+  const length = value.length;
+  let start = 0;
+  while (start < length && codeAt(value, start) <= 32) start += 1;
+  return start;
+}
+
+function hasSkippableScheme(value: string, start: number): boolean {
+  return (
+    matchesAsciiPrefix(value, start, SVG_DATA_SCHEME) ||
+    matchesAsciiPrefix(value, start, ABOUT_SCHEME) ||
+    matchesAsciiPrefix(value, start, JAVASCRIPT_SCHEME)
+  );
+}
+
+// Locate where the query string or hash begins so extension checks stay in place
+function findPathEnd(value: string, start: number): number {
+  for (let i = start; i < value.length; i += 1) {
+    const code = codeAt(value, i);
+    if (code === 63 || code === 35) return i;
+  }
+  return value.length;
+}
+
+function trimPathEnd(value: string, start: number, end: number): number {
+  let cursor = end;
+  while (cursor > start && codeAt(value, cursor - 1) <= 32) cursor -= 1;
+  return cursor;
+}
+
+function hasSvgOrIcoExtension(
+  value: string,
+  start: number,
+  end: number,
+): boolean {
+  if (end - start < 4) return false;
+  if (codeAt(value, end - 4) !== 46) return false;
+  const ext1 = codeAt(value, end - 3) | 32;
+  const ext2 = codeAt(value, end - 2) | 32;
+  const ext3 = codeAt(value, end - 1) | 32;
+  if (ext1 === 115 && ext2 === 118 && ext3 === 103) return true;
+  return ext1 === 105 && ext2 === 99 && ext3 === 111;
+}
+
+function hasSkippableExtension(value: string, start: number): boolean {
+  const end = trimPathEnd(value, start, findPathEnd(value, start));
+  return hasSvgOrIcoExtension(value, start, end);
+}
+
+// Skip SVG/ICO assets and non-network schemes without lowercasing whole data URLs
+export function isSkippableUrl(url: string): boolean {
+  const start = findVisibleStart(url);
+  if (start >= url.length) return true;
+  return hasSkippableScheme(url, start) || hasSkippableExtension(url, start);
+}
+
 // Extract the first url(...) value from a computed CSS background-image string
 export function extractBackgroundUrl(
   backgroundImage: string,
 ): string | undefined {
   if (!backgroundImage || backgroundImage === "none") return undefined;
-  const lower = backgroundImage.toLowerCase();
-  const urlStart = lower.indexOf("url(");
+
+  // Computed styles already use lowercase url( so avoid copying the whole value
+  let urlStart = backgroundImage.indexOf(URL_START_TOKEN);
+  if (urlStart === -1) {
+    urlStart = backgroundImage.toLowerCase().indexOf(URL_START_TOKEN);
+  }
   if (urlStart === -1) return undefined;
 
-  const afterOpen = backgroundImage.slice(urlStart + 4).trimStart();
+  const afterOpen = backgroundImage
+    .slice(urlStart + URL_START_TOKEN.length)
+    .trimStart();
   const firstChar = afterOpen.charAt(0);
   if (firstChar === '"' || firstChar === "'") {
     const closeQuote = afterOpen.indexOf(firstChar, 1);
@@ -56,14 +142,6 @@ export function extractBackgroundUrl(
   const closeParen = afterOpen.indexOf(")");
   if (closeParen <= 0) return undefined;
   return afterOpen.slice(0, closeParen).trim();
-}
-
-export function isSkippableUrl(url: string): boolean {
-  const clean = url.trim().toLowerCase();
-  if (!clean) return true;
-  if (SKIPPABLE_SCHEMES.some((prefix) => clean.startsWith(prefix))) return true;
-  const pathPart = clean.split("?")[0]?.split("#")[0] ?? "";
-  return pathPart.endsWith(".svg") || pathPart.endsWith(".ico");
 }
 
 export function isEligibleDimensions(
@@ -89,34 +167,28 @@ export function isDecorativeUiElement(
   return false;
 }
 
-function hasBackgroundCandidate(el: HTMLElement): boolean {
-  if (el.dataset["ggScanned"] === "skip" || NON_MEDIA_TAGS.has(el.tagName)) {
+// Cheap prefilter that defers getComputedStyle reads until an element is visible
+function isPotentialMediaElement(el: HTMLElement): boolean {
+  if (NON_MEDIA_TAGS.has(el.tagName)) return false;
+  if (
+    el instanceof HTMLImageElement ||
+    el instanceof HTMLVideoElement ||
+    el instanceof HTMLCanvasElement
+  ) {
+    return true;
+  }
+  if (el.getAttribute("aria-hidden") === "true") return false;
+  if (el.style.backgroundImage) return true;
+  if (el.getAttribute("role") !== "img" && el.childElementCount > 2) {
     return false;
   }
-  if (el.style.backgroundImage) {
-    return Boolean(extractBackgroundUrl(el.style.backgroundImage));
-  }
-  if (el.childElementCount > 2 && el.getAttribute("role") !== "img") {
-    return false;
-  }
-  return Boolean(extractBackgroundUrl(getComputedStyle(el).backgroundImage));
-}
-
-function isDirectMediaElement(node: unknown): node is HTMLElement {
-  return (
-    node instanceof HTMLImageElement ||
-    node instanceof HTMLVideoElement ||
-    node instanceof HTMLCanvasElement
-  );
+  return true;
 }
 
 function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
   const elements = root.querySelectorAll("*");
   for (const el of elements) {
-    if (
-      el instanceof HTMLElement &&
-      (isDirectMediaElement(el) || hasBackgroundCandidate(el))
-    ) {
+    if (el instanceof HTMLElement && isPotentialMediaElement(el)) {
       out.push(el);
     }
     if (el.shadowRoot) {
@@ -125,13 +197,10 @@ function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
   }
 }
 
-// Collect all candidate media elements across document and open Shadow DOM roots
+// Collect candidate media elements across document and open Shadow DOM roots
 export function collectMediaElements(root: ParentNode): HTMLElement[] {
   const results: HTMLElement[] = [];
-  if (
-    root instanceof HTMLElement &&
-    (isDirectMediaElement(root) || hasBackgroundCandidate(root))
-  ) {
+  if (root instanceof HTMLElement && isPotentialMediaElement(root)) {
     results.push(root);
   }
   collectFromRoot(root, results);
