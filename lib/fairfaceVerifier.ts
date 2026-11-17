@@ -2,7 +2,13 @@
 
 import * as ort from "onnxruntime-web/webgpu";
 
-import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
+import {
+  createOrtSession,
+  estimateSimilarityTransform,
+  runOrtSession,
+} from "./genderClassifier.ts";
+
+export { estimateSimilarityTransform } from "./genderClassifier.ts";
 
 const FAIRFACE_INPUT_SIZE = 224;
 const FAIRFACE_MEAN = [0.485, 0.456, 0.406] as const;
@@ -52,67 +58,21 @@ export function getFairFaceSession(): Promise<ort.InferenceSession> {
   return fairfaceSessionPromise;
 }
 
-// Solve 2D similarity transform mapping 5 detected keypoints to ArcFace 224x224 template
-function estimateSimilarityTransform(
-  src: readonly (readonly [number, number])[],
-): { a: number; b: number; tx: number; ty: number } {
-  let sx = 0;
-  let sy = 0;
-  let dx = 0;
-  let dy = 0;
-  const count = src.length;
-
-  for (let i = 0; i < count; i += 1) {
-    const sPt = src.at(i);
-    const dPt = ARCFACE_224_TEMPLATE.at(i);
-    if (!sPt || !dPt) continue;
-    sx += sPt[0];
-    sy += sPt[1];
-    dx += dPt[0];
-    dy += dPt[1];
-  }
-  sx /= count;
-  sy /= count;
-  dx /= count;
-  dy /= count;
-
-  let numA = 0;
-  let numB = 0;
-  let den = 0;
-
-  for (let i = 0; i < count; i += 1) {
-    const sPt = src.at(i);
-    const dPt = ARCFACE_224_TEMPLATE.at(i);
-    if (!sPt || !dPt) continue;
-    const xs = sPt[0] - sx;
-    const ys = sPt[1] - sy;
-    const xd = dPt[0] - dx;
-    const yd = dPt[1] - dy;
-    numA += xs * xd + ys * yd;
-    numB += xs * yd - ys * xd;
-    den += xs * xs + ys * ys;
-  }
-
-  const safeDen = Math.max(den, 1e-6);
-  const a = numA / safeDen;
-  const b = numB / safeDen;
-  const tx = dx - (a * sx - b * sy);
-  const ty = dy - (b * sx + a * sy);
-  return { a, b, tx, ty };
-}
-
 function buildFairFaceTensor(
-  sourceCanvas: HTMLCanvasElement,
+  source: HTMLCanvasElement | ImageBitmap,
   keypoints: readonly (readonly [number, number])[],
 ): ort.Tensor {
   const { ctx } = getAlignContext();
-  const { a, b, tx, ty } = estimateSimilarityTransform(keypoints);
+  const { a, b, tx, ty } = estimateSimilarityTransform(
+    keypoints,
+    ARCFACE_224_TEMPLATE,
+  );
 
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "rgb(128,128,128)";
   ctx.fillRect(0, 0, FAIRFACE_INPUT_SIZE, FAIRFACE_INPUT_SIZE);
   ctx.setTransform(a, b, -b, a, tx, ty);
-  ctx.drawImage(sourceCanvas, 0, 0);
+  ctx.drawImage(source, 0, 0);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   const { data } = ctx.getImageData(
@@ -151,7 +111,7 @@ function buildFairFaceTensor(
 
 // Verify whether an aligned face crop is female using FairFace ResNet-34 ONNX
 export async function verifyFemaleWithFairFace(
-  sourceCanvas: HTMLCanvasElement,
+  source: HTMLCanvasElement | ImageBitmap,
   keypoints: readonly (readonly [number, number])[],
 ): Promise<boolean> {
   if (keypoints.length < 5) {
@@ -164,15 +124,21 @@ export async function verifyFemaleWithFairFace(
     throw new Error("FairFace ONNX session has no input tensor");
   }
 
-  const tensor = buildFairFaceTensor(sourceCanvas, keypoints);
+  const tensor = buildFairFaceTensor(source, keypoints);
 
-  // FairFace outputs gender_id with 1 for female and 0 for male
-  const outputs = await runOrtSession(session, { [inputName]: tensor });
-  const genderTensor = outputs["gender_id"];
-  if (!genderTensor) {
-    return false;
+  try {
+    // FairFace outputs gender_id with 1 for female and 0 for male
+    const outputs = await runOrtSession(session, { [inputName]: tensor });
+    const genderTensor = outputs["gender_id"];
+    const result = genderTensor
+      ? Number((genderTensor.data as BigInt64Array | Int32Array)[0]) ===
+        FAIRFACE_FEMALE_CLASS_ID
+      : false;
+    for (const out of Object.values(outputs)) {
+      out.dispose();
+    }
+    return result;
+  } finally {
+    tensor.dispose();
   }
-
-  const rawId = (genderTensor.data as BigInt64Array | Int32Array)[0];
-  return Number(rawId) === FAIRFACE_FEMALE_CLASS_ID;
 }

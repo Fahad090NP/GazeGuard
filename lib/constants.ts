@@ -23,7 +23,7 @@ export const DEFAULT_SETTINGS: GazeGuardSettings = {
   blurRadiusPx: 22,
   grayscale: true,
   blurryStart: true,
-  revealOnHover: true,
+  revealOnHover: false,
   hoverDelayMs: 650,
   minMediaSizePx: 40,
   maxVideoFps: 10,
@@ -70,7 +70,7 @@ export const PRESET_OVERRIDES: Record<
 // Inference and caching limits shared across offscreen and content pipelines
 export const MODEL_INPUT_SIZE = 224;
 export const FACE_INPUT_SIZE = 448;
-export const MAX_CAPTURE_DIMENSION = 256;
+export const MAX_CAPTURE_DIMENSION = 320;
 export const MAX_BATCH_SIZE = 10;
 export const INFERENCE_CACHE_LIMIT = 2000;
 export const INFERENCE_TIMEOUT_MS = 20_000;

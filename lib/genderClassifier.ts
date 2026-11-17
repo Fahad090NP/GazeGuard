@@ -8,6 +8,56 @@ const GENDER_PLANE = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
 const singleChwBuffer = new Float32Array(3 * GENDER_PLANE);
 const batchChwBuffers = new Map<number, Float32Array>();
 
+// Solve 2D similarity transform mapping 5 detected keypoints onto a target landmark template
+export function estimateSimilarityTransform(
+  src: readonly (readonly [number, number])[],
+  template: readonly (readonly [number, number])[],
+): { a: number; b: number; tx: number; ty: number } {
+  let sx = 0;
+  let sy = 0;
+  let dx = 0;
+  let dy = 0;
+  const count = src.length;
+
+  for (let i = 0; i < count; i += 1) {
+    const sPt = src.at(i);
+    const dPt = template.at(i);
+    if (!sPt || !dPt) continue;
+    sx += sPt[0];
+    sy += sPt[1];
+    dx += dPt[0];
+    dy += dPt[1];
+  }
+  sx /= count;
+  sy /= count;
+  dx /= count;
+  dy /= count;
+
+  let numA = 0;
+  let numB = 0;
+  let den = 0;
+
+  for (let i = 0; i < count; i += 1) {
+    const sPt = src.at(i);
+    const dPt = template.at(i);
+    if (!sPt || !dPt) continue;
+    const xs = sPt[0] - sx;
+    const ys = sPt[1] - sy;
+    const xd = dPt[0] - dx;
+    const yd = dPt[1] - dy;
+    numA += xs * xd + ys * yd;
+    numB += xs * yd - ys * xd;
+    den += xs * xs + ys * ys;
+  }
+
+  const safeDen = Math.max(den, 1e-6);
+  const a = numA / safeDen;
+  const b = numB / safeDen;
+  const tx = dx - (a * sx - b * sy);
+  const ty = dy - (b * sx + a * sy);
+  return { a, b, tx, ty };
+}
+
 interface GenderPrediction {
   gender: "male" | "female";
   genderScore: number;
@@ -141,59 +191,73 @@ export function getGenderSession(): Promise<ort.InferenceSession> {
   return sessionPromise;
 }
 
-// Extract centered square face crop scaled by CROP_SCALE with optional horizontal flip
-function buildInputTensor(
-  sourceCanvas: HTMLCanvasElement,
-  box: readonly [number, number, number, number],
-  flipX = false,
-): ort.Tensor {
-  const ctx = getCropSurface();
+interface FaceRenderInput {
+  ctx: CanvasRenderingContext2D;
+  source: HTMLCanvasElement | ImageBitmap;
+  box: readonly [number, number, number, number];
+  keypoints?: readonly (readonly [number, number])[];
+  flipX?: boolean;
+  target: Float32Array;
+  baseOffset: number;
+}
+
+function computeEyeRollAngle(
+  keypoints: readonly (readonly [number, number])[] | undefined,
+): number {
+  const leftEye = keypoints?.[0];
+  const rightEye = keypoints?.[1];
+  if (!leftEye || !rightEye) return 0;
+  return Math.atan2(rightEye[1] - leftEye[1], rightEye[0] - leftEye[0]);
+}
+
+// Render a 1.25x face crop (de-rotated via eye landmarks when tilted) into an NCHW float buffer
+function renderFaceToChw(input: FaceRenderInput): void {
+  const { ctx, source, box, keypoints, flipX, target, baseOffset } = input;
   const [bx, by, bw, bh] = box;
   const side = Math.max(bw, bh) * CROP_SCALE;
   const cx = bx + bw / 2;
   const cy = by + bh * 0.55;
-  const sx = cx - side / 2;
-  const sy = cy - side / 2;
+  const angle = computeEyeRollAngle(keypoints);
 
   ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#000000";
   ctx.fillRect(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
   if (flipX) {
     ctx.translate(GENDER_INPUT_SIZE, 0);
     ctx.scale(-1, 1);
   }
-  ctx.drawImage(
-    sourceCanvas,
-    sx,
-    sy,
-    side,
-    side,
-    0,
-    0,
-    GENDER_INPUT_SIZE,
-    GENDER_INPUT_SIZE,
-  );
+  if (Math.abs(angle) > 0.08 && Math.abs(angle) < 0.85) {
+    const scale = GENDER_INPUT_SIZE / Math.max(1, side);
+    ctx.translate(GENDER_INPUT_SIZE / 2, GENDER_INPUT_SIZE / 2);
+    ctx.rotate(-angle);
+    ctx.scale(scale, scale);
+    ctx.drawImage(source, -cx, -cy);
+  } else {
+    ctx.drawImage(
+      source,
+      cx - side / 2,
+      cy - side / 2,
+      side,
+      side,
+      0,
+      0,
+      GENDER_INPUT_SIZE,
+      GENDER_INPUT_SIZE,
+    );
+  }
   ctx.restore();
 
-  const { data } = ctx.getImageData(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
-  const pixelCount = GENDER_PLANE;
-  const chw = singleChwBuffer;
-
   // Convert RGBA HWC bytes to RGB NCHW float32 [0..255] expected by InsightFace genderage
+  const { data } = ctx.getImageData(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
+  const plane = GENDER_PLANE;
   let offset = 0;
-  for (let i = 0; i < pixelCount; i++) {
-    chw[i + 0] = data[offset + 0] ?? 0;
-    chw[pixelCount + i] = data[offset + 1] ?? 0;
-    chw[2 * pixelCount + i] = data[offset + 2] ?? 0;
+  for (let i = 0; i < plane; i += 1) {
+    target[baseOffset + i] = data[offset + 0] ?? 0;
+    target[baseOffset + plane + i] = data[offset + 1] ?? 0;
+    target[baseOffset + 2 * plane + i] = data[offset + 2] ?? 0;
     offset += 4;
   }
-
-  return new ort.Tensor("float32", chw, [
-    1,
-    3,
-    GENDER_INPUT_SIZE,
-    GENDER_INPUT_SIZE,
-  ]);
 }
 
 // Softmax gender logits into female probability and scale age to years
@@ -219,18 +283,39 @@ function toGenderPrediction(probFemale: number, age: number): GenderPrediction {
   return { gender, genderScore, age };
 }
 
+interface SinglePassInput {
+  session: ort.InferenceSession;
+  sourceCanvas: HTMLCanvasElement;
+  box: readonly [number, number, number, number];
+  keypoints?: readonly (readonly [number, number])[];
+  flipX: boolean;
+}
+
 async function runSingleGenderPass(
-  session: ort.InferenceSession,
-  sourceCanvas: HTMLCanvasElement,
-  box: readonly [number, number, number, number],
-  flipX: boolean,
+  input: SinglePassInput,
 ): Promise<{ probFemale: number; age: number }> {
-  const inputName = session.inputNames[0] ?? "data";
-  const inputTensor = buildInputTensor(sourceCanvas, box, flipX);
+  const inputName = input.session.inputNames[0] ?? "data";
+  renderFaceToChw({
+    ctx: getCropSurface(),
+    source: input.sourceCanvas,
+    box: input.box,
+    ...(input.keypoints ? { keypoints: input.keypoints } : {}),
+    flipX: input.flipX,
+    target: singleChwBuffer,
+    baseOffset: 0,
+  });
+  const inputTensor = new ort.Tensor("float32", singleChwBuffer, [
+    1,
+    3,
+    GENDER_INPUT_SIZE,
+    GENDER_INPUT_SIZE,
+  ]);
 
   try {
-    // Execute batched gender-age inference and slice out padded slots
-    const outputs = await runOrtSession(session, { [inputName]: inputTensor });
+    // Execute gender-age inference and dispose temporary input/output tensors
+    const outputs = await runOrtSession(input.session, {
+      [inputName]: inputTensor,
+    });
     const outputTensor = Object.values(outputs)[0];
     const logits = outputTensor?.data as Float32Array | undefined;
     const raw = decodeGenderAgeRaw(logits ?? new Float32Array(3));
@@ -245,15 +330,28 @@ async function runSingleGenderPass(
 export async function classifyFaceGenderAge(
   sourceCanvas: HTMLCanvasElement,
   box: readonly [number, number, number, number],
+  keypoints?: readonly (readonly [number, number])[],
 ): Promise<GenderPrediction> {
   const session = await getGenderSession();
-  const primary = await runSingleGenderPass(session, sourceCanvas, box, false);
+  const primary = await runSingleGenderPass({
+    session,
+    sourceCanvas,
+    box,
+    ...(keypoints ? { keypoints } : {}),
+    flipX: false,
+  });
   const primaryScore = Math.abs(primary.probFemale - 0.5) * 2;
   if (primaryScore >= 0.5) {
     return toGenderPrediction(primary.probFemale, primary.age);
   }
 
-  const flipped = await runSingleGenderPass(session, sourceCanvas, box, true);
+  const flipped = await runSingleGenderPass({
+    session,
+    sourceCanvas,
+    box,
+    ...(keypoints ? { keypoints } : {}),
+    flipX: true,
+  });
   return toGenderPrediction(
     (primary.probFemale + flipped.probFemale) / 2,
     Math.round((primary.age + flipped.age) / 2),
@@ -263,52 +361,7 @@ export async function classifyFaceGenderAge(
 export interface BatchGenderItem {
   source: HTMLCanvasElement | ImageBitmap;
   box: readonly [number, number, number, number];
-}
-
-interface BatchPixelInput {
-  ctx: CanvasRenderingContext2D;
-  source: HTMLCanvasElement | ImageBitmap;
-  box: readonly [number, number, number, number];
-  batchChw: Float32Array;
-  idx: number;
-}
-
-// Crop a single face into the shared batch CHW tensor buffer
-function fillBatchFacePixels(input: BatchPixelInput): void {
-  const plane = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
-  const [bx, by, bw, bh] = input.box;
-  const side = Math.max(bw, bh) * CROP_SCALE;
-  const sx = bx + bw / 2 - side / 2;
-  const sy = by + bh * 0.55 - side / 2;
-
-  input.ctx.fillStyle = "#000000";
-  input.ctx.fillRect(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
-  input.ctx.drawImage(
-    input.source,
-    sx,
-    sy,
-    side,
-    side,
-    0,
-    0,
-    GENDER_INPUT_SIZE,
-    GENDER_INPUT_SIZE,
-  );
-
-  const { data } = input.ctx.getImageData(
-    0,
-    0,
-    GENDER_INPUT_SIZE,
-    GENDER_INPUT_SIZE,
-  );
-  const base = input.idx * 3 * plane;
-  let offset = 0;
-  for (let i = 0; i < plane; i++) {
-    input.batchChw[base + i] = data[offset + 0] ?? 0;
-    input.batchChw[base + plane + i] = data[offset + 1] ?? 0;
-    input.batchChw[base + 2 * plane + i] = data[offset + 2] ?? 0;
-    offset += 4;
-  }
+  keypoints?: readonly (readonly [number, number])[];
 }
 
 // Reuse one bucket buffer per batch size to avoid multi-megabyte allocations
@@ -334,12 +387,13 @@ export async function classifyFaceBatchGenderAge(
   const ctx = getCropSurface();
 
   for (const [idx, item] of items.entries()) {
-    fillBatchFacePixels({
+    renderFaceToChw({
       ctx,
       source: item.source,
       box: item.box,
-      batchChw,
-      idx,
+      ...(item.keypoints ? { keypoints: item.keypoints } : {}),
+      target: batchChw,
+      baseOffset: idx * 3 * GENDER_PLANE,
     });
   }
 

@@ -33,6 +33,10 @@ export class LruCache<K, V> {
     this.store.set(key, value);
   }
 
+  public delete(key: K): boolean {
+    return this.store.delete(key);
+  }
+
   public clear(): void {
     this.store.clear();
   }

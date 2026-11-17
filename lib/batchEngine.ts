@@ -14,6 +14,7 @@ import {
   type EngineState,
   expandFaceToBodyBox,
   getEngine,
+  markPartialPredictionKey,
   predictionCache,
   serializeInference,
 } from "./inferenceEngine.ts";
@@ -51,6 +52,7 @@ interface AtlasCell {
 interface CellFaceEntry {
   face: ScrfdFaceDetection;
   normBox: NormalizedBox;
+  normKeypoints: readonly (readonly [number, number])[];
   gender: "male" | "female" | "unknown";
   genderScore: number;
   age: number;
@@ -156,7 +158,7 @@ function mapBoxToCell(
   return undefined;
 }
 
-// Group SCRFD face detections into per-cell buckets capped at 3 faces
+// Group SCRFD face detections into per-cell buckets capped at 6 faces
 function groupScrfdFacesByCell(
   faces: readonly ScrfdFaceDetection[],
   cells: readonly AtlasCell[],
@@ -174,11 +176,16 @@ function groupScrfdFacesByCell(
       cells,
     );
     if (!mapped) continue;
+    const cell = cells.at(mapped.cellIndex);
     const bucket = grouped.at(mapped.cellIndex);
-    if (bucket && bucket.length < 3) {
+    if (bucket && cell && bucket.length < 6) {
       bucket.push({
         face,
         normBox: mapped.localBox,
+        normKeypoints: face.keypoints.map(
+          ([kx, ky]) =>
+            [(kx - cell.dx) / cell.dw, (ky - cell.dy) / cell.dh] as const,
+        ),
         gender: "unknown",
         genderScore: 0,
         age: 0,
@@ -186,6 +193,16 @@ function groupScrfdFacesByCell(
     }
   }
   return grouped;
+}
+
+// Scale normalized cell keypoints back to full-resolution bitmap coordinates
+function scaleKeypoints(
+  normKeypoints: readonly (readonly [number, number])[],
+  bitmap: ImageBitmap,
+): readonly (readonly [number, number])[] {
+  return normKeypoints.map(
+    ([nx, ny]) => [nx * bitmap.width, ny * bitmap.height] as const,
+  );
 }
 
 function isTargetCellGender(
@@ -196,6 +213,7 @@ function isTargetCellGender(
   return settings.blurMaleFaces && entry.gender === "male";
 }
 
+// Confirm when at least one detected face matches target gender at high confidence
 function hasConfirmedTarget(
   entries: readonly CellFaceEntry[],
   settings: GazeGuardSettings,
@@ -228,12 +246,13 @@ async function runBatchedGenderStage(
           entry.normBox.width * bitmap.width,
           entry.normBox.height * bitmap.height,
         ],
+        keypoints: scaleKeypoints(entry.normKeypoints, bitmap),
       });
     }
   }
   if (batchItems.length === 0) return;
 
-  // Crop from full-resolution bitmaps rather than tiny atlas cells for sharp gender classification
+  // Crop from full-resolution bitmaps using 5-point alignment for sharp gender classification
   const predictions = await classifyFaceBatchGenderAge(batchItems);
   for (const [idx, entry] of flatEntries.entries()) {
     const pred = predictions.at(idx);
@@ -245,51 +264,55 @@ async function runBatchedGenderStage(
 }
 
 async function checkFairFaceIfNeeded(
-  scrfdCanvas: HTMLCanvasElement,
+  bitmap: ImageBitmap | undefined,
   settings: GazeGuardSettings,
-  top: CellFaceEntry | undefined,
+  entries: readonly CellFaceEntry[],
 ): Promise<void> {
-  if (!settings.blurFemaleFaces || settings.blurMaleFaces || !top) return;
-  if (top.gender === "female" || top.genderScore >= 0.8) return;
-
-  const isFemale = await verifyFemaleWithFairFace(
-    scrfdCanvas,
-    top.face.keypoints,
-  );
-  if (isFemale) {
-    top.gender = "female";
-    top.genderScore = 0.78;
+  if (!bitmap || !settings.blurFemaleFaces || settings.blurMaleFaces) return;
+  for (const entry of entries) {
+    if (entry.gender === "female" || entry.genderScore >= 0.85) continue;
+    const isFemale = await verifyFemaleWithFairFace(
+      bitmap,
+      scaleKeypoints(entry.normKeypoints, bitmap),
+    );
+    if (isFemale) {
+      entry.gender = "female";
+      entry.genderScore = 0.78;
+      return;
+    }
   }
 }
 
 // Resolve uncertain cells via NSFW thresholds, FairFace fallback, or YOLO flag
 async function resolveUncertainCell(
-  scrfdCanvas: HTMLCanvasElement,
+  bitmap: ImageBitmap | undefined,
   settings: GazeGuardSettings,
   nsfw: NsfwScores,
   entries: readonly CellFaceEntry[],
 ): Promise<{ prediction: RawPrediction; needsYolo: boolean }> {
   const nsfwMatched =
     settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
-  const isPureDrawing = nsfw.drawing >= 0.7 && !nsfwMatched;
-  if (nsfwMatched || isPureDrawing) {
+  const isFlatDrawing =
+    entries.length === 0 && nsfw.drawing >= 0.75 && !nsfwMatched;
+  if (isFlatDrawing) {
     return { prediction: { nsfw, faces: [] }, needsYolo: false };
   }
 
-  await checkFairFaceIfNeeded(scrfdCanvas, settings, entries.at(0));
+  await checkFairFaceIfNeeded(bitmap, settings, entries);
 
   return {
     prediction: { nsfw, faces: entries.map((e) => toFaceSummary(e)) },
-    needsYolo: entries.length === 0 && settings.strictness >= 0.45,
+    needsYolo:
+      !nsfwMatched && entries.length === 0 && settings.strictness >= 0.45,
   };
 }
 
+// Fallback to YOLOv8n full-body detection when no faces were detected in a cell
 async function applyAtlasYoloFallback(input: {
   atlasCanvas: HTMLCanvasElement;
   cells: readonly AtlasCell[];
   needYoloIndices: readonly number[];
   predictions: RawPrediction[];
-  settings: GazeGuardSettings;
 }): Promise<void> {
   if (input.needYoloIndices.length === 0) return;
 
@@ -301,8 +324,8 @@ async function applyAtlasYoloFallback(input: {
     const target = input.predictions.at(mapped.cellIndex);
     target?.faces.push({
       confidence: person.confidence,
-      gender: input.settings.blurFemaleFaces ? "female" : "male",
-      genderScore: 0.6,
+      gender: "unknown",
+      genderScore: 0.04,
       age: 25,
       boxAreaRatio: mapped.localBox.width * mapped.localBox.height,
       box: mapped.localBox,
@@ -314,7 +337,6 @@ async function verifyUncertainCells(input: {
   engine: EngineState;
   bitmaps: readonly ImageBitmap[];
   atlasCanvas: HTMLCanvasElement;
-  scrfdCanvas: HTMLCanvasElement;
   cells: readonly AtlasCell[];
   groupedFaces: CellFaceEntry[][];
   settings: GazeGuardSettings;
@@ -346,7 +368,7 @@ async function verifyUncertainCells(input: {
     const nsfw = nsfwResults.at(pos) ?? ZERO_NSFW;
     const entries = input.groupedFaces.at(cellIdx) ?? [];
     const checked = await resolveUncertainCell(
-      input.scrfdCanvas,
+      input.bitmaps.at(cellIdx),
       input.settings,
       nsfw,
       entries,
@@ -361,7 +383,6 @@ async function verifyUncertainCells(input: {
     cells: input.cells,
     needYoloIndices,
     predictions,
-    settings: input.settings,
   });
   return predictions;
 }
@@ -383,6 +404,7 @@ interface DecodedBatchItem {
   bitmap: ImageBitmap;
 }
 
+// Partition batch items into cached hits and uncached requests needing inference
 function collectCachedAndPending(
   items: readonly AnalyzeMediaRequest[],
   settings: GazeGuardSettings,
@@ -429,6 +451,33 @@ function collectDecodedBitmaps(
     }
   }
   return validItems;
+}
+
+interface StoreBatchInput {
+  validItems: readonly DecodedBatchItem[];
+  rawList: readonly RawPrediction[];
+  settings: GazeGuardSettings;
+  results: AnalyzeMediaResponse[];
+  elapsed: number;
+}
+
+// Persist computed batch predictions in cache and populate ordered response slots
+function storeBatchResults(input: StoreBatchInput): void {
+  for (const [pos, entry] of input.validItems.entries()) {
+    const raw = input.rawList.at(pos);
+    if (!raw) continue;
+    if (entry.item.mediaKind !== "video") {
+      if (raw.nsfw === ZERO_NSFW) markPartialPredictionKey(entry.item.key);
+      predictionCache.set(entry.item.key, raw);
+    }
+    input.results.splice(entry.idx, 1, {
+      ok: true,
+      decision: evaluatePrediction(raw, input.settings),
+      raw,
+      cached: false,
+      latencyMs: input.elapsed,
+    });
+  }
 }
 
 // Analyze up to 10 media requests using Spatial Atlas batching on GPU/WASM
@@ -488,7 +537,6 @@ export async function analyzeBatchPayload(
         engine,
         bitmaps,
         atlasCanvas: atlas,
-        scrfdCanvas: scrfdResult.canvas,
         cells,
         groupedFaces,
         settings,
@@ -496,21 +544,7 @@ export async function analyzeBatchPayload(
     });
 
     const elapsed = Math.round(performance.now() - startedAt);
-    for (const [pos, entry] of validItems.entries()) {
-      const raw = rawList.at(pos);
-      if (!raw) continue;
-      if (entry.item.mediaKind !== "video") {
-        predictionCache.set(entry.item.key, raw);
-      }
-      results.splice(entry.idx, 1, {
-        ok: true,
-        decision: evaluatePrediction(raw, settings),
-        raw,
-        cached: false,
-        latencyMs: elapsed,
-      });
-    }
-
+    storeBatchResults({ validItems, rawList, settings, results, elapsed });
     return { ok: true, results, batchLatencyMs: elapsed };
   } finally {
     // Release decoded GPU/offscreen bitmaps immediately after batch inference

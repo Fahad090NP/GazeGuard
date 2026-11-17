@@ -65,8 +65,20 @@ export interface EngineState {
 export const predictionCache = new LruCache<string, RawPrediction>(
   INFERENCE_CACHE_LIMIT,
 );
+const partialCacheKeys = new Set<string>();
 const inFlightRequests = new Map<string, Promise<RawPrediction>>();
 let enginePromise: Promise<EngineState> | undefined;
+
+export function markPartialPredictionKey(key: string): void {
+  partialCacheKeys.add(key);
+}
+
+export function purgePartialPredictionKeys(): void {
+  for (const key of partialCacheKeys) {
+    predictionCache.delete(key);
+  }
+  partialCacheKeys.clear();
+}
 
 // Configure Human with only TF.js backend initialization and all built-in detectors disabled
 function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
@@ -123,9 +135,7 @@ async function createEngine(): Promise<EngineState> {
   const [nsfwModel] = await Promise.all([
     tf.loadGraphModel(nsfwModelUrl),
     getFaceDetectorSession(),
-    getPersonDetectorSession(),
     getGenderSession(),
-    getFairFaceSession(),
   ]);
 
   const { canvas: nsfwCanvas, ctx: nsfwCtx } =
@@ -146,6 +156,11 @@ async function createEngine(): Promise<EngineState> {
     tf.dispose(warmupTensor);
     warmupOut.dispose();
   }
+
+  // Lazy-warm heavier Stage-2 sessions in the background so first-image latency stays low
+  void getPersonDetectorSession()
+    .then(() => getFairFaceSession())
+    .catch(() => false);
 
   return { human, nsfwModel, nsfwCanvas, nsfwCtx };
 }
@@ -303,8 +318,8 @@ function addUnclaimedPersons(ctx: UnclaimedPersonContext): void {
     if (ctx.claimed.has(idx)) continue;
     ctx.summaries.push({
       confidence: person.confidence,
-      gender: ctx.settings.blurFemaleFaces ? "female" : "male",
-      genderScore: 0.6,
+      gender: "unknown",
+      genderScore: 0.04,
       age: 25,
       boxAreaRatio: person.box.width * person.box.height,
       box: person.box,
@@ -312,6 +327,7 @@ function addUnclaimedPersons(ctx: UnclaimedPersonContext): void {
   }
 }
 
+// Execute Stage-1 TF.js NSFWJS classification on the letterboxed input canvas
 export async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
   const tf = engine.human.tf as unknown as TfRuntimeLike;
   const inputTensor = tf.tidy(() => {
@@ -408,14 +424,18 @@ interface ResolvedDemographic {
   usedFairFace: boolean;
 }
 
-// Run fast genderage first, then verify non-female hits with FairFace 5-point alignment
+// Run fast 5-point aligned genderage first, then verify non-female hits with FairFace
 async function resolveFaceDemographics(
   scrfdCanvas: HTMLCanvasElement,
   face: ScrfdFaceDetection,
   settings: GazeGuardSettings,
   allowFairFace = true,
 ): Promise<ResolvedDemographic> {
-  const prediction = await classifyFaceGenderAge(scrfdCanvas, face.box);
+  const prediction = await classifyFaceGenderAge(
+    scrfdCanvas,
+    face.box,
+    face.keypoints,
+  );
 
   // Re-verify ambiguous non-female faces using 5-point aligned FairFace
   if (
@@ -497,8 +517,7 @@ function isTargetDemographics(
 async function summarizeFacesAndBodies(
   input: SummarizeInput,
 ): Promise<DetectedFaceSummary[]> {
-  const needsGender =
-    input.settings.blurFemaleFaces !== input.settings.blurMaleFaces;
+  const needsGender = input.scrfdFaces.length > 0;
   const allowHeadless = isHeadlessAllowed(input.nsfw, input.settings);
   const rawFaces = input.scrfdFaces.map((face) => ({
     face,
@@ -554,6 +573,7 @@ async function summarizeFacesAndBodies(
     });
   }
 
+  // Append unclaimed person detections so headless figures can be evaluated by policy
   addUnclaimedPersons({
     persons,
     nsfw: input.nsfw,
@@ -583,11 +603,23 @@ function decodeBase64(source: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
+function isAllowedMediaUrl(url: string): boolean {
+  return (
+    url.startsWith("https:") ||
+    url.startsWith("http:") ||
+    url.startsWith("data:") ||
+    url.startsWith("blob:")
+  );
+}
+
 // Decode data URLs directly via atob+Blob to skip Fetch IPC, falling back to fetch for remote URLs
 export async function decodeMediaBitmap(
   request: AnalyzeMediaRequest,
 ): Promise<ImageBitmap> {
   const sourceUrl = request.dataUrl ?? request.src;
+  if (!isAllowedMediaUrl(sourceUrl)) {
+    throw new Error("Unsupported media URL scheme");
+  }
   if (sourceUrl.startsWith("data:")) {
     const commaIdx = sourceUrl.indexOf(",");
     if (commaIdx !== -1 && sourceUrl.slice(0, commaIdx).includes(";base64")) {
@@ -598,7 +630,9 @@ export async function decodeMediaBitmap(
       return createImageBitmap(new Blob([bytes], { type: mimeType }));
     }
   }
-  const response = await fetch(sourceUrl);
+  const response = await fetch(sourceUrl, {
+    signal: AbortSignal.timeout(8000),
+  });
   if (!response.ok) {
     throw new Error(
       `Media fetch failed with status ${String(response.status)}`,
@@ -606,6 +640,19 @@ export async function decodeMediaBitmap(
   }
   const blob = await response.blob();
   return createImageBitmap(blob);
+}
+
+function shouldSkipFaceSummary(
+  nsfw: NsfwScores,
+  faceCount: number,
+  settings: GazeGuardSettings,
+): boolean {
+  const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
+  if (!needsFaces) return true;
+  if (faceCount > 0) return false;
+  const nsfwMatched =
+    settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
+  return nsfwMatched || nsfw.drawing >= 0.7;
 }
 
 async function runInference(
@@ -625,12 +672,12 @@ async function runInference(
         classifyNsfw(engine),
         detectFacesScrfd(bitmap),
       ]);
-      const nsfwMatched =
-        settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
-      const isPureDrawing = nsfw.drawing >= 0.7 && !nsfwMatched;
-      const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
 
-      if (nsfwMatched || isPureDrawing || !needsFaces) {
+      if (shouldSkipFaceSummary(nsfw, scrfdResult.faces.length, settings)) {
+        const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
+        if (!needsFaces && request.mediaKind !== "video") {
+          markPartialPredictionKey(request.key);
+        }
         return { nsfw, faces: [] };
       }
 
