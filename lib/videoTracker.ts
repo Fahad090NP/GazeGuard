@@ -39,6 +39,7 @@ interface VideoState {
   lastSampleMs: number;
   positiveStreak: number;
   negativeStreak: number;
+  initialSampled: boolean;
   disposed: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
@@ -108,6 +109,7 @@ async function sampleVideoFrame(
       dataUrl,
     });
     if (response.ok) {
+      state.initialSampled = true;
       applyTemporalDecision(state, response.decision.shouldBlur, response);
     }
   } finally {
@@ -123,7 +125,8 @@ interface TickPlan {
 // Decide whether this tick samples and when the next tick should run
 function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   const video = state.video;
-  if (!state.visible || video.paused || video.ended) {
+  const inactive = !state.visible || video.ended || video.readyState < 2;
+  if (inactive || (video.paused && state.initialSampled)) {
     return { nextDelay: IDLE_CHECK_MS, shouldSample: false };
   }
 
@@ -192,9 +195,18 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     lastSampleMs: 0,
     positiveStreak: 0,
     negativeStreak: 0,
+    initialSampled: false,
     disposed: false,
     timer: undefined,
   };
+
+  // Sample freshly decoded or seeked frames immediately even while paused
+  const invalidatePausedSample = (): void => {
+    state.initialSampled = false;
+    if (state.visible) scheduleTick(state, 0);
+  };
+  options.video.addEventListener("loadeddata", invalidatePausedSample);
+  options.video.addEventListener("seeked", invalidatePausedSample);
 
   // Initialize per-video offscreen canvas and start the throttled frame loop
   trackers.set(options.video, state);

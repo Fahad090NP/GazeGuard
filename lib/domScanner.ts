@@ -198,17 +198,17 @@ function isDirectMediaElement(node: unknown): node is HTMLElement {
   );
 }
 
-// Reject tags and containers that cannot host a meaningful background image
+// Reject tags and containers that cannot host a meaningful background image without forcing style recalc
 function hasBackgroundCandidate(el: HTMLElement): boolean {
   if (NON_MEDIA_TAGS.has(el.tagName)) return false;
   if (el.getAttribute("aria-hidden") === "true") return false;
   if (el.style.backgroundImage) {
     return Boolean(extractBackgroundUrl(el.style.backgroundImage));
   }
-  if (el.childElementCount > 2 && el.getAttribute("role") !== "img") {
-    return false;
+  if (el.getAttribute("role") === "img" || el.dataset["bg"] !== undefined) {
+    return true;
   }
-  return Boolean(extractBackgroundUrl(getComputedStyle(el).backgroundImage));
+  return el.classList.length > 0 && el.childElementCount <= 2;
 }
 
 function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
@@ -224,6 +224,20 @@ function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
       collectFromRoot(el.shadowRoot, out);
     }
   }
+}
+
+// Collect open Shadow DOM roots within a subtree so MutationObserver can track internal updates
+export function collectShadowRoots(root: ParentNode): ShadowRoot[] {
+  const shadows: ShadowRoot[] = [];
+  if (root instanceof Element && root.shadowRoot) {
+    shadows.push(root.shadowRoot);
+  }
+  for (const el of root.querySelectorAll("*")) {
+    if (el.shadowRoot) {
+      shadows.push(el.shadowRoot, ...collectShadowRoots(el.shadowRoot));
+    }
+  }
+  return shadows;
 }
 
 // Collect all candidate media elements across document and open Shadow DOM roots

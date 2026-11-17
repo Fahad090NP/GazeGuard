@@ -7,6 +7,7 @@ import {
   isEligibleDimensions,
   isSkippableUrl,
 } from "./domScanner.ts";
+import { hashMediaData } from "./mediaProcessor.ts";
 
 describe("extractBackgroundUrl", () => {
   it("extracts quoted and unquoted CSS background URLs", () => {
@@ -54,5 +55,16 @@ describe("isEligibleDimensions", () => {
     expect(isEligibleDimensions(32, 32, 40)).toBe(false);
     expect(isEligibleDimensions(120, 24, 40)).toBe(false);
     expect(isEligibleDimensions(64, 64, 40)).toBe(true);
+  });
+});
+
+// Ensure identical canvas WebP header prefixes hash to distinct keys when body differs
+describe("hashMediaData", () => {
+  it("distinguishes payloads that share an identical 128-character prefix", () => {
+    const sharedPrefix = `data:image/webp;base64,${"A".repeat(128)}`;
+    const a = `${sharedPrefix}${"B".repeat(512)}`;
+    const b = `${sharedPrefix}${"C".repeat(512)}`;
+    expect(hashMediaData(a)).not.toBe(hashMediaData(b));
+    expect(hashMediaData(a)).toBe(hashMediaData(a));
   });
 });

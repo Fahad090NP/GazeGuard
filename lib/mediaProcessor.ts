@@ -72,6 +72,19 @@ export function captureVideoFrameDataUrl(
   }
 }
 
+// Compute a fast deterministic hash across sampled base64 payload bytes
+export function hashMediaData(value: string): string {
+  let h1 = 0x81_1c_9d_c5;
+  let h2 = 0x01_00_01_93;
+  const step = Math.max(1, Math.floor(value.length / 512));
+  for (let i = 0; i < value.length; i += step) {
+    const code = value.codePointAt(i) ?? 0;
+    h1 = Math.imul(h1 ^ code, 0x01_00_01_93);
+    h2 = Math.imul(h2 ^ (code + i), 0x81_1c_9d_c5);
+  }
+  return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}_${String(value.length)}`;
+}
+
 // Build a deterministic cache key for images and backgrounds
 export function buildMediaKey(src: string, element: HTMLElement): string {
   if (src && !src.startsWith("blob:")) return src;

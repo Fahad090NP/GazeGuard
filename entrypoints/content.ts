@@ -13,13 +13,18 @@ import {
 import { MAX_BATCH_SIZE, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   collectMediaElements,
+  collectShadowRoots,
   extractBackgroundUrl,
   isDecorativeUiElement,
   isEligibleDimensions,
   isSkippableUrl,
 } from "@/lib/domScanner.ts";
 import { LruCache } from "@/lib/lruCache.ts";
-import { buildMediaKey, captureImageDataUrl } from "@/lib/mediaProcessor.ts";
+import {
+  buildMediaKey,
+  captureImageDataUrl,
+  hashMediaData,
+} from "@/lib/mediaProcessor.ts";
 import {
   isHostnameWhitelisted,
   loadSettings,
@@ -48,6 +53,7 @@ interface QueuedAnalysis {
   element: HTMLElement;
   signature: string;
   request: AnalyzeMediaRequest;
+  isInViewport: () => boolean;
   isVisible: () => boolean;
 }
 
@@ -55,38 +61,29 @@ const analysisQueue: QueuedAnalysis[] = [];
 let activeAnalyses = 0;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
-// Partition the queue once, preferring visible items without repeated splices
+// Partition queued items into viewport, 2500px pre-scan, and deferred buckets while pruning detached nodes
 function takeVisibleBatch(): QueuedAnalysis[] {
-  const batch: QueuedAnalysis[] = [];
-  const queue = analysisQueue;
-  let write = 0;
-  let read = 0;
+  const inView: QueuedAnalysis[] = [];
+  const nearView: QueuedAnalysis[] = [];
+  const deferred: QueuedAnalysis[] = [];
 
-  for (; read < queue.length && batch.length < MAX_BATCH_SIZE; read += 1) {
-    // eslint-disable-next-line security/detect-object-injection -- read is bounded by queue.length
-    const item = queue[read];
-    if (!item) break;
-    if (item.isVisible()) {
-      batch.push(item);
+  for (const item of analysisQueue) {
+    if (!item.element.isConnected) continue;
+    if (item.isInViewport()) {
+      inView.push(item);
+    } else if (item.isVisible()) {
+      nearView.push(item);
     } else {
-      // eslint-disable-next-line security/detect-object-injection -- write never exceeds read
-      queue[write] = item;
-      write += 1;
+      deferred.push(item);
     }
   }
 
-  // Reclaim the unconsumed tail with one native memmove instead of per-item shifts
-  if (read < queue.length) {
-    queue.copyWithin(write, read);
-    queue.length -= read - write;
-  } else {
-    queue.length = write;
+  const ordered = [...inView, ...nearView, ...deferred];
+  analysisQueue.length = 0;
+  if (ordered.length > MAX_BATCH_SIZE) {
+    analysisQueue.push(...ordered.slice(MAX_BATCH_SIZE));
   }
-
-  if (batch.length < MAX_BATCH_SIZE) {
-    batch.push(...queue.splice(0, MAX_BATCH_SIZE - batch.length));
-  }
-  return batch;
+  return ordered.slice(0, MAX_BATCH_SIZE);
 }
 
 function applyBatchResults(
@@ -105,6 +102,7 @@ function applyBatchResults(
       pageResponseCache.set(entry.signature, result);
       applyDecision(entry.element, result.decision, result.raw);
     } else {
+      scannedSignatures.delete(entry.element);
       clearBlur(entry.element);
     }
   }
@@ -122,6 +120,7 @@ async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
     applyBatchResults(batch, response);
   } catch (error) {
     for (const entry of batch) {
+      scannedSignatures.delete(entry.element);
       clearBlur(entry.element);
     }
     console.warn("[GazeGuard] Batch analysis failed:", error);
@@ -197,13 +196,13 @@ function captureImageDataUrlCached(
   src: string,
 ): string | undefined {
   const cached = capturedPayloadCache.get(src);
-  if (cached !== undefined) return cached.length > 0 ? cached : undefined;
+  if (cached !== undefined) return cached;
   const dataUrl = captureImageDataUrl(
     element,
     element.naturalWidth,
     element.naturalHeight,
   );
-  capturedPayloadCache.set(src, dataUrl ?? "");
+  if (dataUrl) capturedPayloadCache.set(src, dataUrl);
   return dataUrl;
 }
 
@@ -242,8 +241,13 @@ function extractStaticPayload(
   }
   if (element instanceof HTMLCanvasElement) {
     const dataUrl = captureImageDataUrl(element, element.width, element.height);
-    return dataUrl
-      ? { mediaKind: "image", src: dataUrl.slice(0, 128), dataUrl }
+    if (!dataUrl) return undefined;
+    const keySrc = `canvas:${String(element.width)}x${String(element.height)}:${hashMediaData(dataUrl)}`;
+    return { mediaKind: "image", src: keySrc, dataUrl };
+  }
+  if (element instanceof HTMLVideoElement) {
+    return element.poster && !isSkippableUrl(element.poster)
+      ? { mediaKind: "image", src: element.poster }
       : undefined;
   }
   if (!settings.blurBackgrounds) return undefined;
@@ -265,10 +269,15 @@ function tryApplyCachedImage(element: HTMLElement): boolean {
   return true;
 }
 
+interface VisibilityProbes {
+  isInViewport: () => boolean;
+  isVisible: () => boolean;
+}
+
 function analyzeStaticElement(
   element: HTMLElement,
   settings: GazeGuardSettings,
-  isVisible: () => boolean,
+  probes: VisibilityProbes,
   cachedRect?: DOMRectReadOnly,
 ): void {
   const { width, height } = getElementSize(element, cachedRect);
@@ -305,7 +314,8 @@ function analyzeStaticElement(
   enqueueElementAnalysis({
     element,
     signature,
-    isVisible,
+    isInViewport: probes.isInViewport,
+    isVisible: probes.isVisible,
     request: {
       type: "analyzeMedia",
       key: buildMediaKey(payload.src, element),
@@ -314,6 +324,30 @@ function analyzeStaticElement(
       ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
     },
   });
+}
+
+const MUTATION_OPTIONS: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeFilter: ["src", "srcset", "poster", "style"],
+};
+
+// Reset cached blur state immediately when a virtualized SPA recycles an img node's src
+function invalidateMutatedImage(
+  target: HTMLImageElement,
+  settings: GazeGuardSettings,
+  active: boolean,
+): void {
+  const nextSrc = target.currentSrc || target.src;
+  const prevSig = scannedSignatures.get(target);
+  if (!prevSig || prevSig === `image:${nextSrc}`) return;
+  scannedSignatures.delete(target);
+  if (active && settings.blurImages && !tryApplyCachedImage(target)) {
+    clearBlur(target);
+    delete target.dataset["ggChecked"];
+    markPendingBlur(target, settings);
+  }
 }
 
 export default defineContentScript({
@@ -332,6 +366,31 @@ export default defineContentScript({
 
     syncBlurStyles(settings, isSiteActive());
 
+    const makeProbes = (element: HTMLElement): VisibilityProbes => ({
+      isInViewport: () => inViewportElements.has(element),
+      isVisible: () => visibleElements.has(element),
+    });
+
+    const handleVideoElement = (
+      video: HTMLVideoElement,
+      visible: boolean,
+      cachedRect?: DOMRectReadOnly,
+    ): void => {
+      if (settings.blurVideos) {
+        trackVideoElement({
+          video,
+          visible,
+          getSettings: () => settings,
+          isSiteActive,
+          analyze: sendAnalyzeRequest,
+        });
+      }
+      if (!visible || !settings.blurImages) return;
+      if (video.poster && !isSkippableUrl(video.poster)) {
+        analyzeStaticElement(video, settings, makeProbes(video), cachedRect);
+      }
+    };
+
     const processElement = (
       element: HTMLElement,
       visible: boolean,
@@ -339,15 +398,7 @@ export default defineContentScript({
     ): void => {
       if (!isSiteActive()) return;
       if (element instanceof HTMLVideoElement) {
-        if (settings.blurVideos) {
-          trackVideoElement({
-            video: element,
-            visible,
-            getSettings: () => settings,
-            isSiteActive,
-            analyze: sendAnalyzeRequest,
-          });
-        }
+        handleVideoElement(element, visible, cachedRect);
         return;
       }
       if (!visible || !settings.blurImages) return;
@@ -357,16 +408,24 @@ export default defineContentScript({
         element instanceof HTMLImageElement ||
         element instanceof HTMLCanvasElement;
       if (!isDirectMedia && !settings.blurBackgrounds) return;
-      analyzeStaticElement(
-        element,
-        settings,
-        () => visibleElements.has(element),
-        cachedRect,
-      );
+      analyzeStaticElement(element, settings, makeProbes(element), cachedRect);
     };
 
     const visibleElements = new WeakSet<HTMLElement>();
+    const inViewportElements = new WeakSet<HTMLElement>();
     const observedElements = new WeakSet<HTMLElement>();
+    const observedShadows = new WeakSet<ShadowRoot>();
+
+    const viewportObserver = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (!(entry.target instanceof HTMLElement)) continue;
+        if (entry.isIntersecting) {
+          inViewportElements.add(entry.target);
+        } else {
+          inViewportElements.delete(entry.target);
+        }
+      }
+    });
 
     // Prioritize elements inside or near the viewport before off-screen media
     const intersectionObserver = new IntersectionObserver(
@@ -391,6 +450,7 @@ export default defineContentScript({
     const observeElement = (element: HTMLElement): void => {
       if (observedElements.has(element)) return;
       observedElements.add(element);
+      viewportObserver.observe(element);
       intersectionObserver.observe(element);
       if (element instanceof HTMLImageElement) {
         element.addEventListener("load", () => {
@@ -399,9 +459,7 @@ export default defineContentScript({
             isSiteActive() &&
             settings.blurImages
           ) {
-            analyzeStaticElement(element, settings, () =>
-              visibleElements.has(element),
-            );
+            analyzeStaticElement(element, settings, makeProbes(element));
           }
         });
       }
@@ -411,22 +469,28 @@ export default defineContentScript({
       for (const element of collectMediaElements(root)) {
         observeElement(element);
       }
+      for (const shadow of collectShadowRoots(root)) {
+        if (observedShadows.has(shadow)) continue;
+        observedShadows.add(shadow);
+        mutationObserver.observe(shadow, MUTATION_OPTIONS);
+      }
     };
 
     // Attribute changes only affect the target element, not its whole subtree
-    const handleAttributeMutation = (target: HTMLElement): void => {
+    const handleAttributeMutation = (rawTarget: HTMLElement): void => {
+      const target =
+        rawTarget instanceof HTMLSourceElement
+          ? rawTarget.parentElement?.querySelector("img, video")
+          : rawTarget;
+      if (!(target instanceof HTMLElement)) return;
       if (!observedElements.has(target)) observeElement(target);
-      const isReadyImage =
-        !(target instanceof HTMLImageElement) || target.complete;
-      if (
-        visibleElements.has(target) &&
-        isReadyImage &&
-        isSiteActive() &&
-        settings.blurImages
-      ) {
-        analyzeStaticElement(target, settings, () =>
-          visibleElements.has(target),
-        );
+      if (target instanceof HTMLImageElement) {
+        invalidateMutatedImage(target, settings, isSiteActive());
+        if (!target.complete) return;
+      }
+      if (!visibleElements.has(target) || !isSiteActive()) return;
+      if (settings.blurImages) {
+        analyzeStaticElement(target, settings, makeProbes(target));
       }
     };
 
@@ -451,12 +515,7 @@ export default defineContentScript({
     const startObserving = (): void => {
       const root = document.documentElement;
       observeNode(root);
-      mutationObserver.observe(root, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["src", "srcset", "poster", "style"],
-      });
+      mutationObserver.observe(root, MUTATION_OPTIONS);
     };
 
     // Start observing immediately at document_start as HTML streams in
