@@ -15,6 +15,12 @@ describe("computeRenderedContentBox", () => {
 
     const contain = computeRenderedContentBox(rect, 400, 200, "contain");
     expect(contain).toEqual({ left: 10, top: 70, width: 200, height: 100 });
+
+    const topCover = computeRenderedContentBox(rect, 200, 400, {
+      fit: "cover",
+      position: "50% 0%",
+    });
+    expect(topCover).toEqual({ left: 10, top: 20, width: 200, height: 400 });
   });
 });
 
@@ -32,5 +38,17 @@ describe("mergeOverlappingRegions", () => {
     expect(merged[0]?.width).toBeCloseTo(0.35, 6);
     expect(merged[0]?.height).toBeCloseTo(0.45, 6);
     expect(merged[1]).toEqual({ x: 0.7, y: 0.2, width: 0.2, height: 0.5 });
+  });
+
+  // Ensure chaining bridges disjoint regions into one merged cluster
+  it("merges transitively overlapping boxes across multiple passes", () => {
+    const bridged = mergeOverlappingRegions([
+      { x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      { x: 0.35, y: 0.1, width: 0.2, height: 0.2 },
+      { x: 0.08, y: 0.08, width: 0.49, height: 0.24 },
+    ]);
+    expect(bridged).toHaveLength(1);
+    expect(bridged[0]?.x).toBeCloseTo(0.08, 6);
+    expect(bridged[0]?.width).toBeCloseTo(0.49, 6);
   });
 });

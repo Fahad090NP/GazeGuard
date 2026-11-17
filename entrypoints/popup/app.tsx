@@ -1,7 +1,7 @@
 // Popup control center for GazeGuard settings, presets, and local statistics.
 
 import type { ReactElement } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { DEFAULT_SETTINGS, DEFAULT_STATS } from "@/lib/constants.ts";
 import {
@@ -52,9 +52,19 @@ function App(): ReactElement {
     };
   }, []);
 
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+
   const updateSettings = (next: GazeGuardSettings): void => {
     setSettings(next);
-    void saveSettings(next);
+    if (saveTimerRef.current !== undefined) {
+      clearTimeout(saveTimerRef.current);
+    }
+    saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = undefined;
+      void saveSettings(next);
+    }, 120);
   };
 
   // Flip a boolean setting and mark preset as custom
@@ -152,4 +162,5 @@ function App(): ReactElement {
   );
 }
 
+// Export the root popup component for WXT React mounting
 export default App;

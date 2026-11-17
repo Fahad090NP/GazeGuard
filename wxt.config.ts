@@ -28,12 +28,6 @@ export default defineConfig({
       "Fast, privacy-first local AI content and face filter for the web.",
     permissions: ["storage", "offscreen", "contextMenus", "activeTab"],
     host_permissions: ["<all_urls>"],
-    web_accessible_resources: [
-      {
-        resources: ["models/*", "ort/*"],
-        matches: ["<all_urls>"],
-      },
-    ],
     content_security_policy: {
       extension_pages:
         "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",

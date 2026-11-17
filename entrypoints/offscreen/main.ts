@@ -4,6 +4,7 @@ import { analyzeBatchPayload } from "@/lib/batchEngine.ts";
 import { DEFAULT_SETTINGS } from "@/lib/constants.ts";
 import {
   analyzeMediaPayload,
+  purgePartialPredictionKeys,
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
 import type {
@@ -17,7 +18,10 @@ import type {
 interface OffscreenEnvelope {
   target?: string;
   payload?:
-    AnalyzeMediaRequest | AnalyzeBatchRequest | { type: "pingOffscreen" };
+    | AnalyzeMediaRequest
+    | AnalyzeBatchRequest
+    | { type: "pingOffscreen" }
+    | { type: "purgePartialCache" };
   settings?: GazeGuardSettings;
 }
 
@@ -36,15 +40,23 @@ async function handleAnalyze(
 browser.runtime.onMessage.addListener(
   (
     message: unknown,
-    _sender: unknown,
+    sender: unknown,
     sendResponse: (response: unknown) => void,
   ): boolean => {
+    const senderId = (sender as { id?: string } | undefined)?.id;
+    if (senderId && senderId !== browser.runtime.id) return false;
     const envelope = message as OffscreenEnvelope | undefined;
     if (envelope?.target !== "offscreen" || !envelope.payload) {
       return false;
     }
 
     if (envelope.payload.type === "pingOffscreen") {
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (envelope.payload.type === "purgePartialCache") {
+      purgePartialPredictionKeys();
       sendResponse({ ok: true });
       return false;
     }

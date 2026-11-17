@@ -23,13 +23,18 @@ interface RegionRecord {
   overlays: HTMLDivElement[];
 }
 
+interface CachedObjectBoxStyle {
+  fit: string;
+  position: string;
+}
+
 const rawPredictions = new WeakMap<HTMLElement, RawPrediction>();
 const trackedElements = new Set<HTMLElement>();
 const regionRecords = new Map<HTMLElement, RegionRecord>();
 const hoverAttached = new WeakSet<HTMLElement>();
 const hoverTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 const clipAncestorsCache = new WeakMap<HTMLElement, HTMLElement[]>();
-const objectFitCache = new WeakMap<HTMLImageElement, string>();
+const objectFitCache = new WeakMap<HTMLImageElement, CachedObjectBoxStyle>();
 
 let activeHoverDelayMs = 650;
 let activeRevealOnHover = true;
@@ -42,11 +47,14 @@ let overlayRoot: HTMLDivElement | undefined;
 function buildCss(settings: GazeGuardSettings, activeForSite = true): string {
   const gray = settings.grayscale ? " grayscale(100%)" : "";
   const blurFilter = `blur(${String(settings.blurRadiusPx)}px)${gray}`;
+  const bgSelector = settings.blurBackgrounds
+    ? ',\n[style*="background-image"]:not([data-gg-checked])'
+    : "";
   const preloadRule =
     activeForSite && settings.status === "active" && settings.blurryStart
       ? `
 img:not([data-gg-checked]),
-video:not([data-gg-checked]) {
+video:not([data-gg-checked])${bgSelector} {
   filter: ${blurFilter} !important;
 }
 `
@@ -116,13 +124,51 @@ interface PixelRect {
   height: number;
 }
 
-// Map normalized image boxes through CSS object-fit so cropped thumbnails align accurately
+// Convert CSS object-position keywords and percentages into [0, 1] axis ratios
+function parseAxisPosition(token: string | undefined): number {
+  if (!token || token === "center") return 0.5;
+  if (token === "top" || token === "left") return 0;
+  if (token === "bottom" || token === "right") return 1;
+  if (token.endsWith("%")) {
+    const parsed = Number.parseFloat(token);
+    return Number.isFinite(parsed)
+      ? Math.min(1, Math.max(0, parsed / 100))
+      : 0.5;
+  }
+  return 0.5;
+}
+
+function parseObjectPosition(objectPosition: string): {
+  x: number;
+  y: number;
+} {
+  const parts = objectPosition.trim().split(/\s+/);
+  if (parts.length === 1) {
+    const only = parts[0];
+    if (only === "top" || only === "bottom") {
+      return { x: 0.5, y: parseAxisPosition(only) };
+    }
+    return { x: parseAxisPosition(only), y: 0.5 };
+  }
+  return { x: parseAxisPosition(parts[0]), y: parseAxisPosition(parts[1]) };
+}
+
+function resolveFitScale(scaleX: number, scaleY: number, fit: string): number {
+  if (fit === "cover") return Math.max(scaleX, scaleY);
+  if (fit === "scale-down") return Math.min(1, Math.min(scaleX, scaleY));
+  return Math.min(scaleX, scaleY);
+}
+
+// Map normalized image boxes through CSS object-fit and object-position for accurate alignment
 export function computeRenderedContentBox(
   rect: PixelRect,
   naturalWidth: number,
   naturalHeight: number,
-  objectFit: string,
+  objectFit: string | CachedObjectBoxStyle,
 ): PixelRect {
+  const fit = typeof objectFit === "string" ? objectFit : objectFit.fit;
+  const position =
+    typeof objectFit === "string" ? "50% 50%" : objectFit.position;
   if (
     naturalWidth <= 0 ||
     naturalHeight <= 0 ||
@@ -131,26 +177,21 @@ export function computeRenderedContentBox(
   ) {
     return rect;
   }
-  if (
-    objectFit !== "contain" &&
-    objectFit !== "cover" &&
-    objectFit !== "scale-down"
-  ) {
+  if (fit !== "contain" && fit !== "cover" && fit !== "scale-down") {
     return rect;
   }
 
-  const scaleX = rect.width / naturalWidth;
-  const scaleY = rect.height / naturalHeight;
-  let scale =
-    objectFit === "cover" ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
-  if (objectFit === "scale-down") {
-    scale = Math.min(1, scale);
-  }
+  const scale = resolveFitScale(
+    rect.width / naturalWidth,
+    rect.height / naturalHeight,
+    fit,
+  );
   const width = naturalWidth * scale;
   const height = naturalHeight * scale;
+  const pos = parseObjectPosition(position);
   return {
-    left: rect.left + (rect.width - width) / 2,
-    top: rect.top + (rect.height - height) / 2,
+    left: rect.left + (rect.width - width) * pos.x,
+    top: rect.top + (rect.height - height) * pos.y,
     width,
     height,
   };
@@ -171,12 +212,13 @@ function boxesOverlap(a: NormalizedBox, b: NormalizedBox): boolean {
   return minArea > 0 && inter / minArea >= 0.35;
 }
 
-// Merge overlapping region boxes to minimize GPU backdrop-filter compositing layers
-export function mergeOverlappingRegions(
-  regions: readonly NormalizedBox[],
-): NormalizedBox[] {
+function runMergePass(boxes: readonly NormalizedBox[]): {
+  merged: NormalizedBox[];
+  changed: boolean;
+} {
   const merged: NormalizedBox[] = [];
-  for (const box of regions) {
+  let changed = false;
+  for (const box of boxes) {
     const matchIdx = merged.findIndex((existing) =>
       boxesOverlap(existing, box),
     );
@@ -191,8 +233,23 @@ export function mergeOverlappingRegions(
     const right = Math.max(existing.x + existing.width, box.x + box.width);
     const bottom = Math.max(existing.y + existing.height, box.y + box.height);
     merged.splice(matchIdx, 1, { x, y, width: right - x, height: bottom - y });
+    changed = true;
   }
-  return merged;
+  return { merged, changed };
+}
+
+// Transitively merge overlapping region boxes to minimize GPU backdrop-filter compositing layers
+export function mergeOverlappingRegions(
+  regions: readonly NormalizedBox[],
+): NormalizedBox[] {
+  let current: NormalizedBox[] = regions.map((box) => ({ ...box }));
+  let changed = true;
+  while (changed) {
+    const pass = runMergePass(current);
+    current = pass.merged;
+    changed = pass.changed;
+  }
+  return current;
 }
 
 const CLIP_OVERFLOW_MODES = new Set(["hidden", "clip", "scroll", "auto"]);
@@ -203,7 +260,7 @@ function findClipAncestors(element: HTMLElement): HTMLElement[] {
 
   const ancestors: HTMLElement[] = [];
   let parent = element.parentElement;
-  for (let depth = 0; parent && depth < 6; depth += 1) {
+  for (let depth = 0; parent && depth < 24; depth += 1) {
     const style = getComputedStyle(parent);
     if (
       CLIP_OVERFLOW_MODES.has(style.overflowX) ||
@@ -357,16 +414,20 @@ function syncAllOverlays(): void {
     const clipRect = getVisibleClipRect(element, rect);
     let contentRect: PixelRect = rect;
     if (element instanceof HTMLImageElement) {
-      let fit = objectFitCache.get(element);
-      if (fit === undefined) {
-        fit = getComputedStyle(element).objectFit;
-        objectFitCache.set(element, fit);
+      let fitStyle = objectFitCache.get(element);
+      if (fitStyle === undefined) {
+        const computed = getComputedStyle(element);
+        fitStyle = {
+          fit: computed.objectFit,
+          position: computed.objectPosition,
+        };
+        objectFitCache.set(element, fitStyle);
       }
       contentRect = computeRenderedContentBox(
         rect,
         element.naturalWidth,
         element.naturalHeight,
-        fit,
+        fitStyle,
       );
     }
     measurements.push({
@@ -471,7 +532,7 @@ export function injectPreloadBlurCss(): void {
   const style = document.createElement("style");
   style.id = PRELOAD_STYLE_ID;
   style.textContent =
-    "img:not([data-gg-checked]),video:not([data-gg-checked]){filter:blur(22px) grayscale(100%) !important;}";
+    'img:not([data-gg-checked]),video:not([data-gg-checked]),[style*="background-image"]:not([data-gg-checked]){filter:blur(22px) grayscale(100%) !important;}';
   root.append(style);
 }
 

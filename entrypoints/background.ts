@@ -65,10 +65,14 @@ async function waitForOffscreenReady(): Promise<void> {
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
+  throw new Error("Offscreen document failed readiness ping");
 }
 
 // Serialize offscreen creation so concurrent media bursts never race
 async function ensureOffscreenDocument(): Promise<void> {
+  if (offscreenReady && !(await hasOffscreenDocument())) {
+    offscreenReady = undefined;
+  }
   offscreenReady ??= (async () => {
     if (!(await hasOffscreenDocument())) {
       offscreenCreating ??= browser.offscreen
@@ -89,6 +93,31 @@ async function ensureOffscreenDocument(): Promise<void> {
     throw error;
   });
   return offscreenReady;
+}
+
+// Send an IPC envelope to offscreen, recreating and retrying once if offscreen died
+async function sendToOffscreen<T>(
+  payload: unknown,
+  settings: GazeGuardSettings,
+): Promise<T | undefined> {
+  await ensureOffscreenDocument();
+  try {
+    const response = await browser.runtime.sendMessage<unknown, T | undefined>({
+      target: "offscreen",
+      payload,
+      settings,
+    });
+    if (response !== undefined) return response;
+  } catch {
+    // Recreate crashed offscreen document below and retry once
+  }
+  offscreenReady = undefined;
+  await ensureOffscreenDocument();
+  return browser.runtime.sendMessage<unknown, T | undefined>({
+    target: "offscreen",
+    payload,
+    settings,
+  });
 }
 
 // Start the offscreen document without leaving a rejected promise unobserved
@@ -145,16 +174,11 @@ function recordAnalysisStats(responses: readonly AnalyzeMediaResponse[]): void {
 async function forwardAnalysis(
   request: AnalyzeMediaRequest,
 ): Promise<AnalyzeMediaResponse> {
-  await ensureOffscreenDocument();
   const settings = await getSettings();
-  const response = await browser.runtime.sendMessage<
-    unknown,
-    AnalyzeMediaResponse | undefined
-  >({
-    target: "offscreen",
-    payload: request,
+  const response = await sendToOffscreen<AnalyzeMediaResponse>(
+    request,
     settings,
-  });
+  );
 
   if (!response) {
     return {
@@ -174,16 +198,11 @@ async function forwardAnalysis(
 async function forwardBatchAnalysis(
   request: AnalyzeBatchRequest,
 ): Promise<AnalyzeBatchResponse> {
-  await ensureOffscreenDocument();
   const settings = await getSettings();
-  const response = await browser.runtime.sendMessage<
-    unknown,
-    AnalyzeBatchResponse | undefined
-  >({
-    target: "offscreen",
-    payload: request,
+  const response = await sendToOffscreen<AnalyzeBatchResponse>(
+    request,
     settings,
-  });
+  );
 
   if (!response) {
     return {
@@ -312,6 +331,12 @@ export default defineBackground(() => {
     }
     settingsGeneration += 1;
     cachedSettings = undefined;
+    void browser.runtime
+      .sendMessage({
+        target: "offscreen",
+        payload: { type: "purgePartialCache" },
+      })
+      .catch(() => false);
     void updateActionBadge();
   });
 
@@ -319,9 +344,13 @@ export default defineBackground(() => {
   browser.runtime.onMessage.addListener(
     (
       message: unknown,
-      _sender: unknown,
+      sender: unknown,
       sendResponse: (response: unknown) => void,
     ): boolean => {
+      const senderId = (sender as { id?: string } | undefined)?.id;
+      if (senderId && senderId !== browser.runtime.id) {
+        return false;
+      }
       const payload = message as RuntimeMessage | undefined;
       if (!payload || typeof payload.type !== "string") {
         return false;
