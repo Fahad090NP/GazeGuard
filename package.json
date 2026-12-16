@@ -15,7 +15,7 @@
     "postinstall": "wxt prepare && bun ./scripts/copyModels.ts",
     "prepare": "husky",
     "lint:eslint": "eslint . --max-warnings 0",
-    "lint:stylelint": "stylelint \"**/*.css\"",
+    "lint:stylelint": "stylelint \"**/*.css\" --max-warnings 0",
     "lint:md": "markdownlint-cli2 \"**/*.md\" \"!node_modules\" \"!.output\" \"!.wxt\" \"!tmp\"",
     "lint": "bun run lint:eslint && bun run lint:stylelint && bun run lint:md",
     "lint:fix": "eslint . --fix && stylelint \"**/*.css\" --fix && markdownlint-cli2 --fix \"**/*.md\" \"!node_modules\" \"!.output\" \"!.wxt\" \"!tmp\"",
