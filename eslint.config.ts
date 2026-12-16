@@ -39,6 +39,10 @@ export default defineConfig(
     ],
   },
   {
+    // Stale or bogus eslint-disable comments are lint errors.
+    linterOptions: { reportUnusedDisableDirectives: "error" },
+  },
+  {
     files: tsFiles,
     extends: defined([
       js.configs.recommended,
@@ -79,13 +83,23 @@ export default defineConfig(
       "@eslint-community/eslint-comments/require-description": "error",
       "@typescript-eslint/consistent-type-imports": [
         "error",
-        { prefer: "type-imports" },
+        { prefer: "type-imports", fixStyle: "inline-type-imports" },
       ],
       "@typescript-eslint/explicit-function-return-type": [
         "error",
         { allowExpressions: true },
       ],
+      "@typescript-eslint/explicit-member-accessibility": "error",
+      "@typescript-eslint/no-empty-function": "error",
       "@typescript-eslint/no-explicit-any": "error",
+      "@typescript-eslint/no-non-null-assertion": "error",
+      "@typescript-eslint/no-shadow": "error",
+      "@typescript-eslint/prefer-readonly": "error",
+      "@typescript-eslint/restrict-template-expressions": [
+        "error",
+        { allowNumber: true, allowBoolean: true },
+      ],
+      "@typescript-eslint/switch-exhaustiveness-check": "error",
       complexity: ["error", 10],
       curly: ["error", "all"],
       eqeqeq: ["error", "always"],
@@ -141,13 +155,18 @@ export default defineConfig(
       // Formatting is owned by bun fmt
       "@html-eslint/attrs-newline": "off",
       "@html-eslint/indent": "off",
+      "@html-eslint/lowercase": "error",
+      "@html-eslint/no-duplicate-attrs": "error",
       "@html-eslint/no-duplicate-id": "error",
       "@html-eslint/no-extra-spacing-tags": "off",
       "@html-eslint/no-inline-styles": "error",
+      "@html-eslint/no-multiple-h1": "error",
       "@html-eslint/no-obsolete-tags": "error",
+      "@html-eslint/no-skip-heading-levels": "error",
       "@html-eslint/no-target-blank": "error",
       "@html-eslint/require-button-type": "error",
       "@html-eslint/require-closing-tags": ["error", { selfClosing: "always" }],
+      "@html-eslint/require-doctype": "error",
       "@html-eslint/require-img-alt": "error",
       "@html-eslint/require-lang": "error",
       "@html-eslint/require-meta-charset": "error",
@@ -187,7 +206,7 @@ export default defineConfig(
   },
 
   // YAML configuration and workflow files
-  ...ymlConfigs["flat/recommended"],
+  ...ymlConfigs["flat/standard"],
   {
     files: tsFiles,
     extends: [eslintConfigPrettier],

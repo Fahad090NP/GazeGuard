@@ -77,6 +77,37 @@ function handleCloseBrace(
   return { kind: rescanned, braceDepth: nextDepth + 1 };
 }
 
+function stepScanner(
+  scanner: ts.Scanner,
+  kind: ts.SyntaxKind,
+  depths: number[],
+  state: { braceDepth: number; file: string; text: string; issues: string[] },
+): ts.SyntaxKind {
+  if (kind === ts.SyntaxKind.TemplateHead) {
+    depths.push(state.braceDepth);
+    state.braceDepth++;
+    return scanner.scan();
+  }
+  if (kind === ts.SyntaxKind.OpenBraceToken) {
+    state.braceDepth++;
+    return scanner.scan();
+  }
+  if (kind === ts.SyntaxKind.CloseBraceToken) {
+    const next = handleCloseBrace(scanner, depths, state.braceDepth);
+    state.braceDepth = next.braceDepth;
+    return next.kind;
+  }
+  if (kind === ts.SyntaxKind.MultiLineCommentTrivia) {
+    const line = state.text
+      .slice(0, scanner.getTokenStart())
+      .split("\n").length;
+    state.issues.push(
+      `${state.file}:${String(line)}: block comment /* ... */ is not allowed`,
+    );
+  }
+  return scanner.scan();
+}
+
 function commentIssues(file: string, text: string): string[] {
   const issues: string[] = [];
   const scanner = ts.createScanner(
@@ -87,40 +118,10 @@ function commentIssues(file: string, text: string): string[] {
   );
   let kind = scanner.scan();
   const depths: number[] = [];
-  let braceDepth = 0;
+  const state = { braceDepth: 0, file, text, issues };
 
   while (kind !== ts.SyntaxKind.EndOfFileToken) {
-    switch (kind) {
-      case ts.SyntaxKind.TemplateHead: {
-        depths.push(braceDepth);
-        braceDepth++;
-        kind = scanner.scan();
-        break;
-      }
-      case ts.SyntaxKind.OpenBraceToken: {
-        braceDepth++;
-        kind = scanner.scan();
-        break;
-      }
-      case ts.SyntaxKind.CloseBraceToken: {
-        const next = handleCloseBrace(scanner, depths, braceDepth);
-        kind = next.kind;
-        braceDepth = next.braceDepth;
-        break;
-      }
-      case ts.SyntaxKind.MultiLineCommentTrivia: {
-        const line = text.slice(0, scanner.getTokenStart()).split("\n").length;
-        issues.push(
-          `${file}:${String(line)}: block comment /* ... */ is not allowed`,
-        );
-        kind = scanner.scan();
-        break;
-      }
-      default: {
-        kind = scanner.scan();
-        break;
-      }
-    }
+    kind = stepScanner(scanner, kind, depths, state);
   }
   return issues;
 }

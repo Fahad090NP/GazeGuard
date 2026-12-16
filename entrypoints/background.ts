@@ -281,7 +281,9 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
       await saveStats(cachedStats);
       return cachedStats;
     }
-    default: {
+    case "pingOffscreen":
+    case "togglePagePause":
+    case "toggleSiteWhitelist": {
       return undefined;
     }
   }

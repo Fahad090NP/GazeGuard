@@ -33,11 +33,11 @@ function gitIgnored(): string[] {
 export function eslintGlobs(): string[] {
   const dirs = new Set<string>();
   const files = new Set<string>();
-  for (const path of gitIgnored()) {
-    if (path.endsWith("/")) {
-      dirs.add(path.slice(0, -1));
+  for (const ignoredPath of gitIgnored()) {
+    if (ignoredPath.endsWith("/")) {
+      dirs.add(ignoredPath.slice(0, -1));
     } else {
-      files.add(path);
+      files.add(ignoredPath);
     }
   }
 
