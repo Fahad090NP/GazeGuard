@@ -1,3 +1,5 @@
+/* Base popup typography, theme tokens, and box-sizing reset rules. */
+
 :root {
   font-family:
     system-ui,

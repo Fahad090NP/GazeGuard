@@ -10,8 +10,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MAX_LINES = 800;
 const MAX_COMMENT = 200;
 const COMMENT_BLOCK = 50;
-const SOURCE_DIRS = ["entrypoints", "lib", "scripts"];
+const SOURCE_DIRS = ["entrypoints", "lib", "scripts", "tests"];
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx"]);
+const STYLE_AND_DOC_EXTENSIONS = new Set([".css", ".html"]);
 const BANNED_EXTENSIONS = new Set([
   ".mjs",
   ".cjs",
@@ -39,8 +40,11 @@ function walk(dir: string, out: string[]): void {
     if (entry.isDirectory()) {
       if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
       walk(fullPath, out);
-    } else if (SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
-      out.push(path.relative(ROOT, fullPath).replaceAll("\\", "/"));
+    } else {
+      const ext = path.extname(entry.name);
+      if (SOURCE_EXTENSIONS.has(ext) || STYLE_AND_DOC_EXTENSIONS.has(ext)) {
+        out.push(path.relative(ROOT, fullPath).replaceAll("\\", "/"));
+      }
     }
   }
 }
@@ -165,7 +169,7 @@ function checkCodeLine(
     issues.push(`${file}:${String(lineNumber)}: debugger is not allowed`);
   }
   if (
-    /eslint-disable|@ts-ignore|@ts-expect-error/.test(line) &&
+    /eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck/.test(line) &&
     !/(?:--|:)\s*\S+/.test(line)
   ) {
     issues.push(
@@ -310,11 +314,33 @@ const sourceFiles = trackedFiles.filter((file) =>
   SOURCE_EXTENSIONS.has(path.extname(file)),
 );
 
+function styleOrHtmlIssues(file: string, ext: string, text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const issues: string[] = [];
+  if (lines.length > MAX_LINES) {
+    issues.push(
+      `${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`,
+    );
+  }
+  if (ext === ".css") {
+    if (!lines.at(0)?.trim().startsWith("/*")) {
+      issues.push(`${file}:1: CSS file needs a /* ... */ header comment`);
+    } else if (lines.length < 2 || (lines.at(1)?.trim().length ?? 0) > 0) {
+      issues.push(`${file}:2: CSS file header needs a blank line after it`);
+    }
+  }
+  return issues;
+}
+
 const issues = trackedFiles.flatMap((file) => {
   if (file.startsWith("tmp/") || file.startsWith("public/ort/")) return [];
   const ext = path.extname(file);
   if (BANNED_EXTENSIONS.has(ext)) {
     return [`${file}: banned ${ext} extension; use .ts or .tsx`];
+  }
+  if (STYLE_AND_DOC_EXTENSIONS.has(ext)) {
+    const text = readFileSync(path.join(ROOT, file), "utf8");
+    return styleOrHtmlIssues(file, ext, text);
   }
   if (!SOURCE_EXTENSIONS.has(ext)) return [];
   const text = readFileSync(path.join(ROOT, file), "utf8");

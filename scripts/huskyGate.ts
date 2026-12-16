@@ -1,11 +1,19 @@
-// Husky gate: secret scan, lint, types, rules, tests, and formatting.
+// Husky gate: parallel secret scan, affected/full lint, types, rules, tests, and formatting.
 
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { findAffectedLintFiles } from "./affectedFiles.ts";
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mode = process.argv[2] === "push" ? "push" : "commit";
+
+interface GateResult {
+  label: string;
+  status: number;
+  output: string;
+}
 
 const git = (args: string[]): string[] | undefined => {
   const res = spawnSync("git", args, { cwd: root, encoding: "utf8" });
@@ -23,26 +31,38 @@ const base =
       "HEAD~1")
     : undefined;
 
+const diffRange = `${base ?? "HEAD~1"}...HEAD`;
 const files =
   (mode === "commit"
     ? git(["diff", "--cached", "--name-only", "--diff-filter=ACMRD"])
-    : git([
-        "diff",
-        "--name-only",
-        "--diff-filter=ACMRD",
-        `${base ?? "HEAD~1"}...HEAD`,
-      ])) ?? [];
+    : git(["diff", "--name-only", "--diff-filter=ACMRD", diffRange])) ?? [];
 
 if (mode === "commit" && files.length === 0) {
   console.warn("husky-gate: nothing staged, skipping.");
   process.exit(0);
 }
 
-const run = (args: string[], label: string): void => {
-  console.warn(`\nhusky-gate> ${label}`);
-  const res = spawnSync("bun", args, { cwd: root, stdio: "inherit" });
-  if (res.status !== 0) process.exit(res.status ?? 1);
-};
+// Buffers parallel task output so logs never interleave across checks
+async function runAsync(args: string[], label: string): Promise<GateResult> {
+  const start = performance.now();
+  const proc = Bun.spawn(["bun", ...args], {
+    cwd: root,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  const secs = ((performance.now() - start) / 1000).toFixed(2);
+  return {
+    label: `${label} (${secs}s)`,
+    status: exitCode,
+    output: `${stdout}${stderr}`.trimEnd(),
+  };
+}
 
 // Scan added lines in the pending range, so working-tree copies cannot mask or fake a secret
 const SECRET_PATTERNS = [
@@ -54,8 +74,7 @@ const SECRET_PATTERNS = [
 ];
 
 const scanAddedLines = (): void => {
-  const range =
-    mode === "commit" ? ["--cached"] : [`${base ?? "HEAD~1"}...HEAD`];
+  const range = mode === "commit" ? ["--cached"] : [diffRange];
   const res = spawnSync("git", ["diff", "-U0", ...range, "--", ...files], {
     cwd: root,
     encoding: "utf8",
@@ -98,14 +117,55 @@ if (mode === "push") {
   }
 }
 
-run(["run", "lint"], "lint");
-run(["run", "check:types"], "typecheck");
-run(["run", "check:rules"], "rules");
-run(["test", "--pass-with-no-tests"], "tests");
+// Build the parallel task list for commit (affected files) or push (full repo)
+async function buildTasks(): Promise<Promise<GateResult>[]> {
+  const tasks: Promise<GateResult>[] = [
+    runAsync(["run", "check:types"], "typecheck"),
+    runAsync(["run", "check:rules"], "rules"),
+    runAsync(["test", "--pass-with-no-tests"], "tests"),
+  ];
+  if (mode === "push") {
+    tasks.unshift(runAsync(["run", "lint"], "lint"));
+    tasks.push(runAsync(["fmt", "--check", "--no-script"], "format:check"));
+    return tasks;
+  }
 
-if (mode === "push") {
-  // Formatting already ran on the staged files; this catches --no-verify commits
-  run(["fmt", "--check", "--no-script"], "format:check");
+  const staged =
+    git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]) ?? [];
+  const lintPlan = await findAffectedLintFiles(staged, root);
+  if (lintPlan.fullRepo) {
+    tasks.unshift(runAsync(["run", "lint:eslint"], "eslint (full repo)"));
+  } else if (lintPlan.files.length > 0) {
+    tasks.unshift(
+      runAsync(
+        ["x", "eslint", "--max-warnings", "0", ...lintPlan.files],
+        `eslint (${String(lintPlan.files.length)} affected)`,
+      ),
+    );
+  }
+  if (staged.some((f) => f.endsWith(".css") || f === "stylelint.config.ts")) {
+    tasks.push(runAsync(["run", "lint:stylelint"], "stylelint"));
+  }
+  if (
+    staged.some((f) => f.endsWith(".md") || f === ".markdownlint-cli2.jsonc")
+  ) {
+    tasks.push(runAsync(["run", "lint:md"], "markdownlint"));
+  }
+  return tasks;
 }
 
-console.warn("\nhusky-gate: all checks passed.");
+const totalStart = performance.now();
+const results = await Promise.all(await buildTasks());
+let failed = false;
+
+// Print each check's output cleanly once all parallel tasks settle
+for (const res of results) {
+  console.warn(`\nhusky-gate> ${res.label}`);
+  if (res.output) console.warn(res.output);
+  if (res.status !== 0) failed = true;
+}
+
+if (failed) process.exit(1);
+
+const totalSecs = ((performance.now() - totalStart) / 1000).toFixed(2);
+console.warn(`\nhusky-gate: all checks passed in ${totalSecs}s.`);
