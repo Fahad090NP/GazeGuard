@@ -17,7 +17,6 @@ const ROOT = path.resolve(import.meta.dirname, "..");
 describe("bundled local models", () => {
   it("includes ONNX model assets for offline inference", () => {
     const required = [
-      "public/models/fairface.onnx",
       "public/models/genderage.onnx",
       "public/models/gender_head.onnx",
       "public/models/det_500m.onnx",

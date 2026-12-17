@@ -7,14 +7,11 @@ import {
   getFaceDetectorSession,
   type ScrfdFaceDetection,
 } from "./faceDetector.ts";
-import {
-  getFairFaceSession,
-  verifyFemaleWithFairFace,
-} from "./fairfaceVerifier.ts";
 import { classifyFaceGenderAge, getGenderSession } from "./genderClassifier.ts";
 import {
   classifyUpperBodyGender,
   getHeadGenderSession,
+  verifyFemaleWithHeadModel,
 } from "./headGenderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
 import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
@@ -61,7 +58,7 @@ export function warmUpInferenceEngine(): Promise<void> {
   ])
     .then(() => {
       void getPersonDetectorSession()
-        .then(() => Promise.all([getFairFaceSession(), getHeadGenderSession()]))
+        .then(() => getHeadGenderSession())
         .catch(() => false);
     })
     .catch((error: unknown) => {
@@ -256,7 +253,7 @@ async function resolveFaceDemographics(
     face.keypoints,
   );
 
-  // Re-verify ambiguous non-female faces using 5-point aligned FairFace
+  // Re-verify ambiguous non-female faces using ResNet-50 head/hair classifier
   if (
     allowFairFace &&
     settings.blurFemaleFaces &&
@@ -264,10 +261,7 @@ async function resolveFaceDemographics(
     prediction.gender !== "female" &&
     prediction.genderScore < 0.92
   ) {
-    const isFemale = await verifyFemaleWithFairFace(
-      scrfdCanvas,
-      face.keypoints,
-    );
+    const isFemale = await verifyFemaleWithHeadModel(scrfdCanvas, face.box);
     if (isFemale) {
       return {
         ...prediction,

@@ -42,27 +42,29 @@ export function getHeadGenderSession(): Promise<ort.InferenceSession> {
   return headSessionPromise;
 }
 
-function buildHeadTensor(
-  source: ImageBitmap | HTMLCanvasElement,
-  personBox: NormalizedBox,
-): ort.Tensor {
+interface CropRect {
+  source: ImageBitmap | HTMLCanvasElement;
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+}
+
+function buildCropTensor(crop: CropRect): ort.Tensor {
   const ctx = getHeadSurface();
-  const srcW = source.width;
-  const srcH = source.height;
-
-  // Crop top 40% of the person box with slight horizontal padding for hair/hijab context
-  const padX = personBox.width * 0.08;
-  const sx = Math.max(0, (personBox.x - padX) * srcW);
-  const sy = Math.max(0, personBox.y * srcH);
-  const sw = Math.max(
-    1,
-    Math.min(srcW - sx, (personBox.width + padX * 2) * srcW),
-  );
-  const sh = Math.max(1, Math.min(srcH - sy, personBox.height * 0.4 * srcH));
-
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
-  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
+  ctx.drawImage(
+    crop.source,
+    crop.sx,
+    crop.sy,
+    crop.sw,
+    crop.sh,
+    0,
+    0,
+    HEAD_INPUT_SIZE,
+    HEAD_INPUT_SIZE,
+  );
 
   const { data } = ctx.getImageData(0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
   const [meanR, meanG, meanB] = HEAD_MEAN;
@@ -75,6 +77,7 @@ function buildHeadTensor(
   const biasB = meanB / stdB;
   const chw = headChwBuffer;
 
+  // Normalize RGB pixels to ImageNet mean/std in NCHW layout
   let offset = 0;
   for (let i = 0; i < HEAD_PLANE; i += 1) {
     chw[i + 0] = (data[offset + 0] ?? 0) * inv255StdR - biasR;
@@ -91,28 +94,7 @@ function buildHeadTensor(
   ]);
 }
 
-export interface UpperBodyGenderResult {
-  gender: "female" | "male" | "unknown";
-  genderScore: number;
-}
-
-// Classify gender from the upper 40% of a detected person box (0=Male, 1=Female)
-export async function classifyUpperBodyGender(
-  source: ImageBitmap | HTMLCanvasElement,
-  personBox: NormalizedBox,
-): Promise<UpperBodyGenderResult> {
-  const session = await getHeadGenderSession();
-  const inputName = session.inputNames[0] ?? "pixel_values";
-  const outputName = session.outputNames[0] ?? "logits";
-  const tensor = buildHeadTensor(source, personBox);
-  const outputs = await runOrtSession(session, { [inputName]: tensor });
-  const outputTensor = Reflect.get(outputs, outputName) as
-    ort.Tensor | undefined;
-  if (!outputTensor) {
-    throw new Error("Head gender ONNX session returned no output tensor");
-  }
-
-  const logits = outputTensor.data as Float32Array;
+function decodeHeadLogits(logits: Float32Array): UpperBodyGenderResult {
   const maleLogit = logits.at(0) ?? 0;
   const femaleLogit = logits.at(1) ?? 0;
   const maxLogit = Math.max(maleLogit, femaleLogit);
@@ -128,4 +110,60 @@ export async function classifyUpperBodyGender(
     return { gender: "male", genderScore: 1 - femaleProb };
   }
   return { gender: "unknown", genderScore: 0.5 };
+}
+
+// Classify gender from a cropped pixel-space region using ResNet-50 INT8 (0=Male, 1=Female)
+async function runHeadGenderOnCrop(
+  crop: CropRect,
+): Promise<UpperBodyGenderResult> {
+  const session = await getHeadGenderSession();
+  const inputName = session.inputNames[0] ?? "pixel_values";
+  const outputName = session.outputNames[0] ?? "logits";
+  const tensor = buildCropTensor(crop);
+  const outputs = await runOrtSession(session, { [inputName]: tensor });
+  const outputTensor = Reflect.get(outputs, outputName) as
+    ort.Tensor | undefined;
+  if (!outputTensor) {
+    throw new Error("Head gender ONNX session returned no output tensor");
+  }
+  return decodeHeadLogits(outputTensor.data as Float32Array);
+}
+
+export interface UpperBodyGenderResult {
+  gender: "female" | "male" | "unknown";
+  genderScore: number;
+}
+
+// Classify gender from the upper 40% of a normalized person box
+export function classifyUpperBodyGender(
+  source: ImageBitmap | HTMLCanvasElement,
+  personBox: NormalizedBox,
+): Promise<UpperBodyGenderResult> {
+  const srcW = source.width;
+  const srcH = source.height;
+  const padX = personBox.width * 0.08;
+  const sx = Math.max(0, (personBox.x - padX) * srcW);
+  const sy = Math.max(0, personBox.y * srcH);
+  const sw = Math.max(
+    1,
+    Math.min(srcW - sx, (personBox.width + padX * 2) * srcW),
+  );
+  const sh = Math.max(1, Math.min(srcH - sy, personBox.height * 0.4 * srcH));
+  return runHeadGenderOnCrop({ source, sx, sy, sw, sh });
+}
+
+// Verify ambiguous face detections using a padded pixel-space bounding box
+export async function verifyFemaleWithHeadModel(
+  source: ImageBitmap | HTMLCanvasElement,
+  faceBox: readonly [number, number, number, number],
+): Promise<boolean> {
+  const [bx, by, bw, bh] = faceBox;
+  const padX = bw * 0.25;
+  const padY = bh * 0.25;
+  const sx = Math.max(0, bx - padX);
+  const sy = Math.max(0, by - padY);
+  const sw = Math.max(1, Math.min(source.width - sx, bw + padX * 2));
+  const sh = Math.max(1, Math.min(source.height - sy, bh + padY * 2));
+  const result = await runHeadGenderOnCrop({ source, sx, sy, sw, sh });
+  return result.gender === "female";
 }

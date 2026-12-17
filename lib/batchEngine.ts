@@ -2,12 +2,14 @@
 
 import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
 import { detectFacesScrfd, type ScrfdFaceDetection } from "./faceDetector.ts";
-import { verifyFemaleWithFairFace } from "./fairfaceVerifier.ts";
 import {
   type BatchGenderItem,
   classifyFaceBatchGenderAge,
 } from "./genderClassifier.ts";
-import { classifyUpperBodyGender } from "./headGenderClassifier.ts";
+import {
+  classifyUpperBodyGender,
+  verifyFemaleWithHeadModel,
+} from "./headGenderClassifier.ts";
 import {
   analyzeMediaPayload,
   classifyNsfwBatch,
@@ -271,10 +273,15 @@ async function checkFairFaceIfNeeded(
   if (!bitmap || !settings.blurFemaleFaces || settings.blurMaleFaces) return;
   for (const entry of entries) {
     if (entry.gender === "female" || entry.genderScore >= 0.85) continue;
-    const isFemale = await verifyFemaleWithFairFace(
-      bitmap,
-      scaleKeypoints(entry.normKeypoints, bitmap),
-    );
+    const [bx, by, bw, bh] = entry.face.box;
+    const scaleX = bitmap.width / ATLAS_SIZE;
+    const scaleY = bitmap.height / ATLAS_SIZE;
+    const isFemale = await verifyFemaleWithHeadModel(bitmap, [
+      bx * scaleX,
+      by * scaleY,
+      bw * scaleX,
+      bh * scaleY,
+    ]);
     if (isFemale) {
       entry.gender = "female";
       entry.genderScore = 0.78;
