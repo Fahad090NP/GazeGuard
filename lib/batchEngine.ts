@@ -7,6 +7,7 @@ import {
   type BatchGenderItem,
   classifyFaceBatchGenderAge,
 } from "./genderClassifier.ts";
+import { classifyUpperBodyGender } from "./headGenderClassifier.ts";
 import {
   analyzeMediaPayload,
   classifyNsfwBatch,
@@ -306,8 +307,9 @@ async function resolveUncertainCell(
   };
 }
 
-// Fallback to YOLOv8n full-body detection when no faces were detected in a cell
+// Fallback to YOLOv10n full-body + upper-body gender when no faces were detected in a cell
 async function applyAtlasYoloFallback(input: {
+  bitmaps: readonly ImageBitmap[];
   atlasCanvas: HTMLCanvasElement;
   cells: readonly AtlasCell[];
   needYoloIndices: readonly number[];
@@ -320,11 +322,15 @@ async function applyAtlasYoloFallback(input: {
   for (const person of persons) {
     const mapped = mapBoxToCell(person.box, input.cells);
     if (!mapped || !needSet.has(mapped.cellIndex)) continue;
+    const cellBitmap = input.bitmaps.at(mapped.cellIndex);
+    const upper = cellBitmap
+      ? await classifyUpperBodyGender(cellBitmap, mapped.localBox)
+      : { gender: "unknown" as const, genderScore: 0.04 };
     const target = input.predictions.at(mapped.cellIndex);
     target?.faces.push({
       confidence: person.confidence,
-      gender: "unknown",
-      genderScore: 0.04,
+      gender: upper.gender,
+      genderScore: upper.genderScore,
       age: 25,
       boxAreaRatio: mapped.localBox.width * mapped.localBox.height,
       box: mapped.localBox,
@@ -377,6 +383,7 @@ async function verifyUncertainCells(input: {
 
   // Run one single YOLO pass across the atlas if any 0-face cell remains unflagged
   await applyAtlasYoloFallback({
+    bitmaps: input.bitmaps,
     atlasCanvas: input.atlasCanvas,
     cells: input.cells,
     needYoloIndices,
