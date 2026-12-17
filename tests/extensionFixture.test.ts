@@ -19,6 +19,7 @@ describe("bundled local models", () => {
     const required = [
       "public/models/fairface.onnx",
       "public/models/genderage.onnx",
+      "public/models/gender_head.onnx",
       "public/models/det_500m.onnx",
       "public/models/yolov10n.onnx",
       "public/models/nsfw_mobilenetv4.onnx",
