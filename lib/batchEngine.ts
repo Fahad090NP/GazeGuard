@@ -11,12 +11,11 @@ import {
   analyzeMediaPayload,
   classifyNsfwBatch,
   decodeMediaBitmap,
-  type EngineState,
   expandFaceToBodyBox,
-  getEngine,
   markPartialPredictionKey,
   predictionCache,
   serializeInference,
+  warmUpInferenceEngine,
 } from "./inferenceEngine.ts";
 import { detectPersonsYolo } from "./personDetector.ts";
 import type {
@@ -334,7 +333,6 @@ async function applyAtlasYoloFallback(input: {
 }
 
 async function verifyUncertainCells(input: {
-  engine: EngineState;
   bitmaps: readonly ImageBitmap[];
   atlasCanvas: HTMLCanvasElement;
   cells: readonly AtlasCell[];
@@ -361,7 +359,7 @@ async function verifyUncertainCells(input: {
   }
 
   // Batch NSFW classification once across all cells not yet confirmed by face+gender
-  const nsfwResults = await classifyNsfwBatch(input.engine, uncertainBitmaps);
+  const nsfwResults = await classifyNsfwBatch(uncertainBitmaps);
   const needYoloIndices: number[] = [];
 
   for (const [pos, cellIdx] of uncertainIndices.entries()) {
@@ -507,8 +505,8 @@ export async function analyzeBatchPayload(
     };
   }
 
-  const [engine, decoded] = await Promise.all([
-    getEngine(),
+  const [, decoded] = await Promise.all([
+    warmUpInferenceEngine(),
     Promise.allSettled(uncached.map(({ item }) => decodeMediaBitmap(item))),
   ]);
   const validItems = collectDecodedBitmaps(
@@ -534,7 +532,6 @@ export async function analyzeBatchPayload(
       const groupedFaces = groupScrfdFacesByCell(scrfdResult.faces, cells);
       await runBatchedGenderStage(bitmaps, groupedFaces);
       return verifyUncertainCells({
-        engine,
         bitmaps,
         atlasCanvas: atlas,
         cells,

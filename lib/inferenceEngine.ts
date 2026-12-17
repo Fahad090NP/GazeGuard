@@ -1,9 +1,7 @@
-// Local WebGL/WASM inference engine combining SCRFD face, YOLOv8n body, InsightFace gender/age, and NSFWJS.
-
-import { Human, type Config as HumanConfig } from "@vladmandic/human";
+// Local WebGPU/WASM ORT inference engine combining SCRFD face, YOLO body, gender, and MobileNetV4 NSFW.
 
 import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
-import { INFERENCE_CACHE_LIMIT, MODEL_INPUT_SIZE } from "./constants.ts";
+import { INFERENCE_CACHE_LIMIT } from "./constants.ts";
 import {
   detectFacesScrfd,
   getFaceDetectorSession,
@@ -15,6 +13,7 @@ import {
 } from "./fairfaceVerifier.ts";
 import { classifyFaceGenderAge, getGenderSession } from "./genderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
+import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
 import {
   detectPersonsYolo,
   getPersonDetectorSession,
@@ -30,44 +29,12 @@ import type {
   RawPrediction,
 } from "./types.ts";
 
-// Minimal TF.js runtime surface exposed by Human to avoid duplicate bundles
-interface TensorLike {
-  data: () => Promise<Float32Array | Int32Array | Uint8Array>;
-  dispose: () => void;
-}
-
-interface GraphModelLike {
-  predict: (input: TensorLike) => TensorLike;
-}
-
-interface TfRuntimeLike {
-  enableProdMode: () => void;
-  zeros: (shape: number[]) => TensorLike;
-  loadGraphModel: (url: string) => Promise<GraphModelLike>;
-  tidy: (fn: () => TensorLike) => TensorLike;
-  dispose: (tensor: TensorLike) => void;
-  cast: (tensor: TensorLike, dtype: "float32") => TensorLike;
-  div: (tensor: TensorLike, divisor: number) => TensorLike;
-  expandDims: (tensor: TensorLike, axis: number) => TensorLike;
-  stack: (tensors: TensorLike[]) => TensorLike;
-  browser: {
-    fromPixels: (source: HTMLCanvasElement) => TensorLike;
-  };
-}
-
-export interface EngineState {
-  human: Human;
-  nsfwModel: GraphModelLike;
-  nsfwCanvas: HTMLCanvasElement;
-  nsfwCtx: CanvasRenderingContext2D;
-}
-
 export const predictionCache = new LruCache<string, RawPrediction>(
   INFERENCE_CACHE_LIMIT,
 );
 const partialCacheKeys = new Set<string>();
 const inFlightRequests = new Map<string, Promise<RawPrediction>>();
-let enginePromise: Promise<EngineState> | undefined;
+let warmupPromise: Promise<void> | undefined;
 
 export function markPartialPredictionKey(key: string): void {
   partialCacheKeys.add(key);
@@ -80,97 +47,23 @@ export function purgePartialPredictionKeys(): void {
   partialCacheKeys.clear();
 }
 
-// Configure Human with only TF.js backend initialization and all built-in detectors disabled
-function buildHumanConfig(backend: "humangl" | "wasm"): Partial<HumanConfig> {
-  const modelBasePath = browser.runtime
-    .getURL("/offscreen.html")
-    .replace(/offscreen\.html$/, "models/");
-
-  return {
-    backend,
-    modelBasePath,
-    cacheSensitivity: 0,
-    warmup: "none",
-    debug: false,
-    filter: { enabled: false },
-    face: { enabled: false },
-    body: { enabled: false },
-    hand: { enabled: false },
-    object: { enabled: false },
-    gesture: { enabled: false },
-    segmentation: { enabled: false },
-  };
-}
-
-function createCanvasContext(size: number): {
-  canvas: HTMLCanvasElement;
-  ctx: CanvasRenderingContext2D;
-} {
-  const canvas = document.createElement("canvas");
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) {
-    throw new Error("Failed to acquire 2D context on inference canvas");
-  }
-  return { canvas, ctx };
-}
-
-async function createEngine(): Promise<EngineState> {
-  let human = new Human(buildHumanConfig("humangl"));
-  try {
-    await human.load();
-    await human.init();
-  } catch (error) {
-    console.warn("WebGL backend init failed, falling back to WASM", error);
-    human = new Human(buildHumanConfig("wasm"));
-    await human.load();
-    await human.init();
-  }
-
-  const tf = human.tf as unknown as TfRuntimeLike;
-  tf.enableProdMode();
-
-  const nsfwModelUrl = browser.runtime.getURL("/models/nsfwjs/model.json");
-  const [nsfwModel] = await Promise.all([
-    tf.loadGraphModel(nsfwModelUrl),
+// Preload core ORT sessions once and lazy-warm heavier Stage-2 sessions in the background
+export function warmUpInferenceEngine(): Promise<void> {
+  warmupPromise ??= Promise.all([
+    getNsfwSession(),
     getFaceDetectorSession(),
     getGenderSession(),
-  ]);
-
-  const { canvas: nsfwCanvas, ctx: nsfwCtx } =
-    createCanvasContext(MODEL_INPUT_SIZE);
-
-  // Compile WebGL shaders once at startup for batch 1 and batch 4 so dynamic sizes never stall
-  nsfwCtx.fillStyle = "#808080";
-  nsfwCtx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
-  for (const batch of [1, 4]) {
-    const warmupTensor = tf.zeros([
-      batch,
-      MODEL_INPUT_SIZE,
-      MODEL_INPUT_SIZE,
-      3,
-    ]);
-    const warmupOut = nsfwModel.predict(warmupTensor);
-    await warmupOut.data();
-    tf.dispose(warmupTensor);
-    warmupOut.dispose();
-  }
-
-  // Lazy-warm heavier Stage-2 sessions in the background so first-image latency stays low
-  void getPersonDetectorSession()
-    .then(() => getFairFaceSession())
-    .catch(() => false);
-
-  return { human, nsfwModel, nsfwCanvas, nsfwCtx };
-}
-
-export function getEngine(): Promise<EngineState> {
-  enginePromise ??= createEngine().catch((error: unknown) => {
-    enginePromise = undefined;
-    throw error;
-  });
-  return enginePromise;
+  ])
+    .then(() => {
+      void getPersonDetectorSession()
+        .then(() => getFairFaceSession())
+        .catch(() => false);
+    })
+    .catch((error: unknown) => {
+      warmupPromise = undefined;
+      throw error;
+    });
+  return warmupPromise;
 }
 
 interface LetterboxLayout {
@@ -178,28 +71,6 @@ interface LetterboxLayout {
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
-}
-
-// Draw bitmap preserving aspect ratio with neutral gray letterboxing
-export function drawLetterboxed(
-  bitmap: ImageBitmap,
-  ctx: CanvasRenderingContext2D,
-  targetSize: number,
-): LetterboxLayout {
-  ctx.fillStyle = "#808080";
-  ctx.fillRect(0, 0, targetSize, targetSize);
-
-  const scale = Math.min(
-    targetSize / Math.max(1, bitmap.width),
-    targetSize / Math.max(1, bitmap.height),
-  );
-  const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
-  const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
-  const offsetX = Math.floor((targetSize - targetWidth) / 2);
-  const offsetY = Math.floor((targetSize - targetHeight) / 2);
-
-  ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
-  return { offsetX, offsetY, targetWidth, targetHeight };
 }
 
 function clamp01(value: number): number {
@@ -327,92 +198,13 @@ function addUnclaimedPersons(ctx: UnclaimedPersonContext): void {
   }
 }
 
-// Execute Stage-1 TF.js NSFWJS classification on the letterboxed input canvas
-export async function classifyNsfw(engine: EngineState): Promise<NsfwScores> {
-  const tf = engine.human.tf as unknown as TfRuntimeLike;
-  const inputTensor = tf.tidy(() => {
-    const pixels = tf.browser.fromPixels(engine.nsfwCanvas);
-    const floats = tf.cast(pixels, "float32");
-    const normalized = tf.div(floats, 255);
-    return tf.expandDims(normalized, 0);
-  });
-
-  const outputTensor = engine.nsfwModel.predict(inputTensor);
-  try {
-    const probs = await outputTensor.data();
-    return {
-      drawing: probs[0] ?? 0,
-      hentai: probs[1] ?? 0,
-      neutral: probs[2] ?? 0,
-      porn: probs[3] ?? 0,
-      sexy: probs[4] ?? 0,
-    };
-  } finally {
-    tf.dispose(inputTensor);
-    outputTensor.dispose();
-  }
-}
-
-// Pad partial chunks up to 4 slices so TF.js reuses one pre-compiled shader
-async function runNsfwBatch4Chunk(
-  engine: EngineState,
-  tf: TfRuntimeLike,
-  chunk: readonly ImageBitmap[],
-): Promise<NsfwScores[]> {
-  const inputTensor = tf.tidy(() => {
-    const slices = chunk.map((bitmap) => {
-      drawLetterboxed(bitmap, engine.nsfwCtx, MODEL_INPUT_SIZE);
-      const pixels = tf.browser.fromPixels(engine.nsfwCanvas);
-      return tf.div(tf.cast(pixels, "float32"), 255);
-    });
-    const last = slices.at(-1);
-    while (slices.length < 4 && last) {
-      slices.push(last);
-    }
-    return tf.stack(slices);
-  });
-
-  const outputTensor = engine.nsfwModel.predict(inputTensor);
-  try {
-    const probs = await outputTensor.data();
-    return chunk.map((_, idx) => {
-      const base = idx * 5;
-      return {
-        drawing: probs.at(base) ?? 0,
-        hentai: probs.at(base + 1) ?? 0,
-        neutral: probs.at(base + 2) ?? 0,
-        porn: probs.at(base + 3) ?? 0,
-        sexy: probs.at(base + 4) ?? 0,
-      };
-    });
-  } finally {
-    tf.dispose(inputTensor);
-    outputTensor.dispose();
-  }
-}
-
-// Classify multiple bitmaps in fixed batch-4 WebGL passes to avoid shader recompiles
+// Classify multiple bitmaps sequentially on the shared MobileNetV4 ONNX session
 export async function classifyNsfwBatch(
-  engine: EngineState,
   bitmaps: readonly ImageBitmap[],
 ): Promise<NsfwScores[]> {
-  if (bitmaps.length === 0) return [];
-  if (bitmaps.length === 1) {
-    const first = bitmaps.at(0);
-    if (!first) return [];
-    drawLetterboxed(first, engine.nsfwCtx, MODEL_INPUT_SIZE);
-    return [await classifyNsfw(engine)];
-  }
-
-  const tf = engine.human.tf as unknown as TfRuntimeLike;
   const scores: NsfwScores[] = [];
-  for (let start = 0; start < bitmaps.length; start += 4) {
-    const chunkScores = await runNsfwBatch4Chunk(
-      engine,
-      tf,
-      bitmaps.slice(start, start + 4),
-    );
-    scores.push(...chunkScores);
+  for (const bitmap of bitmaps) {
+    scores.push(await classifyNsfwOnnx(bitmap));
   }
   return scores;
 }
@@ -659,17 +451,16 @@ async function runInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
 ): Promise<RawPrediction> {
-  // Decode image bitmap before entering the serialized inference queue
-  const [engine, bitmap] = await Promise.all([
-    getEngine(),
+  // Decode image bitmap and ensure ORT sessions are warmed before entering serialized queue
+  const [, bitmap] = await Promise.all([
+    warmUpInferenceEngine(),
     decodeMediaBitmap(request),
   ]);
 
   return serializeInference(async () => {
     try {
-      drawLetterboxed(bitmap, engine.nsfwCtx, MODEL_INPUT_SIZE);
       const [nsfw, scrfdResult] = await Promise.all([
-        classifyNsfw(engine),
+        classifyNsfwOnnx(bitmap),
         detectFacesScrfd(bitmap),
       ]);
 
@@ -759,9 +550,4 @@ export async function analyzeMediaPayload(
       error: message,
     };
   }
-}
-
-// Preload all local models and sessions during offscreen startup
-export async function warmUpInferenceEngine(): Promise<void> {
-  await getEngine();
 }

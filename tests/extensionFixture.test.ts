@@ -15,15 +15,14 @@ import {
 const ROOT = path.resolve(import.meta.dirname, "..");
 
 describe("bundled local models", () => {
-  it("includes ONNX and NSFWJS model assets for offline inference", () => {
+  it("includes ONNX model assets for offline inference", () => {
     const required = [
       "public/models/fairface.onnx",
       "public/models/genderage.onnx",
       "public/models/det_500m.onnx",
       "public/models/yolov8n.onnx",
+      "public/models/nsfw_mobilenetv4.onnx",
       "public/ort/ort-wasm-simd-threaded.asyncify.wasm",
-      "public/models/nsfwjs/model.json",
-      "public/models/nsfwjs/group1-shard1of5.bin",
     ];
 
     for (const relPath of required) {
