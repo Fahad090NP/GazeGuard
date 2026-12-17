@@ -28,7 +28,7 @@ const TOGGLE_ITEMS: { key: BooleanSettingKey; label: string }[] = [
 
 const PRESET_LIST: { id: Exclude<DetectionPreset, "custom">; label: string }[] =
   [
-    { id: "balanced", label: "Balanced" },
+    { id: "balanced", label: "Modest" },
     { id: "strict", label: "Strict" },
     { id: "nsfwOnly", label: "NSFW" },
   ];
