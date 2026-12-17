@@ -1,4 +1,4 @@
-// YOLOv8n ONNX person detector returning normalized full-body bounding boxes.
+// YOLOv10n ONNX NMS-free person detector returning normalized full-body bounding boxes.
 
 import * as ort from "onnxruntime-web/webgpu";
 
@@ -7,9 +7,9 @@ import type { NormalizedBox } from "./types.ts";
 
 const YOLO_INPUT_SIZE = 640;
 const YOLO_PERSON_THRESHOLD = 0.28;
-const YOLO_NMS_IOU_THRESHOLD = 0.45;
+const YOLO_MAX_DETECTIONS = 300;
 const YOLO_MAX_PERSONS = 16;
-const YOLO_NUM_ANCHORS = 8400;
+const YOLO_PERSON_CLASS_ID = 0;
 const YOLO_INV_255 = 1 / 255;
 const yoloChwBuffer = new Float32Array(3 * YOLO_INPUT_SIZE * YOLO_INPUT_SIZE);
 
@@ -36,9 +36,9 @@ function getYoloContext(): CanvasRenderingContext2D {
   return yoloCtx;
 }
 
-// Lazily load and cache the local YOLOv8n ONNX session
+// Lazily load and cache the local YOLOv10n ONNX session
 export function getPersonDetectorSession(): Promise<ort.InferenceSession> {
-  yoloSessionPromise ??= createOrtSession("/models/yolov8n.onnx").catch(
+  yoloSessionPromise ??= createOrtSession("/models/yolov10n.onnx").catch(
     (error: unknown) => {
       yoloSessionPromise = undefined;
       throw error;
@@ -99,16 +99,6 @@ function buildYoloTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   };
 }
 
-function boxIou(a: NormalizedBox, b: NormalizedBox): number {
-  const ix1 = Math.max(a.x, b.x);
-  const iy1 = Math.max(a.y, b.y);
-  const ix2 = Math.min(a.x + a.width, b.x + b.width);
-  const iy2 = Math.min(a.y + a.height, b.y + b.height);
-  const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
-  const union = a.width * a.height + b.width * b.height - inter;
-  return union > 0 ? inter / union : 0;
-}
-
 interface YoloLayout {
   offsetX: number;
   offsetY: number;
@@ -116,51 +106,53 @@ interface YoloLayout {
   targetHeight: number;
 }
 
-// Suppress overlapping person detections keeping highest-confidence boxes
-function applyPersonNms(raw: PersonDetection[]): PersonDetection[] {
-  if (raw.length <= 1) return raw;
-  raw.sort((a, b) => b.confidence - a.confidence);
-  const kept: PersonDetection[] = [];
-  for (const candidate of raw) {
-    const overlaps = kept.some(
-      (prev) => boxIou(prev.box, candidate.box) > YOLO_NMS_IOU_THRESHOLD,
-    );
-    if (!overlaps) {
-      kept.push(candidate);
-      if (kept.length >= YOLO_MAX_PERSONS) break;
-    }
-  }
-  return kept;
+function normCoord(
+  output: Float32Array,
+  idx: number,
+  offset: number,
+  span: number,
+): number {
+  return clamp01(((output.at(idx) ?? 0) - offset) / span);
 }
 
+function parsePersonBox(
+  output: Float32Array,
+  base: number,
+  layout: YoloLayout,
+): PersonDetection | undefined {
+  const score = output.at(base + 4) ?? 0;
+  const classId = Math.round(output.at(base + 5) ?? -1);
+  if (score < YOLO_PERSON_THRESHOLD || classId !== YOLO_PERSON_CLASS_ID) {
+    return undefined;
+  }
+
+  const x1 = normCoord(output, base, layout.offsetX, layout.targetWidth);
+  const y1 = normCoord(output, base + 1, layout.offsetY, layout.targetHeight);
+  const x2 = normCoord(output, base + 2, layout.offsetX, layout.targetWidth);
+  const y2 = normCoord(output, base + 3, layout.offsetY, layout.targetHeight);
+  const width = x2 - x1;
+  const height = y2 - y1;
+
+  // Filter out tiny person noise below 3% width or 4% height
+  if (width < 0.03 || height < 0.04) return undefined;
+  return { confidence: score, box: { x: x1, y: y1, width, height } };
+}
+
+// Decode NMS-free [1, 300, 6] YOLOv10 detections ([x1, y1, x2, y2, score, classId])
 function decodePersonBoxes(
   output: Float32Array,
   layout: YoloLayout,
 ): PersonDetection[] {
-  const raw: PersonDetection[] = [];
-  const class0Base = 4 * YOLO_NUM_ANCHORS;
+  const persons: PersonDetection[] = [];
 
-  for (let i = 0; i < YOLO_NUM_ANCHORS; i++) {
-    const score = output[class0Base + i] ?? 0;
-    if (score < YOLO_PERSON_THRESHOLD) continue;
-
-    const cx = output[0 * YOLO_NUM_ANCHORS + i] ?? 0;
-    const cy = output[1 * YOLO_NUM_ANCHORS + i] ?? 0;
-    const w = output[2 * YOLO_NUM_ANCHORS + i] ?? 0;
-    const h = output[3 * YOLO_NUM_ANCHORS + i] ?? 0;
-
-    const x1 = clamp01((cx - w / 2 - layout.offsetX) / layout.targetWidth);
-    const y1 = clamp01((cy - h / 2 - layout.offsetY) / layout.targetHeight);
-    const x2 = clamp01((cx + w / 2 - layout.offsetX) / layout.targetWidth);
-    const y2 = clamp01((cy + h / 2 - layout.offsetY) / layout.targetHeight);
-    const width = x2 - x1;
-    const height = y2 - y1;
-    if (width >= 0.03 && height >= 0.04) {
-      raw.push({ confidence: score, box: { x: x1, y: y1, width, height } });
-    }
+  for (let i = 0; i < YOLO_MAX_DETECTIONS; i += 1) {
+    const det = parsePersonBox(output, i * 6, layout);
+    if (!det) continue;
+    persons.push(det);
+    if (persons.length >= YOLO_MAX_PERSONS) break;
   }
 
-  return applyPersonNms(raw);
+  return persons;
 }
 
 // Detect full-body person bounding boxes in normalized [0..1] image coordinates
@@ -175,6 +167,8 @@ export async function detectPersonsYolo(
     const outputs = await runOrtSession(session, {
       [inputName]: prepared.tensor,
     });
+
+    // Release output tensor immediately after extracting normalized boxes
     const outputTensor = Object.values(outputs)[0];
     const data = outputTensor?.data as Float32Array | undefined;
     const persons = data ? decodePersonBoxes(data, prepared) : [];

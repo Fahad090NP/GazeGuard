@@ -20,7 +20,7 @@ describe("bundled local models", () => {
       "public/models/fairface.onnx",
       "public/models/genderage.onnx",
       "public/models/det_500m.onnx",
-      "public/models/yolov8n.onnx",
+      "public/models/yolov10n.onnx",
       "public/models/nsfw_mobilenetv4.onnx",
       "public/ort/ort-wasm-simd-threaded.asyncify.wasm",
     ];
