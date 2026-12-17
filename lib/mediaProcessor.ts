@@ -47,7 +47,7 @@ export function captureImageDataUrl(
       ctx.clearRect(0, 0, dims.width, dims.height);
     }
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/webp", 0.68);
+    return canvas.toDataURL("image/webp", 0.72);
   } catch {
     return undefined;
   }
@@ -66,7 +66,7 @@ export function captureVideoFrameDataUrl(
       canvas.height = dims.height;
     }
     ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/webp", 0.65);
+    return canvas.toDataURL("image/webp", 0.7);
   } catch {
     return undefined;
   }
