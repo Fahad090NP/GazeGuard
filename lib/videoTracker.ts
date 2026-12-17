@@ -10,6 +10,7 @@ import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   GazeGuardSettings,
+  NormalizedBox,
 } from "./types.ts";
 
 export type AnalyzeFn = (
@@ -28,6 +29,11 @@ type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 
 const IDLE_CHECK_MS = 1000;
 
+export interface VideoTrack {
+  box: NormalizedBox;
+  missed: number;
+}
+
 // Track per-video sampling state without mutating DOM attributes
 interface VideoState {
   video: HTMLVideoElement;
@@ -42,9 +48,95 @@ interface VideoState {
   initialSampled: boolean;
   disposed: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
+  tracks: VideoTrack[];
 }
 
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
+const TRACK_MATCH_IOU = 0.25;
+const TRACK_MAX_MISSED = 2;
+const TRACK_EMA_ALPHA = 0.65;
+
+function boxIou(a: NormalizedBox, b: NormalizedBox): number {
+  const ix1 = Math.max(a.x, b.x);
+  const iy1 = Math.max(a.y, b.y);
+  const ix2 = Math.min(a.x + a.width, b.x + b.width);
+  const iy2 = Math.min(a.y + a.height, b.y + b.height);
+  const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
+  const union = a.width * a.height + b.width * b.height - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+// Expand region slightly so hair and clothing edges stay covered during motion
+function padBox(box: NormalizedBox): NormalizedBox {
+  const padX = box.width * 0.04;
+  const padY = box.height * 0.03;
+  const x = Math.max(0, box.x - padX);
+  const y = Math.max(0, box.y - padY);
+  return {
+    x,
+    y,
+    width: Math.min(1 - x, box.width + padX * 2),
+    height: Math.min(1 - y, box.height + padY * 2),
+  };
+}
+
+function smoothBox(prev: NormalizedBox, next: NormalizedBox): NormalizedBox {
+  const a = TRACK_EMA_ALPHA;
+  const b = 1 - a;
+  return {
+    x: a * next.x + b * prev.x,
+    y: a * next.y + b * prev.y,
+    width: a * next.width + b * prev.width,
+    height: a * next.height + b * prev.height,
+  };
+}
+
+function findBestTrackMatch(
+  prevTracks: readonly VideoTrack[],
+  matchedPrev: ReadonlySet<number>,
+  target: NormalizedBox,
+): number {
+  let bestIdx = -1;
+  let bestIou = TRACK_MATCH_IOU;
+  for (const [idx, track] of prevTracks.entries()) {
+    if (matchedPrev.has(idx)) continue;
+    const score = boxIou(track.box, target);
+    if (score >= bestIou) {
+      bestIou = score;
+      bestIdx = idx;
+    }
+  }
+  return bestIdx;
+}
+
+// Match incoming regions to active tracks via IoU and smooth coordinates to prevent flicker
+export function updateVideoTracks(
+  prevTracks: readonly VideoTrack[],
+  regions: readonly NormalizedBox[],
+): VideoTrack[] {
+  const matchedPrev = new Set<number>();
+  const nextTracks: VideoTrack[] = [];
+
+  for (const rawRegion of regions) {
+    const padded = padBox(rawRegion);
+    const bestIdx = findBestTrackMatch(prevTracks, matchedPrev, padded);
+    const matched = bestIdx >= 0 ? prevTracks.at(bestIdx) : undefined;
+    if (matched) {
+      matchedPrev.add(bestIdx);
+      nextTracks.push({ box: smoothBox(matched.box, padded), missed: 0 });
+    } else {
+      nextTracks.push({ box: padded, missed: 0 });
+    }
+  }
+
+  // Retain unmatched tracks briefly so transient frame drops do not flicker
+  for (const [idx, track] of prevTracks.entries()) {
+    if (!matchedPrev.has(idx) && track.missed < TRACK_MAX_MISSED) {
+      nextTracks.push({ box: track.box, missed: track.missed + 1 });
+    }
+  }
+  return nextTracks;
+}
 
 function applyTemporalDecision(
   state: VideoState,
@@ -54,8 +146,16 @@ function applyTemporalDecision(
   if (shouldBlurFrame) {
     state.positiveStreak++;
     state.negativeStreak = 0;
+    const regions = response.decision.regions;
+    if (regions && regions.length > 0) {
+      state.tracks = updateVideoTracks(state.tracks, regions);
+    }
     if (state.positiveStreak >= VIDEO_POSITIVE_THRESHOLD) {
-      applyDecision(state.video, response.decision, response.raw);
+      const decision =
+        state.tracks.length > 0 && regions && regions.length > 0
+          ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
+          : response.decision;
+      applyDecision(state.video, decision, response.raw);
     }
     return;
   }
@@ -63,6 +163,7 @@ function applyTemporalDecision(
   state.negativeStreak++;
   state.positiveStreak = 0;
   if (state.negativeStreak >= VIDEO_NEGATIVE_THRESHOLD) {
+    state.tracks = [];
     applyDecision(state.video, response.decision, response.raw);
   }
 }
@@ -198,6 +299,7 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     initialSampled: false,
     disposed: false,
     timer: undefined,
+    tracks: [],
   };
 
   // Sample freshly decoded or seeked frames immediately even while paused
