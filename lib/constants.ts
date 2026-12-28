@@ -68,7 +68,7 @@ export const PRESET_OVERRIDES: Record<
   },
 };
 
-// Inference, resolution, and caching limits shared across offscreen and content pipelines
+// Inference limits shared across pipelines; see docs/inference.md#thresholds-and-tuning
 export const MODEL_INPUT_SIZE = 224;
 export const SCRFD_VIDEO_SIZE = 384;
 export const SCRFD_SINGLE_SIZE = 480;

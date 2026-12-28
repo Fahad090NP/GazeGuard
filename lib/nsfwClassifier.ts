@@ -48,7 +48,7 @@ export interface NsfwCropWindow {
   sh: number;
 }
 
-// Compute overlapping crops covering 100% of any aspect ratio within the inference budget
+// Compute overlapping crops covering 100% of any aspect ratio; see docs/inference.md#nsfw-crops
 export function computeNsfwCropWindows(
   width: number,
   height: number,

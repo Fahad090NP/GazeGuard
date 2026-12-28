@@ -62,7 +62,7 @@ export function ensureOrtWasmEnv(): void {
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
 
-  // MV3 CSP blocks ORT module-worker proxies, so keep WASM execution on the offscreen document
+  // MV3 CSP blocks ORT module-worker proxies; see docs/inference.md#mv3-runtime-constraints
   ort.env.wasm.proxy = false;
   ort.env.logLevel = "error";
 }

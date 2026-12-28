@@ -85,7 +85,7 @@ export function buildFaceHeadCrop(
   return { source, cx, cy, side, angle };
 }
 
-// Scale head+shoulders crop by person aspect so standing and seated subjects stay centered
+// Scale head and shoulders crop by aspect; see docs/inference.md#face-geometry
 export function buildUpperBodyCrop(
   source: ImageBitmap | HTMLCanvasElement,
   personBox: NormalizedBox,
