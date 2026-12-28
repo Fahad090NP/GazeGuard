@@ -1,4 +1,4 @@
-/* Base popup typography, theme tokens, and box-sizing reset rules. */
+/* Base popup typography, scroll bounds, focus ring, and box-sizing reset rules. */
 
 :root {
   font-family:
@@ -22,10 +22,17 @@ body {
   margin: 0;
   width: var(--gg-popup-width);
   min-height: var(--gg-popup-min-height);
+  max-height: var(--gg-popup-max-height);
+  overflow-y: auto;
   background-color: var(--gg-color-bg);
 }
 
 button {
   font-family: inherit;
   cursor: pointer;
+}
+
+:focus-visible {
+  outline: 2px solid var(--gg-color-accent);
+  outline-offset: 2px;
 }

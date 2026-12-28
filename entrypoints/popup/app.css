@@ -1,4 +1,4 @@
-/* Popup layout, header pill, stats grid, blur mode, presets, sliders, and whitelist styles. */
+/* Popup layout, header pills, stats grid, blur styles, presets, sliders, and whitelist styles. */
 
 .root {
   padding: var(--gg-space-xl);
@@ -7,7 +7,7 @@
   gap: var(--gg-space-lg);
 }
 
-/* Header branding, status pill, and primary action button */
+/* Header branding, status and engine pills, and primary action button */
 .gg-header {
   display: flex;
   align-items: center;
@@ -18,7 +18,7 @@
 .gg-brand {
   display: flex;
   align-items: center;
-  gap: var(--gg-space-md);
+  gap: var(--gg-space-sm);
 }
 
 .gg-title {
@@ -40,6 +40,13 @@
 .gg-pill-paused {
   background-color: var(--gg-color-paused-bg);
   color: var(--gg-color-paused-text);
+}
+
+.gg-pill-engine {
+  background-color: var(--gg-color-surface);
+  border: 1px solid var(--gg-color-border);
+  color: var(--gg-color-text-muted);
+  font-size: 10px;
 }
 
 .gg-btn {
@@ -66,7 +73,7 @@
   font-size: 11px;
 }
 
-/* Card shell and shared row/host typography */
+/* Card shell and active-site host row */
 .gg-card {
   background-color: var(--gg-color-surface);
   border: 1px solid var(--gg-color-border);
@@ -85,6 +92,12 @@
   font-size: 13px;
 }
 
+.gg-host-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
 .gg-host {
   font-weight: 600;
   color: var(--gg-color-text-strong);
@@ -92,6 +105,18 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: var(--gg-host-max-width);
+}
+
+.gg-host-sub {
+  font-size: 10px;
+  color: var(--gg-color-accent-text);
+}
+
+.gg-row-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--gg-space-xs);
+  flex-shrink: 0;
 }
 
 .gg-stats {
@@ -112,10 +137,16 @@
   color: var(--gg-color-text-muted);
 }
 
-/* Mode, preset, toggle, and slider controls */
+/* Mode, blur style, preset, toggle, and slider controls */
 .gg-modes {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
+  gap: var(--gg-space-sm);
+}
+
+.gg-styles {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
   gap: var(--gg-space-sm);
 }
 
@@ -145,6 +176,7 @@
   color: var(--gg-color-on-accent);
 }
 
+/* Toggle grid, disabled states, and range sliders */
 .gg-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -160,6 +192,17 @@
   cursor: pointer;
 }
 
+.gg-control-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.gg-slider-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gg-space-xs);
+}
+
 .gg-slider-label {
   display: flex;
   justify-content: space-between;
@@ -172,7 +215,7 @@
   accent-color: var(--gg-color-accent);
 }
 
-/* Collapsible advanced settings, whitelist manager, and footer */
+/* Collapsible advanced settings, manual whitelist form, and footer */
 .gg-details {
   gap: var(--gg-space-sm);
 }
@@ -190,6 +233,28 @@
   flex-direction: column;
   gap: var(--gg-space-sm);
   padding-top: var(--gg-space-sm);
+}
+
+.gg-reset-btn {
+  align-self: flex-start;
+  margin-top: var(--gg-space-xs);
+}
+
+.gg-whitelist-form {
+  display: flex;
+  gap: var(--gg-space-sm);
+  padding-top: var(--gg-space-xs);
+}
+
+.gg-input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--gg-color-border);
+  background-color: var(--gg-color-bg);
+  color: var(--gg-color-text);
+  border-radius: var(--gg-radius-sm);
+  padding: var(--gg-space-xs) var(--gg-space-md);
+  font-size: 12px;
 }
 
 .gg-whitelist {

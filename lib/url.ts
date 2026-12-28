@@ -1,10 +1,24 @@
 // Shared URL, origin, and hostname helpers across extension and content contexts.
 
+// Strip pasted schemes, paths, ports, www prefixes, and trailing dots from host input
 export function normalizeHostname(raw: string): string {
-  const trimmed = raw.trim().toLowerCase();
-  const withoutWww = trimmed.startsWith("www.") ? trimmed.slice(4) : trimmed;
+  let host = raw.trim().toLowerCase();
+  if (!host) return "";
+  if (host.includes("://")) {
+    try {
+      host = new URL(host).hostname.toLowerCase();
+    } catch {
+      host = host.slice(host.indexOf("://") + 3);
+    }
+  }
+  const slashIdx = host.search(/[/?#]/);
+  if (slashIdx !== -1) host = host.slice(0, slashIdx);
+  const portIdx = host.indexOf(":");
+  if (portIdx !== -1) host = host.slice(0, portIdx);
+
+  const withoutWww = host.startsWith("www.") ? host.slice(4) : host;
   let end = withoutWww.length;
-  while (end > 0 && withoutWww.charAt(end - 1) === ".") end--;
+  while (end > 0 && withoutWww.charAt(end - 1) === ".") end -= 1;
   return withoutWww.slice(0, end);
 }
 
@@ -23,11 +37,13 @@ export function isHostnameWhitelisted(
   });
 }
 
-// Extract a hostname from a browser tab URL, returning "" for invalid or internal pages
+// Extract an HTTP(S) hostname from a browser tab URL, ignoring chrome:// and internal pages
 export function safeHostname(rawUrl: string | undefined): string {
   if (!rawUrl) return "";
   try {
-    return new URL(rawUrl).hostname;
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return parsed.hostname;
   } catch {
     return "";
   }

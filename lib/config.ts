@@ -1,6 +1,11 @@
 // Single source of truth for design tokens, UI labels, controls, and badge styling.
 
-import type { BlurMode, BooleanSettingKey, DetectionPreset } from "./types.ts";
+import type {
+  BlurMode,
+  BlurStyle,
+  BooleanSettingKey,
+  DetectionPreset,
+} from "./types.ts";
 
 export type NumericSettingKey =
   | "strictness"
@@ -50,7 +55,8 @@ export const DESIGN_TOKENS = {
   "--gg-space-xl": "14px",
   "--gg-popup-width": "360px",
   "--gg-popup-min-height": "480px",
-  "--gg-host-max-width": "185px",
+  "--gg-popup-max-height": "580px",
+  "--gg-host-max-width": "165px",
   "--gg-whitelist-max-height": "120px",
 } as const;
 
@@ -65,9 +71,12 @@ export const OVERLAY_TOKENS = {
   failsafeDuration: "6.5s",
   overlayZIndex: "2147483645",
   regionRadius: "20px",
+  solidRadius: "12px",
+  solidSurface: "#0f172a",
   regionTint: "rgba(15, 23, 42, 0.28)",
+  darkRegionTint: "rgba(15, 23, 42, 0.52)",
   regionMask:
-    "radial-gradient(ellipse 98% 98% at 50% 50%, #000 84%, transparent 100%)",
+    "radial-gradient(ellipse 98% 98% at 50% 50%, #000 92%, transparent 100%)",
 } as const;
 
 export const UI_TEXT = {
@@ -75,11 +84,19 @@ export const UI_TEXT = {
   statusActive: "Active",
   statusPaused: "Paused",
   statusWhitelisted: "Whitelisted",
+  engineWebGpu: "WebGPU",
+  engineWasm: "WASM",
+  engineLoading: "Warming",
   pause: "Pause",
   resume: "Resume",
   skipSite: "Skip Site",
   enableHere: "Enable Here",
+  rescanPage: "Re-scan",
   resetStats: "Reset Stats",
+  resetDefaults: "Reset Defaults",
+  addSite: "Add",
+  addSitePlaceholder: "example.com",
+  pageBlurred: "blurred here",
   shortcuts: "Alt+G: Pause • Alt+Click: Reveal",
   customPreset: "Custom",
   advancedTuning: "Advanced Tuning",
@@ -92,6 +109,7 @@ export const UI_TEXT = {
   menuToggleSite: "Toggle GazeGuard on this site",
   menuToggleMode: "Switch Blur Mode (Full / Region)",
   menuTogglePause: "Pause / Resume GazeGuard",
+  menuRevealMedia: "Reveal / Hide this media",
 } as const;
 
 // Single control descriptor table drives both popup sliders and storage sanitization
@@ -153,6 +171,7 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
   },
 ];
 
+// Feature toggles, detection presets, and blur rendering options
 export const TOGGLE_ITEMS: readonly {
   key: BooleanSettingKey;
   label: string;
@@ -180,6 +199,12 @@ export const PRESET_LIST: readonly {
 export const BLUR_MODES: readonly { id: BlurMode; label: string }[] = [
   { id: "full", label: "Full Blur (Zero-Leak)" },
   { id: "region", label: "Smart Region" },
+];
+
+export const BLUR_STYLES: readonly { id: BlurStyle; label: string }[] = [
+  { id: "blur", label: "Blur" },
+  { id: "darkBlur", label: "Dark Blur" },
+  { id: "solid", label: "Solid Cover" },
 ];
 
 // Look up canonical slider bounds for settings sanitization

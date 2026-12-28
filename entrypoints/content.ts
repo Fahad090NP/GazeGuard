@@ -2,6 +2,7 @@
 
 import {
   clearBlur,
+  countActiveBlurredElements,
   findBlurredTarget,
   injectPreloadBlurCss,
   markElementChecked,
@@ -47,7 +48,7 @@ import {
   resolveSiteHostnames,
 } from "@/lib/domScanner.ts";
 import { buildMediaKey } from "@/lib/mediaProcessor.ts"; // Media key helper for deduplication
-import { loadSettings, saveSettings } from "@/lib/storage.ts";
+import { loadSettings } from "@/lib/storage.ts";
 import type { GazeGuardSettings } from "@/lib/types.ts";
 import { isHostnameWhitelisted } from "@/lib/url.ts";
 import {
@@ -566,7 +567,16 @@ export default defineContentScript({
       once: true,
     });
 
-    // Alt+Click toggles manual reveal even behind click-shields or inside Shadow DOM
+    // Alt+Click and right-click menu toggle manual reveal even behind click-shields or Shadow DOM
+    let lastContextTarget: MediaElement | undefined;
+    document.addEventListener(
+      "contextmenu",
+      (event) => {
+        lastContextTarget = findBlurredTarget(event);
+      },
+      { capture: true },
+    );
+
     document.addEventListener(
       "click",
       (event) => {
@@ -580,16 +590,36 @@ export default defineContentScript({
       { capture: true },
     );
 
-    document.addEventListener("keydown", (event) => {
-      if (event.altKey && event.key.toLowerCase() === "g") {
-        const nextStatus = settings.status === "paused" ? "active" : "paused";
-        saveSettings({ ...settings, status: nextStatus }).catch(
-          (error: unknown) => {
-            console.warn("content: saveSettings failed", error);
-          },
-        );
-      }
-    });
+    // Answer context-menu reveal, popup active-tab stats, and manual rescan commands
+    browser.runtime.onMessage.addListener(
+      (
+        message: unknown,
+        sender: unknown,
+        sendResponse: (response: unknown) => void,
+      ): boolean => {
+        const senderId = (sender as { id?: string } | undefined)?.id;
+        if (senderId && senderId !== browser.runtime.id) return false;
+        const msgType = (message as { type?: string } | undefined)?.type;
+        if (msgType === "toggleContextMedia") {
+          const toggled = Boolean(
+            lastContextTarget?.isConnected &&
+            toggleManualReveal(lastContextTarget),
+          );
+          sendResponse({ ok: true, toggled });
+          return false;
+        }
+        if (msgType === "getTabStats") {
+          sendResponse({ blurred: countActiveBlurredElements() });
+          return false;
+        }
+        if (msgType === "rescanTab") {
+          rescanVisibleElements();
+          sendResponse({ ok: true, blurred: countActiveBlurredElements() });
+          return false;
+        }
+        return false;
+      },
+    );
 
     // Coalesce slider drags and re-evaluate in memory without clearing the stage-bitmask cache
     let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;

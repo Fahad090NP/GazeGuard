@@ -1,4 +1,4 @@
-// Popup control center for GazeGuard settings, blur mode, whitelist, and live statistics.
+// Popup control center for GazeGuard settings, blur styles, engine status, and live statistics.
 
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
@@ -8,23 +8,33 @@ import {
   DEFAULT_SETTINGS,
   DEFAULT_STATS,
   SETTINGS_STORAGE_KEY,
+  STATS_STORAGE_KEY,
 } from "@/lib/constants.ts";
 import {
   type BooleanSettingKey,
   getBooleanSetting,
   isValidStats,
   loadSettings,
+  loadStats,
   saveSettings,
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
-import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
+import type {
+  EngineStatus,
+  GazeGuardSettings,
+  GazeGuardStats,
+} from "@/lib/types.ts";
 import { cx } from "@/lib/ui.ts";
-import { isHostnameWhitelisted, safeHostname } from "@/lib/url.ts";
+import {
+  isHostnameWhitelisted,
+  normalizeHostname,
+  safeHostname,
+} from "@/lib/url.ts";
 
 import "./app.css";
 import {
+  ActiveSiteCard,
   AdvancedCard,
-  HostRow,
   PresetsCard,
   SlidersCard,
   StatsCard,
@@ -38,34 +48,89 @@ const logFailure =
     console.warn(`popup: ${label} failed`, error);
   };
 
-async function fetchActiveHostname(): Promise<string> {
-  const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-  return safeHostname(tabs[0]?.url);
+interface ActiveTabInfo {
+  tabId: number | undefined;
+  hostname: string;
 }
 
-// Render the GazeGuard popup control panel with instant click persistence and live sync
+async function fetchActiveTab(): Promise<ActiveTabInfo> {
+  const tabs = await browser.tabs.query({ active: true, currentWindow: true });
+  return {
+    tabId: tabs[0]?.id,
+    hostname: safeHostname(tabs[0]?.url),
+  };
+}
+
+function isEngineStatus(value: unknown): value is EngineStatus {
+  if (typeof value !== "object" || !value) return false;
+  const candidate = value as Partial<EngineStatus>;
+  return (
+    (candidate.status === "loading" ||
+      candidate.status === "ready" ||
+      candidate.status === "error") &&
+    (candidate.backend === "webgpu" || candidate.backend === "wasm")
+  );
+}
+
+function formatEngineLabel(engine: EngineStatus | undefined): string {
+  if (!engine || engine.status === "loading") return UI_TEXT.engineLoading;
+  return engine.backend === "webgpu"
+    ? UI_TEXT.engineWebGpu
+    : UI_TEXT.engineWasm;
+}
+
+function resolveStatusLabel(isPaused: boolean, isWhitelisted: boolean): string {
+  if (isPaused) return UI_TEXT.statusPaused;
+  if (isWhitelisted) return UI_TEXT.statusWhitelisted;
+  return UI_TEXT.statusActive;
+}
+
+async function fetchActiveTabBlurred(tabId: number): Promise<number> {
+  const res = await browser.tabs.sendMessage<
+    { type: string },
+    { blurred?: number } | undefined
+  >(tabId, { type: "getTabStats" });
+  return typeof res?.blurred === "number" ? res.blurred : 0;
+}
+
+// Render the GazeGuard popup control panel with instant click persistence and storage-driven sync
 function App(): ReactElement {
   const [settings, setSettings] = useState<GazeGuardSettings>(DEFAULT_SETTINGS);
   const [stats, setStats] = useState<GazeGuardStats>(DEFAULT_STATS);
-  const [hostname, setHostname] = useState("");
+  const [engine, setEngine] = useState<EngineStatus | undefined>();
+  const [activeTab, setActiveTab] = useState<ActiveTabInfo>({
+    tabId: undefined,
+    hostname: "",
+  });
+  const [tabBlurred, setTabBlurred] = useState(0);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
 
   useEffect(() => {
     loadSettings().then(setSettings).catch(logFailure("loadSettings"));
-    fetchActiveHostname()
-      .then(setHostname)
-      .catch(logFailure("fetchActiveHostname"));
 
-    const refreshStats = (): void => {
-      void browser.runtime
-        .sendMessage<{ type: string }, unknown>({ type: "getStats" })
-        .then((res) => {
-          if (isValidStats(res)) setStats(res);
-        })
-        .catch(logFailure("getStats"));
-    };
+    browser.runtime
+      .sendMessage<{ type: string }, unknown>({ type: "getStats" })
+      .then((res) => {
+        if (isValidStats(res)) setStats(res);
+      })
+      .catch(logFailure("getStats"));
+
+    browser.runtime
+      .sendMessage<{ type: string }, unknown>({ type: "getEngineStatus" })
+      .then((res) => {
+        if (isEngineStatus(res)) setEngine(res);
+      })
+      .catch(logFailure("getEngineStatus"));
+
+    fetchActiveTab()
+      .then(async (info) => {
+        setActiveTab(info);
+        if (info.tabId === undefined || !info.hostname) return;
+        setTabBlurred(await fetchActiveTabBlurred(info.tabId));
+      })
+      .catch(logFailure("fetchActiveTab"));
 
     const handleStorageChange = (
       changes: Record<string, unknown>,
@@ -74,14 +139,14 @@ function App(): ReactElement {
       if (areaName === "sync" && Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
         loadSettings().then(setSettings).catch(logFailure("loadSettings"));
       }
+      if (areaName === "local" && Reflect.has(changes, STATS_STORAGE_KEY)) {
+        loadStats().then(setStats).catch(logFailure("loadStats"));
+      }
     };
 
-    // Poll stats and stay in sync if Alt+G or context menus change settings
-    refreshStats();
+    // React to live settings and stats writes directly via storage events instead of timer polling
     browser.storage.onChanged.addListener(handleStorageChange);
-    const intervalId = globalThis.setInterval(refreshStats, 1000);
     return () => {
-      globalThis.clearInterval(intervalId);
       browser.storage.onChanged.removeListener(handleStorageChange);
     };
   }, []);
@@ -113,17 +178,32 @@ function App(): ReactElement {
     saveImmediate({ ...settings, preset: "custom", [key]: !current });
   };
 
+  const handleAddWhitelist = (rawHost: string): void => {
+    const clean = normalizeHostname(rawHost);
+    if (!clean || settings.whitelist.includes(clean)) return;
+    saveImmediate({ ...settings, whitelist: [...settings.whitelist, clean] });
+  };
+
+  const handleRescanPage = (): void => {
+    if (activeTab.tabId === undefined) return;
+    browser.tabs
+      .sendMessage<{ type: string }, { blurred?: number } | undefined>(
+        activeTab.tabId,
+        { type: "rescanTab" },
+      )
+      .then((res) => {
+        if (typeof res?.blurred === "number") setTabBlurred(res.blurred);
+      })
+      .catch(logFailure("rescanTab"));
+  };
+
+  const hostname = activeTab.hostname;
   const isWhitelisted =
     hostname.length > 0 && isHostnameWhitelisted(hostname, settings.whitelist);
   const isPaused = settings.status === "paused";
-  let statusLabel: string = UI_TEXT.statusActive;
-  if (isPaused) {
-    statusLabel = UI_TEXT.statusPaused;
-  } else if (isWhitelisted) {
-    statusLabel = UI_TEXT.statusWhitelisted;
-  }
+  const statusLabel = resolveStatusLabel(isPaused, isWhitelisted);
 
-  // Render header, site toggle, stats, presets, sliders, advanced options, and whitelist
+  // Render header, active-site bar, stats, presets/styles, sliders, advanced options, and whitelist
   return (
     <main className="root">
       <header className="gg-header">
@@ -136,6 +216,9 @@ function App(): ReactElement {
             )}
           >
             {statusLabel}
+          </span>
+          <span className="gg-pill gg-pill-engine">
+            {formatEngineLabel(engine)}
           </span>
         </div>
         <button
@@ -153,18 +236,18 @@ function App(): ReactElement {
       </header>
 
       {hostname ? (
-        <section className="gg-card">
-          <HostRow
-            host={hostname}
-            buttonLabel={isWhitelisted ? UI_TEXT.enableHere : UI_TEXT.skipSite}
-            onClick={() => {
-              saveImmediate({
-                ...settings,
-                whitelist: toggleWhitelistHost(settings.whitelist, hostname),
-              });
-            }}
-          />
-        </section>
+        <ActiveSiteCard
+          host={hostname}
+          tabBlurred={tabBlurred}
+          isWhitelisted={isWhitelisted}
+          onRescan={handleRescanPage}
+          onToggleSite={() => {
+            saveImmediate({
+              ...settings,
+              whitelist: toggleWhitelistHost(settings.whitelist, hostname),
+            });
+          }}
+        />
       ) : undefined}
 
       <StatsCard stats={stats} />
@@ -177,10 +260,17 @@ function App(): ReactElement {
 
       <SlidersCard settings={settings} onSlideChange={saveDebounced} />
 
-      <AdvancedCard settings={settings} onSlideChange={saveDebounced} />
+      <AdvancedCard
+        settings={settings}
+        onSlideChange={saveDebounced}
+        onResetDefaults={() => {
+          saveImmediate({ ...DEFAULT_SETTINGS, whitelist: settings.whitelist });
+        }}
+      />
 
       <WhitelistCard
         whitelist={settings.whitelist}
+        onAdd={handleAddWhitelist}
         onRemove={(host) => {
           // Persist domain removal immediately so popup closure never drops it
           saveImmediate({
@@ -197,7 +287,7 @@ function App(): ReactElement {
           className="gg-btn"
           onClick={() => {
             // Reset persisted local scan and latency counters
-            void browser.runtime
+            browser.runtime
               .sendMessage<{ type: string }, unknown>({ type: "resetStats" })
               .then((res) => {
                 if (isValidStats(res)) setStats(res);

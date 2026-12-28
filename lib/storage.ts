@@ -11,6 +11,7 @@ import {
 import { clampNumber } from "./math.ts";
 import type {
   BlurMode,
+  BlurStyle,
   BooleanSettingKey,
   DetectionPreset,
   GazeGuardSettings,
@@ -60,6 +61,11 @@ function sanitizeBlurMode(value: unknown): BlurMode {
   return value === "region" ? "region" : DEFAULT_SETTINGS.blurMode;
 }
 
+function sanitizeBlurStyle(value: unknown): BlurStyle {
+  if (value === "darkBlur" || value === "solid") return value;
+  return DEFAULT_SETTINGS.blurStyle;
+}
+
 function sanitizeWhitelist(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const unique = new Set<string>();
@@ -86,6 +92,7 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
     status: input.status === "paused" ? "paused" : "active",
     preset: sanitizePreset(input.preset),
     blurMode: sanitizeBlurMode(input.blurMode),
+    blurStyle: sanitizeBlurStyle(input.blurStyle),
     blurImages: sanitizeBool(input.blurImages, DEFAULT_SETTINGS.blurImages),
     blurVideos: sanitizeBool(input.blurVideos, DEFAULT_SETTINGS.blurVideos),
     blurBackgrounds: sanitizeBool(

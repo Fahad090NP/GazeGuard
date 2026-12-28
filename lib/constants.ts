@@ -15,6 +15,7 @@ export const DEFAULT_SETTINGS: GazeGuardSettings = {
   status: "active",
   preset: "balanced",
   blurMode: "full",
+  blurStyle: "blur",
   blurImages: true,
   blurVideos: true,
   blurBackgrounds: true,

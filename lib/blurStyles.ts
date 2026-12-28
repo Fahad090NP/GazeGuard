@@ -1,4 +1,4 @@
-// Pure CSS stylesheet builders, object-fit content box geometry, and region box merging.
+// Pure CSS stylesheet builders, blur style variants, object-fit geometry, and region box merging.
 
 import { OVERLAY_TOKENS } from "./config.ts";
 import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
@@ -46,13 +46,47 @@ export function buildPreloadSelector(settings: GazeGuardSettings): string {
   return parts.join(",\n");
 }
 
+function buildElementFilter(settings: GazeGuardSettings): string {
+  const radius = `blur(${String(settings.blurRadiusPx)}px)`;
+  const gray = settings.grayscale ? " grayscale(100%)" : "";
+  if (settings.blurStyle === "darkBlur") {
+    return `${radius}${gray} brightness(0.4) contrast(0.85)`;
+  }
+  if (settings.blurStyle === "solid") {
+    return `brightness(0.05) ${radius}`;
+  }
+  return `${radius}${gray}`;
+}
+
+function buildRegionOverlayBody(
+  settings: GazeGuardSettings,
+  blurFilter: string,
+): string {
+  if (settings.blurStyle === "solid") {
+    return `
+  border-radius: ${OVERLAY_TOKENS.solidRadius} !important;
+  background: ${OVERLAY_TOKENS.solidSurface} !important;`;
+  }
+  const tint =
+    settings.blurStyle === "darkBlur"
+      ? OVERLAY_TOKENS.darkRegionTint
+      : OVERLAY_TOKENS.regionTint;
+  return `
+  border-radius: ${OVERLAY_TOKENS.regionRadius} !important;
+  backdrop-filter: ${blurFilter} !important;
+  -webkit-backdrop-filter: ${blurFilter} !important;
+  background: ${tint} !important;
+  -webkit-mask-image: ${OVERLAY_TOKENS.regionMask} !important;
+  mask-image: ${OVERLAY_TOKENS.regionMask} !important;`;
+}
+
 // Generate CSS rules where @keyframes owns pending/preload filter so the 6.5s failsafe always fires
 export function buildBlurCss(
   settings: GazeGuardSettings,
   activeForSite = true,
 ): string {
-  const gray = settings.grayscale ? " grayscale(100%)" : "";
-  const blurFilter = `blur(${String(settings.blurRadiusPx)}px)${gray}`;
+  const blurFilter = buildElementFilter(settings);
+  const regionBody = buildRegionOverlayBody(settings, blurFilter);
   const preloadSelector =
     activeForSite && settings.status === "active" && settings.blurryStart
       ? buildPreloadSelector(settings)
@@ -106,55 +140,71 @@ ${preloadRule}
   position: fixed !important;
   top: 0 !important;
   left: 0 !important;
-  pointer-events: none !important;
-  border-radius: ${OVERLAY_TOKENS.regionRadius} !important;
-  backdrop-filter: ${blurFilter} !important;
-  -webkit-backdrop-filter: ${blurFilter} !important;
-  background: ${OVERLAY_TOKENS.regionTint} !important;
-  -webkit-mask-image: ${OVERLAY_TOKENS.regionMask} !important;
-  mask-image: ${OVERLAY_TOKENS.regionMask} !important;
+  pointer-events: none !important;${regionBody}
   will-change: transform !important;
 }
 ${hoverRule}
 `;
 }
 
-// Convert CSS object-position keywords and percentages into [0, 1] axis ratios
-function parseAxisPosition(token: string | undefined): number {
-  if (!token || token === "center") return 0.5;
-  if (token === "top" || token === "left") return 0;
-  if (token === "bottom" || token === "right") return 1;
+const AXIS_KEYWORD_RATIO = new Map<string, number>([
+  ["center", 0.5],
+  ["top", 0],
+  ["left", 0],
+  ["bottom", 1],
+  ["right", 1],
+]);
+
+const SUPPORTED_FITS = new Set(["contain", "cover", "scale-down", "none"]);
+
+// Convert CSS object-position keywords, percentages, and px offsets into pixel offsets
+function resolveAxisOffset(
+  token: string | undefined,
+  availableSpan: number,
+): number {
+  if (!token) return availableSpan * 0.5;
+  const keywordRatio = AXIS_KEYWORD_RATIO.get(token);
+  if (keywordRatio !== undefined) return availableSpan * keywordRatio;
   if (token.endsWith("%")) {
     const parsed = Number.parseFloat(token);
     return Number.isFinite(parsed)
-      ? Math.min(1, Math.max(0, parsed / 100))
-      : 0.5;
+      ? availableSpan * Math.min(1, Math.max(0, parsed / 100))
+      : availableSpan * 0.5;
   }
-  return 0.5;
+  if (token.endsWith("px")) {
+    const parsed = Number.parseFloat(token);
+    return Number.isFinite(parsed) ? parsed : availableSpan * 0.5;
+  }
+  return availableSpan * 0.5;
 }
 
-function parseObjectPosition(objectPosition: string): {
-  x: number;
-  y: number;
-} {
+function resolveObjectOffsets(
+  objectPosition: string,
+  spanX: number,
+  spanY: number,
+): { offsetX: number; offsetY: number } {
   const parts = objectPosition.trim().split(/\s+/);
   if (parts.length === 1) {
     const only = parts[0];
     if (only === "top" || only === "bottom") {
-      return { x: 0.5, y: parseAxisPosition(only) };
+      return { offsetX: spanX * 0.5, offsetY: resolveAxisOffset(only, spanY) };
     }
-    return { x: parseAxisPosition(only), y: 0.5 };
+    return { offsetX: resolveAxisOffset(only, spanX), offsetY: spanY * 0.5 };
   }
-  return { x: parseAxisPosition(parts[0]), y: parseAxisPosition(parts[1]) };
+  return {
+    offsetX: resolveAxisOffset(parts[0], spanX),
+    offsetY: resolveAxisOffset(parts[1], spanY),
+  };
 }
 
 function resolveFitScale(scaleX: number, scaleY: number, fit: string): number {
+  if (fit === "none") return 1;
   if (fit === "cover") return Math.max(scaleX, scaleY);
   if (fit === "scale-down") return Math.min(1, Math.min(scaleX, scaleY));
   return Math.min(scaleX, scaleY);
 }
 
-// Map normalized boxes through CSS object-fit and object-position for images and videos
+// Map normalized boxes through CSS object-fit (contain/cover/scale-down/none) and object-position
 export function computeRenderedContentBox(
   rect: PixelRect,
   naturalWidth: number,
@@ -172,7 +222,7 @@ export function computeRenderedContentBox(
   ) {
     return rect;
   }
-  if (fit !== "contain" && fit !== "cover" && fit !== "scale-down") {
+  if (!SUPPORTED_FITS.has(fit)) {
     return rect;
   }
 
@@ -183,10 +233,14 @@ export function computeRenderedContentBox(
   );
   const width = naturalWidth * scale;
   const height = naturalHeight * scale;
-  const pos = parseObjectPosition(position);
+  const { offsetX, offsetY } = resolveObjectOffsets(
+    position,
+    rect.width - width,
+    rect.height - height,
+  );
   return {
-    left: rect.left + (rect.width - width) * pos.x,
-    top: rect.top + (rect.height - height) * pos.y,
+    left: rect.left + offsetX,
+    top: rect.top + offsetY,
     width,
     height,
   };

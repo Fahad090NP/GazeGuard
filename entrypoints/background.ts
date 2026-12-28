@@ -25,6 +25,7 @@ const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
 const MENU_TOGGLE_MODE = "gazeguard-toggle-mode";
+const MENU_REVEAL_MEDIA = "gazeguard-reveal-media";
 const EWMA_WARM_THRESHOLD = 20;
 
 let offscreenCreating: Promise<void> | undefined;
@@ -274,6 +275,10 @@ async function updateActionBadge(
     await applyTabBadge(tabId, "SKIP", BADGE_COLORS.whitelisted);
     return;
   }
+  if (!hostname && tabId !== undefined) {
+    await applyTabBadge(tabId, "", BADGE_COLORS.whitelisted);
+    return;
+  }
   await applyTabBadge(tabId, "ON", BADGE_COLORS.active);
 }
 
@@ -293,6 +298,11 @@ function registerContextMenus(): void {
   trackTask("registerContextMenus", () =>
     browser.contextMenus.removeAll().then(() => {
       browser.contextMenus.create({
+        id: MENU_REVEAL_MEDIA,
+        title: UI_TEXT.menuRevealMedia,
+        contexts: ["image", "video", "page"],
+      });
+      browser.contextMenus.create({
         id: MENU_TOGGLE_SITE,
         title: UI_TEXT.menuToggleSite,
         contexts: ["page", "image", "video"],
@@ -311,30 +321,80 @@ function registerContextMenus(): void {
   );
 }
 
-// Apply context menu toggles for pause state, blur mode, or current-site whitelist
-async function handleContextMenuClick(
-  menuItemId: string | number,
+async function toggleSiteWhitelist(
+  settings: GazeGuardSettings,
   tabId?: number,
   tabUrl?: string,
 ): Promise<void> {
+  const hostname = safeHostname(tabUrl);
+  if (!hostname) return;
+  const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
+  await saveSettings({ ...settings, whitelist });
+  await updateActionBadge(tabId, tabUrl);
+}
+
+// Forward right-click media reveal requests to the specific frame where the user clicked
+async function sendRevealToFrame(
+  tabId: number | undefined,
+  frameId: number | undefined,
+): Promise<void> {
+  if (tabId === undefined) return;
+  const msg = { type: "toggleContextMedia" };
+  if (frameId === undefined) {
+    await browser.tabs.sendMessage(tabId, msg);
+    return;
+  }
+  await browser.tabs.sendMessage(tabId, msg, { frameId });
+}
+
+// Apply context menu toggles for media reveal, pause state, blur mode, or current-site whitelist
+async function handleContextMenuClick(input: {
+  menuItemId: string | number;
+  tabId?: number;
+  tabUrl?: string;
+  frameId?: number;
+}): Promise<void> {
+  if (input.menuItemId === MENU_REVEAL_MEDIA) {
+    await sendRevealToFrame(input.tabId, input.frameId);
+    return;
+  }
   const settings = await getSettings();
-  if (menuItemId === MENU_TOGGLE_PAUSE) {
+  if (input.menuItemId === MENU_TOGGLE_PAUSE) {
     const nextStatus = settings.status === "paused" ? "active" : "paused";
     await saveSettings({ ...settings, status: nextStatus });
     await refreshActiveTabBadges();
     return;
   }
-  if (menuItemId === MENU_TOGGLE_MODE) {
+  if (input.menuItemId === MENU_TOGGLE_MODE) {
     const nextMode = settings.blurMode === "full" ? "region" : "full";
     await saveSettings({ ...settings, blurMode: nextMode });
     return;
   }
-  if (menuItemId === MENU_TOGGLE_SITE) {
-    const hostname = safeHostname(tabUrl);
-    if (!hostname) return;
-    const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
-    await saveSettings({ ...settings, whitelist });
-    await updateActionBadge(tabId, tabUrl);
+  if (input.menuItemId === MENU_TOGGLE_SITE) {
+    await toggleSiteWhitelist(settings, input.tabId, input.tabUrl);
+  }
+}
+
+// Handle browser-level keyboard shortcuts declared in manifest commands
+async function handleCommand(command: string): Promise<void> {
+  const settings = await getSettings();
+  if (command === "toggle-pause") {
+    const nextStatus = settings.status === "paused" ? "active" : "paused";
+    await saveSettings({ ...settings, status: nextStatus });
+    await refreshActiveTabBadges();
+    return;
+  }
+  if (command === "toggle-blur-mode") {
+    const nextMode = settings.blurMode === "full" ? "region" : "full";
+    await saveSettings({ ...settings, blurMode: nextMode });
+    return;
+  }
+  if (command === "toggle-site") {
+    const tabs = await browser.tabs.query({
+      active: true,
+      currentWindow: true,
+    });
+    await toggleSiteWhitelist(settings, tabs[0]?.id, tabs[0]?.url);
   }
 }
 
@@ -422,11 +482,20 @@ export default defineBackground(() => {
     startOffscreen();
   });
 
-  // Handle context menu actions for pausing, switching blur mode, or whitelisting the active site
+  // Handle context menu actions and global keyboard shortcuts
   browser.contextMenus.onClicked.addListener((info, tab) => {
     trackTask("handleContextMenuClick", () =>
-      handleContextMenuClick(info.menuItemId, tab?.id, tab?.url),
+      handleContextMenuClick({
+        menuItemId: info.menuItemId,
+        ...(tab?.id === undefined ? {} : { tabId: tab.id }),
+        ...(tab?.url ? { tabUrl: tab.url } : {}),
+        ...(info.frameId === undefined ? {} : { frameId: info.frameId }),
+      }),
     );
+  });
+
+  browser.commands.onCommand.addListener((command) => {
+    trackTask("handleCommand", () => handleCommand(command));
   });
 
   browser.tabs.onActivated.addListener(({ tabId }) => {
