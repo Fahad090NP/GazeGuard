@@ -2,7 +2,7 @@
 
 import * as ort from "onnxruntime-web/webgpu";
 
-import { MODEL_INPUT_SIZE } from "./constants.ts";
+import { MODEL_INPUT_SIZE, ZERO_NSFW } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 import type { NsfwScores } from "./types.ts";
 
@@ -193,5 +193,5 @@ export async function classifyNsfwOnnx(
     if (scores.porn + scores.hentai >= 0.45) break;
   }
 
-  return worst ?? { drawing: 0, hentai: 0, neutral: 1, porn: 0, sexy: 0 };
+  return worst ?? ZERO_NSFW;
 }

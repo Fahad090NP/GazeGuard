@@ -10,6 +10,7 @@ import {
   INFERENCE_TIMEOUT_MS,
   SCRFD_SINGLE_SIZE,
   SCRFD_VIDEO_SIZE,
+  ZERO_NSFW,
 } from "./constants.ts";
 import {
   detectFacesScrfd,
@@ -46,15 +47,6 @@ import type {
   RawPrediction,
 } from "./types.ts";
 import { isAllowedMediaUrl } from "./url.ts";
-
-// Neutral fallback scores used when NSFW checks are skipped or disabled
-export const ZERO_NSFW: NsfwScores = {
-  drawing: 0,
-  hentai: 0,
-  neutral: 1,
-  porn: 0,
-  sexy: 0,
-};
 
 // LRU prediction cache and shared in-flight deduplication map for non-video media keys
 export const predictionCache = new LruCache<string, RawPrediction>(

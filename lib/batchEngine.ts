@@ -5,6 +5,7 @@ import {
   evaluateNsfw,
   evaluatePrediction,
 } from "./classifier.ts";
+import { ZERO_NSFW } from "./constants.ts";
 import { detectFacesScrfd } from "./faceDetector.ts";
 import {
   type BatchGenderItem,
@@ -33,7 +34,6 @@ import {
   unionBoxes,
   warmUpInferenceEngine,
   withInferenceTimeout,
-  ZERO_NSFW,
 } from "./inferenceEngine.ts";
 import { detectPersonsYolo, type PersonDetection } from "./personDetector.ts"; // Person detector for atlas coverage
 import {

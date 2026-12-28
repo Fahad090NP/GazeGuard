@@ -4,6 +4,7 @@ import type {
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
+  NsfwScores,
 } from "./types.ts";
 
 export const SETTINGS_STORAGE_KEY = "gazeguard:settings";
@@ -36,6 +37,15 @@ export const DEFAULT_STATS: GazeGuardStats = {
   blurred: 0,
   cacheHits: 0,
   avgLatencyMs: 0,
+};
+
+// Neutral fallback scores used when NSFW checks are skipped or disabled
+export const ZERO_NSFW: NsfwScores = {
+  drawing: 0,
+  hentai: 0,
+  neutral: 1,
+  porn: 0,
+  sexy: 0,
 };
 
 export const PRESET_OVERRIDES: Record<
