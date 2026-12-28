@@ -45,6 +45,19 @@ export function isHostnameWhitelisted(
   });
 }
 
+const VALID_LABEL_PATTERN = /^[a-z0-9-]+$/;
+const VALID_IPV6_PATTERN = /^\[[0-9a-f:]+\]$/;
+
+// Accept normalized public domains, IPv4 addresses, and bracketed IPv6 literals
+export function isValidWhitelistHost(host: string): boolean {
+  if (VALID_IPV6_PATTERN.test(host)) return true;
+  const labels = host.split(".");
+  return (
+    labels.length >= 2 &&
+    labels.every((label) => VALID_LABEL_PATTERN.test(label))
+  );
+}
+
 // Extract an HTTP(S) hostname from a browser tab URL, ignoring chrome:// and internal pages
 export function safeHostname(rawUrl: string | undefined): string {
   if (!rawUrl) return "";

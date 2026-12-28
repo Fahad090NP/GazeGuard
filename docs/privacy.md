@@ -31,7 +31,7 @@ These descriptions match the Chrome Web Store single-purpose and permission revi
 - **`storage`**: Persists user settings, per-site whitelist entries, and local popup statistics.
 - **`offscreen`**: Runs the local `onnxruntime-web` WebGPU/WASM inference engine in an MV3 offscreen document, which cannot run inside a Manifest V3 service worker.
 - **`contextMenus`**: Adds the right-click `"Reveal / Hide this media"` action for images and videos.
-- **Host access (`<all_urls>`)**: Allows GazeGuard to protect images, CSS backgrounds, inline SVGs, and videos on every website the user visits
+- **Host access (`*://*/*`)**: Allows GazeGuard to protect images, CSS backgrounds, inline SVGs, and videos on every HTTP and HTTPS website the user visits
   (except user-whitelisted domains) and to decode cross-origin page images locally on-device.
 
 ## Deleting Your Data

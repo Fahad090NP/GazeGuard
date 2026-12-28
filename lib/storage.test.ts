@@ -10,11 +10,12 @@ import {
 } from "./storage.ts";
 import {
   isHostnameWhitelisted,
+  isValidWhitelistHost,
   normalizeHostname,
   safeHostname,
 } from "./url.ts";
 
-// Verify hostname normalization, pasted URL stripping, and HTTP(S)-only tab URL guards
+// Verify hostname normalization, strict host validation, and HTTP(S)-only tab URL guards
 describe("normalizeHostname", () => {
   it("strips schemes, paths, ports, www prefix, trailing dots, and whitespace", () => {
     expect(normalizeHostname("  WWW.Example.COM. ")).toBe("example.com");
@@ -23,6 +24,11 @@ describe("normalizeHostname", () => {
       normalizeHostname("https://www.Example.com:8443/feed?tab=1#top"),
     ).toBe("example.com");
     expect(normalizeHostname("[2001:db8::1]:8080")).toBe("[2001:db8::1]");
+    expect(isValidWhitelistHost("example.com")).toBe(true);
+    expect(isValidWhitelistHost("[2001:db8::1]")).toBe(true);
+    expect(isValidWhitelistHost("foo bar.com")).toBe(false);
+    expect(isValidWhitelistHost("a..b.com")).toBe(false);
+    expect(isValidWhitelistHost("localhost")).toBe(false);
     expect(safeHostname("chrome://extensions")).toBe("");
     expect(safeHostname("about:blank")).toBe("");
     expect(safeHostname("https://news.ycombinator.com/item?id=1")).toBe(

@@ -29,10 +29,10 @@ export default defineConfig({
       "Privacy-first local AI filter that blurs women, faces, and NSFW content in images and videos—100% offline, zero tracking.",
     minimum_chrome_version: "119",
     permissions: ["storage", "offscreen", "contextMenus"],
-    host_permissions: ["<all_urls>"],
+    host_permissions: ["*://*/*"],
     commands: {
       "toggle-pause": {
-        suggested_key: { default: "Alt+G" },
+        suggested_key: { default: "Alt+G", mac: "Alt+Shift+G" },
         description: "Pause or resume GazeGuard protection",
       },
       "toggle-blur-mode": {

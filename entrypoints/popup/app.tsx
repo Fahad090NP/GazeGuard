@@ -27,6 +27,7 @@ import type {
 import { cx } from "@/lib/ui.ts";
 import {
   isHostnameWhitelisted,
+  isValidWhitelistHost,
   normalizeHostname,
   safeHostname,
 } from "@/lib/url.ts";
@@ -107,11 +108,84 @@ async function probeActiveTab(tabId: number): Promise<TabProbeResult> {
   }
 }
 
+// Poll offscreen engine status while models are warming so the badge transitions live
+function useEngineStatus(): EngineStatus | undefined {
+  const [engine, setEngine] = useState<EngineStatus | undefined>();
+  const engineStatus = engine?.status;
+
+  useEffect(() => {
+    let active = true;
+    const poll = (): void => {
+      browser.runtime
+        .sendMessage<{ type: string }, unknown>({ type: "getEngineStatus" })
+        .then((res) => {
+          if (active && isEngineStatus(res)) setEngine(res);
+        })
+        .catch(logFailure("getEngineStatus"));
+    };
+    poll();
+    if (engineStatus !== undefined && engineStatus !== "loading") {
+      return () => {
+        active = false;
+      };
+    }
+    const timer = setInterval(poll, 500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [engineStatus]);
+
+  return engine;
+}
+
+function PopupHeader({
+  statusLabel,
+  isInactiveHere,
+  isPaused,
+  engine,
+  onTogglePause,
+}: Readonly<{
+  statusLabel: string;
+  isInactiveHere: boolean;
+  isPaused: boolean;
+  engine: EngineStatus | undefined;
+  onTogglePause: () => void;
+}>): ReactElement {
+  return (
+    <header className="gg-header">
+      <div className="gg-brand">
+        <h1 className="gg-title">{UI_TEXT.appName}</h1>
+        <span className={cx("gg-pill", isInactiveHere && "gg-pill-paused")}>
+          {statusLabel}
+        </span>
+        <span
+          className={cx(
+            "gg-pill",
+            "gg-pill-engine",
+            engine?.status === "error" && "gg-pill-paused",
+          )}
+        >
+          {formatEngineLabel(engine)}
+        </span>
+      </div>
+      <button
+        type="button"
+        className={cx("gg-btn", isPaused && "gg-btn-primary")}
+        onClick={onTogglePause}
+      >
+        {isPaused ? UI_TEXT.resume : UI_TEXT.pause}
+      </button>
+    </header>
+  );
+}
+
 // Render the GazeGuard popup control panel with instant click persistence and storage-driven sync
 function App(): ReactElement {
   const [settings, setSettings] = useState<GazeGuardSettings>(DEFAULT_SETTINGS);
+  const [hydrated, setHydrated] = useState(false);
   const [stats, setStats] = useState<GazeGuardStats>(DEFAULT_STATS);
-  const [engine, setEngine] = useState<EngineStatus | undefined>();
+  const engine = useEngineStatus();
   const [activeTab, setActiveTab] = useState<ActiveTabInfo>({
     tabId: undefined,
     hostname: "",
@@ -122,14 +196,32 @@ function App(): ReactElement {
   });
   const [rescanFeedback, setRescanFeedback] = useState(false);
   const [resetFeedback, setResetFeedback] = useState(false);
+  const hydratedRef = useRef(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const rescanTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const reprobeTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
   const pendingDraftRef = useRef<GazeGuardSettings | undefined>(undefined);
 
   useEffect(() => {
-    // Hydrate settings, global stats, engine backend status, and active-tab blur count
-    loadSettings().then(setSettings).catch(logFailure("loadSettings"));
+    // Hydrate settings, global stats, and active-tab blur count before accepting writes
+    loadSettings()
+      .then((loaded) => {
+        setSettings(loaded);
+      })
+      .catch(logFailure("loadSettings"))
+      .finally(() => {
+        hydratedRef.current = true;
+        setHydrated(true);
+      });
 
     browser.runtime
       .sendMessage<{ type: string }, unknown>({ type: "getStats" })
@@ -137,13 +229,6 @@ function App(): ReactElement {
         if (isValidStats(res)) setStats(res);
       })
       .catch(logFailure("getStats"));
-
-    browser.runtime
-      .sendMessage<{ type: string }, unknown>({ type: "getEngineStatus" })
-      .then((res) => {
-        if (isEngineStatus(res)) setEngine(res);
-      })
-      .catch(logFailure("getEngineStatus"));
 
     fetchActiveTab()
       .then(async (info) => {
@@ -186,13 +271,17 @@ function App(): ReactElement {
     globalThis.addEventListener("pagehide", flushPendingDraft);
     return () => {
       flushPendingDraft();
+      clearTimeout(rescanTimerRef.current);
+      clearTimeout(reprobeTimerRef.current);
+      clearTimeout(resetTimerRef.current);
       globalThis.removeEventListener("pagehide", flushPendingDraft);
       browser.storage.onChanged.removeListener(handleStorageChange);
     };
   }, []);
 
-  // Save discrete button/toggle clicks immediately so closing the popup never loses them
+  // Save discrete button/toggle clicks immediately once initial settings hydration finishes
   const saveImmediate = (next: GazeGuardSettings): void => {
+    if (!hydratedRef.current) return;
     if (saveTimerRef.current !== undefined) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = undefined;
@@ -204,6 +293,7 @@ function App(): ReactElement {
 
   // Debounce continuous slider drags to prevent excessive sync storage writes
   const saveDebounced = (next: GazeGuardSettings): void => {
+    if (!hydratedRef.current) return;
     setSettings(next);
     pendingDraftRef.current = next;
     if (saveTimerRef.current !== undefined) {
@@ -225,19 +315,19 @@ function App(): ReactElement {
     rawHost: string,
   ): "added" | "exists" | "invalid" => {
     const clean = normalizeHostname(rawHost);
-    if (!clean.includes(".") || clean.startsWith(".") || clean.endsWith(".")) {
-      return "invalid";
-    }
+    if (!isValidWhitelistHost(clean)) return "invalid";
     if (settings.whitelist.includes(clean)) return "exists";
     saveImmediate({ ...settings, whitelist: [...settings.whitelist, clean] });
     return "added";
   };
 
+  // Trigger a frame-0 rescan or reload disconnected pre-install tabs cleanly
   const handleRescanPage = (): void => {
-    if (activeTab.tabId === undefined) return;
+    const tabId = activeTab.tabId;
+    if (tabId === undefined) return;
     if (!tabState.connected) {
       browser.tabs
-        .reload(activeTab.tabId)
+        .reload(tabId)
         .then(() => {
           globalThis.close();
         })
@@ -246,64 +336,52 @@ function App(): ReactElement {
     }
     browser.tabs
       .sendMessage<{ type: string }, { blurred?: number } | undefined>(
-        activeTab.tabId,
+        tabId,
         { type: "rescanTab" },
+        { frameId: 0 },
       )
       .then((res) => {
         if (typeof res?.blurred === "number") {
           setTabState({ connected: true, blurred: res.blurred });
         }
         setRescanFeedback(true);
-        setTimeout(() => {
+        clearTimeout(rescanTimerRef.current);
+        rescanTimerRef.current = setTimeout(() => {
           setRescanFeedback(false);
         }, 900);
+        clearTimeout(reprobeTimerRef.current);
+        reprobeTimerRef.current = setTimeout(() => {
+          probeActiveTab(tabId)
+            .then(setTabState)
+            .catch(logFailure("probeActiveTab"));
+        }, 450);
       })
       .catch(logFailure("rescanTab"));
   };
 
+  // Compute derived status flags once to keep header pills and active-site counters consistent
   const hostname = activeTab.hostname;
   const isWhitelisted =
     hostname.length > 0 && isHostnameWhitelisted(hostname, settings.whitelist);
   const isPaused = settings.status === "paused";
+  const isInactiveHere = isPaused || isWhitelisted;
   const statusLabel = resolveStatusLabel(isPaused, isWhitelisted);
+  const visibleTabBlurred = isInactiveHere ? 0 : tabState.blurred;
 
-  // Render header, paused banner, active-site bar, stats, controls, advanced options, and whitelist
   return (
-    <main className="root">
-      <header className="gg-header">
-        <div className="gg-brand">
-          <h1 className="gg-title">{UI_TEXT.appName}</h1>
-          <span
-            className={cx(
-              "gg-pill",
-              (isPaused || isWhitelisted) && "gg-pill-paused",
-            )}
-          >
-            {statusLabel}
-          </span>
-          <span
-            className={cx(
-              "gg-pill",
-              "gg-pill-engine",
-              engine?.status === "error" && "gg-pill-paused",
-            )}
-          >
-            {formatEngineLabel(engine)}
-          </span>
-        </div>
-        <button
-          type="button"
-          className={cx("gg-btn", isPaused && "gg-btn-primary")}
-          onClick={() => {
-            saveImmediate({
-              ...settings,
-              status: isPaused ? "active" : "paused",
-            });
-          }}
-        >
-          {isPaused ? UI_TEXT.resume : UI_TEXT.pause}
-        </button>
-      </header>
+    <main className="root" aria-busy={!hydrated}>
+      <PopupHeader
+        statusLabel={statusLabel}
+        isInactiveHere={isInactiveHere}
+        isPaused={isPaused}
+        engine={engine}
+        onTogglePause={() => {
+          saveImmediate({
+            ...settings,
+            status: isPaused ? "active" : "paused",
+          });
+        }}
+      />
 
       {isPaused ? (
         <div className="gg-banner-paused" role="status">
@@ -314,7 +392,7 @@ function App(): ReactElement {
       {hostname ? (
         <ActiveSiteCard
           host={hostname}
-          tabBlurred={tabState.blurred}
+          tabBlurred={visibleTabBlurred}
           tabConnected={tabState.connected}
           rescanDone={rescanFeedback}
           isWhitelisted={isWhitelisted}
@@ -346,7 +424,8 @@ function App(): ReactElement {
         onResetDefaults={() => {
           saveImmediate({ ...DEFAULT_SETTINGS, whitelist: settings.whitelist });
           setResetFeedback(true);
-          setTimeout(() => {
+          clearTimeout(resetTimerRef.current);
+          resetTimerRef.current = setTimeout(() => {
             setResetFeedback(false);
           }, 900);
         }}

@@ -108,7 +108,7 @@ async function ensureOffscreenDocument(forceVerify = false): Promise<void> {
           url: OFFSCREEN_PATH,
           reasons: ["BLOBS"],
           justification:
-            "Run local WebGPU/WASM vision models for media filtering.",
+            "Decode image blobs via createImageBitmap/canvas and run local WebGPU/WASM vision models for media filtering.",
         })
         .finally(() => {
           offscreenCreating = undefined;
@@ -139,8 +139,10 @@ async function sendToOffscreen<T>(
     });
     if (response !== undefined) return response;
   } catch (error: unknown) {
-    // Recreate crashed offscreen document below and retry once
-    console.warn("background: offscreen message failed, recreating", error);
+    // Only warn when a live offscreen document failed; skip normal Chrome idle eviction noise
+    if (await hasOffscreenDocument()) {
+      console.warn("background: offscreen message failed, recreating", error);
+    }
   }
   offscreenReady = undefined;
   offscreenEstablished = false;
@@ -248,8 +250,14 @@ async function applyTabBadge(
   color: string,
 ): Promise<void> {
   const target = tabId === undefined ? {} : { tabId };
-  await browser.action.setBadgeText({ ...target, text });
-  await browser.action.setBadgeBackgroundColor({ ...target, color });
+  try {
+    await browser.action.setBadgeText({ ...target, text });
+    await browser.action.setBadgeBackgroundColor({ ...target, color });
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (tabId !== undefined && /no tab/i.test(detail)) return;
+    throw error;
+  }
 }
 
 // Update the toolbar badge per tab to reflect pause or site-specific whitelist status
@@ -269,7 +277,7 @@ async function updateActionBadge(
       const tab = await browser.tabs.get(tabId);
       hostname = safeHostname(tab.url);
     } catch {
-      hostname = "";
+      return;
     }
   }
 
@@ -296,6 +304,9 @@ async function refreshActiveTabBadges(): Promise<void> {
   );
 }
 
+const WEB_DOCUMENT_PATTERNS = ["*://*/*"];
+
+// Register HTTP(S)-only right-click menus for reveal, whitelist, blur mode, and pause controls
 function registerContextMenus(): void {
   trackTask("registerContextMenus", () =>
     browser.contextMenus.removeAll().then(() => {
@@ -303,21 +314,25 @@ function registerContextMenus(): void {
         id: MENU_REVEAL_MEDIA,
         title: UI_TEXT.menuRevealMedia,
         contexts: ["image", "video", "page"],
+        documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_SITE,
         title: UI_TEXT.menuToggleSite,
         contexts: ["page", "image", "video"],
+        documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_MODE,
         title: UI_TEXT.menuToggleMode,
         contexts: ["page", "image", "video"],
+        documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_PAUSE,
         title: UI_TEXT.menuTogglePause,
         contexts: ["page", "image", "video"],
+        documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
     }),
   );
@@ -331,7 +346,7 @@ async function toggleSiteWhitelist(
   const hostname = safeHostname(tabUrl);
   if (!hostname) return;
   const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
-  await saveSettings({ ...settings, whitelist });
+  cachedSettings = await saveSettings({ ...settings, whitelist });
   await updateActionBadge(tabId, tabUrl);
 }
 
@@ -342,11 +357,17 @@ async function sendRevealToFrame(
 ): Promise<void> {
   if (tabId === undefined) return;
   const msg = { type: "toggleContextMedia" };
-  if (frameId === undefined) {
-    await browser.tabs.sendMessage(tabId, msg);
-    return;
+  try {
+    if (frameId === undefined) {
+      await browser.tabs.sendMessage(tabId, msg);
+      return;
+    }
+    await browser.tabs.sendMessage(tabId, msg, { frameId });
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    if (/receiving end does not exist|no tab/i.test(detail)) return;
+    throw error;
   }
-  await browser.tabs.sendMessage(tabId, msg, { frameId });
 }
 
 // Apply context menu toggles for media reveal, pause state, blur mode, or current-site whitelist
@@ -363,13 +384,13 @@ async function handleContextMenuClick(input: {
   const settings = await getSettings();
   if (input.menuItemId === MENU_TOGGLE_PAUSE) {
     const nextStatus = settings.status === "paused" ? "active" : "paused";
-    await saveSettings({ ...settings, status: nextStatus });
+    cachedSettings = await saveSettings({ ...settings, status: nextStatus });
     await refreshActiveTabBadges();
     return;
   }
   if (input.menuItemId === MENU_TOGGLE_MODE) {
     const nextMode = settings.blurMode === "full" ? "region" : "full";
-    await saveSettings({ ...settings, blurMode: nextMode });
+    cachedSettings = await saveSettings({ ...settings, blurMode: nextMode });
     return;
   }
   if (input.menuItemId === MENU_TOGGLE_SITE) {
@@ -382,13 +403,13 @@ async function handleCommand(command: string): Promise<void> {
   const settings = await getSettings();
   if (command === "toggle-pause") {
     const nextStatus = settings.status === "paused" ? "active" : "paused";
-    await saveSettings({ ...settings, status: nextStatus });
+    cachedSettings = await saveSettings({ ...settings, status: nextStatus });
     await refreshActiveTabBadges();
     return;
   }
   if (command === "toggle-blur-mode") {
     const nextMode = settings.blurMode === "full" ? "region" : "full";
-    await saveSettings({ ...settings, blurMode: nextMode });
+    cachedSettings = await saveSettings({ ...settings, blurMode: nextMode });
     return;
   }
   if (command === "toggle-site") {
@@ -410,6 +431,7 @@ const HANDLED_MESSAGE_TYPES = new Set([
   "resetStats",
 ]);
 
+// Query current offscreen engine status, defaulting to loading while warming up
 async function fetchEngineStatus(): Promise<EngineStatus> {
   const status = await sendToOffscreen<EngineStatus>({
     type: "getEngineStatus",
