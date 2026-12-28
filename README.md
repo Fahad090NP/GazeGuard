@@ -1,21 +1,44 @@
 # GazeGuard
 
-Privacy-first, local AI Chrome/MV3 extension for real-time face, gender, and NSFW media filtering.
+Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, and NSFW media filtering.
 
-## Architecture
+## Highlights
 
-- **Content Script (`entrypoints/content.ts`)**: Viewport-prioritized scanning (`IntersectionObserver` + `MutationObserver` + Shadow DOM + `allFrames`),
-  smart decorative/UI icon filtering, same-origin pixel capture, and per-video throttled frame sampling with temporal hysteresis.
-- **Background Service Worker (`entrypoints/background.ts`)**: Singleton offscreen lifecycle lock, IPC routing, context menus, toolbar badge status, and debounced local statistics.
-- **Offscreen Inference (`entrypoints/offscreen/`)**: Runs `YOLOv10n` (NMS-free person detection), `SCRFD-500M` (face + 5-point landmarks),
-  `InsightFace genderage` + `MobileNetV4` head classifier (face & upper-body gender), and `MobileNetV4` (NSFW) on one unified
-  `onnxruntime-web` WebGPU/WASM runtime with 100% locally bundled models (`public/models/`) and an O(1) LRU prediction cache.
-- **Popup (`entrypoints/popup/`)**: Preset modes (`Modest`, `Strict`, `NSFW`, `Custom`), per-site whitelist toggle, live sliders, and local telemetry.
+- **Zero-Leak Local AI Pipeline**: Five ONNX models bundled locally under `public/models/` run via `onnxruntime-web` WebGPU with automatic CPU WASM fallback—no external APIs or telemetry.
+- **640x640 Guttered Spatial Atlas**: Packs up to 4 images into one atlas pass with 8px gutters, 1x2 landscape stacking, prominence ranking, and zero-copy RGBA reuse between `SCRFD-500M` and `YOLOv10n`.
+- **Stage-Bitmask Multi-Tier Caching**: Combines an L1 in-memory LRU, L1.5 64-bit perceptual dHash (matching rotated CDN tokens), and L2 persistent IndexedDB cache (`10k` entries, 10-day TTL).
+- **Real-Time Video Engine**: Uses `requestVideoFrameCallback`, adaptive latency pacing, off-main-thread `OffscreenCanvas` JPEG capture,
+  single-readback frame-diff skipping, short-loop caching, and DRM poster fallback.
+- **Flexible Privacy Controls**: Full Blur (zero-leak) or Smart Region overlays, three styles (`Blur`, `Dark Blur`, `Solid Cover`),
+  text-safe background covers, Shadow DOM, `<svg><image>`, iframe support, and per-site whitelisting.
+
+## Models
+
+- `det_500m.onnx`: SCRFD-500M face detector with 5-point landmarks (`384`/`480`/`640` dynamic sizing).
+- `genderage.onnx`: InsightFace fast gender and age classifier (`96x96`, batched).
+- `gender_head.onnx`: MobileNetV4 FairFace head and upper-body gender classifier (`224x224`, dynamic batch).
+- `nsfw_mobilenetv4.onnx`: 5-class MobileNetV4 NSFW classifier with multi-crop full-axis coverage.
+- `yolov10n.onnx`: NMS-free YOLOv10n person detector (`640x640`) for headless/profile body coverage and Smart Region boxes.
+
+## Requirements & Installation
+
+Requires Chrome, Edge, Brave, or another Chromium MV3 browser version **116+** (`offscreen` document API).
+
+```bash
+bun install
+bun run build
+```
+
+Load `.output/chrome-mv3` via `chrome://extensions` with **Developer mode** enabled (`Load unpacked`).
 
 ## Shortcuts
 
+Customize browser shortcuts anytime at `chrome://extensions/shortcuts`:
+
 - `Alt+G`: Pause or resume protection
-- `Alt+Click`: Toggle reveal on a blurred element
+- `Alt+Shift+B`: Switch between Full Blur and Smart Region
+- `Alt+Shift+W`: Skip or re-enable GazeGuard on the current site
+- `Alt+Click`: Toggle reveal on any blurred image, video, or background (works behind click-shields and inside Shadow DOM)
 
 ## Scripts
 
@@ -23,6 +46,7 @@ Privacy-first, local AI Chrome/MV3 extension for real-time face, gender, and NSF
 bun lint            # Run all linters, code rules, Rust checks, and format check
 bun format          # Format all supported files with Bun
 bun run check:all   # Run lint, typecheck, and tests
-bun run build       # Build Chrome MV3 extension to .output/chrome-mv3
-bun test            # Run unit and fixture integration tests
+bun run build       # Build Chromium MV3 extension to .output/chrome-mv3
+bun run zip         # Package release zip archive
+bun test            # Run unit, fixture, and ONNX smoke tests
 ```

@@ -6,6 +6,7 @@ node_modules/
 # Build output & generated WXT types
 .output/
 .wxt/
+/public/ort/
 web-ext.config.ts
 *.tsbuildinfo
 stats.html

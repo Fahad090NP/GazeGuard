@@ -33,8 +33,8 @@ Center cropping alone misses explicit content near the edges of wide or tall med
 
 - Manifest V3 CSP permits `script-src 'self' 'wasm-unsafe-eval'` but blocks ORT module-worker proxies. Keep `ort.env.wasm.proxy = false` so all five models work on browsers without WebGPU.
 - ORT session creation and `session.run` calls are serialized through dedicated queues so WebGPU command encoders never collide and shared canvases are never read concurrently.
-- `ort-wasm-simd-threaded.asyncify.*` is mirrored into `public/ort/` on `postinstall`, and `wasmPaths` points there for offline loading.
-- `public/ort/` is vendored third-party runtime code excluded from linting by `scripts/ignore.ts`.
+- `ort-wasm-simd-threaded.asyncify.*` is mirrored into `public/ort/` on `postinstall` (`bun ./scripts/copyModels.ts`), and `wasmPaths` points there for offline loading.
+- `public/ort/` is gitignored generated runtime code derived from `scripts/configs/assets.ts` and excluded from linting by `scripts/ignore.ts`.
 
 ## Thresholds And Tuning
 
