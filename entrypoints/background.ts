@@ -400,7 +400,10 @@ export default defineBackground(() => {
         target: "offscreen",
         payload: { type: "purgePartialCache" },
       })
-      .catch(() => false);
+      .catch((error: unknown) => {
+        console.warn("background: purgePartialCache failed", error);
+        return false;
+      });
     void refreshActiveTabBadges();
   });
 

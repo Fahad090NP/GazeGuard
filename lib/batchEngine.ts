@@ -400,8 +400,10 @@ function createFlightEntry(
     callbacks = { resolve, reject };
   });
 
-  // Attach a noop rejection handler so unawaited in-flight errors never fire unhandledRejection
-  flightPromise.catch(() => false);
+  // Surface unawaited in-flight failures without triggering unhandledRejection
+  flightPromise.catch((error: unknown) => {
+    console.warn("batchEngine: in-flight inference failed", error);
+  });
   if (cacheable) inFlightRequests.set(item.key, flightPromise);
   return {
     item,

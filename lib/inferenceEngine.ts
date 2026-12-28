@@ -93,7 +93,10 @@ export function warmUpInferenceEngine(): Promise<void> {
     .then(() => {
       void getHeadGenderSession()
         .then(() => getPersonDetectorSession())
-        .catch(() => false);
+        .catch((error: unknown) => {
+          console.warn("inference: secondary model warmup failed", error);
+          return false;
+        });
     })
     .catch((error: unknown) => {
       warmupPromise = undefined;
@@ -671,7 +674,10 @@ let inferenceLock: Promise<unknown> = Promise.resolve();
 // Serialize ML inference so shared SCRFD/YOLO/gender canvases never overlap across requests
 export function serializeInference<T>(task: () => Promise<T>): Promise<T> {
   const result = inferenceLock.then(task);
-  inferenceLock = result.catch(() => false);
+  inferenceLock = result.catch((error: unknown) => {
+    console.warn("inference: serialized task failed", error);
+    return false;
+  });
   return result;
 }
 

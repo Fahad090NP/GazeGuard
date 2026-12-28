@@ -119,7 +119,10 @@ export function createOrtSession(
       logSeverityLevel: 3,
     });
   });
-  ortCreateQueue = task.catch(() => false);
+  ortCreateQueue = task.catch((error: unknown) => {
+    console.warn("ort: session creation failed", error);
+    return false;
+  });
   return task;
 }
 
@@ -129,7 +132,10 @@ export function runOrtSession(
   feeds: Record<string, ort.Tensor>,
 ): Promise<ort.InferenceSession.OnnxValueMapType> {
   const task = ortRunQueue.then(() => session.run(feeds));
-  ortRunQueue = task.catch(() => false);
+  ortRunQueue = task.catch((error: unknown) => {
+    console.warn("ort: session run failed", error);
+    return false;
+  });
   return task;
 }
 

@@ -66,7 +66,10 @@ function App(): ReactElement {
         .then((res) => {
           if (isValidStats(res)) setStats(res);
         })
-        .catch(() => false);
+        .catch((error: unknown) => {
+          console.warn("popup: getStats failed", error);
+          return false;
+        });
     };
 
     const handleStorageChange = (
@@ -208,7 +211,10 @@ function App(): ReactElement {
               .then((res) => {
                 if (isValidStats(res)) setStats(res);
               })
-              .catch(() => false);
+              .catch((error: unknown) => {
+                console.warn("popup: resetStats failed", error);
+                return false;
+              });
           }}
         >
           Reset Stats
