@@ -64,7 +64,10 @@ describe("computeRenderedContentBox", () => {
 describe("buildBlurCss", () => {
   it("emits blur, darkBlur, solid cover, and text-safe background rules cleanly", () => {
     const baseCss = buildBlurCss(DEFAULT_SETTINGS, true);
-    expect(baseCss).toContain(`.${CLASS_BG_COVER}:not(.gg-revealed)`);
+    expect(baseCss).toContain(
+      `.${CLASS_BG_COVER}:not(.gg-revealed):not([data-gg-hover-revealed="true"])`,
+    );
+    expect(baseCss).toContain("clip-path: inset(0) !important;");
     expect(baseCss).not.toMatch(
       /\.gg-blur-pending\s*\{[^}]*filter:[^}]*!important/,
     );
@@ -79,7 +82,7 @@ describe("buildBlurCss", () => {
       { ...DEFAULT_SETTINGS, blurStyle: "solid" },
       true,
     );
-    expect(solidCss).toContain("brightness(0.05)");
+    expect(solidCss).toContain("brightness(0) blur(2px)");
     expect(solidCss).toContain("background: #0f172a !important;");
     expect(solidCss).not.toContain("mask-image:");
 

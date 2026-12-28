@@ -72,7 +72,8 @@ export const OVERLAY_TOKENS = {
   overlayZIndex: "2147483645",
   regionRadius: "20px",
   solidRadius: "12px",
-  solidSurface: "#0f172a",
+  solidSurface: DESIGN_TOKENS["--gg-color-bg"],
+  bgCoverGradient: `linear-gradient(135deg, ${DESIGN_TOKENS["--gg-color-surface"]}, ${DESIGN_TOKENS["--gg-color-bg"]})`,
   regionTint: "rgba(15, 23, 42, 0.28)",
   darkRegionTint: "rgba(15, 23, 42, 0.52)",
   regionMask:

@@ -8,9 +8,20 @@ All five models are bundled under `public/models/` and run locally in the offscr
 
 - `yolov10n.onnx`: NMS-free full-body person detection at `640x640`, decoded from `[1, 300, 6]`.
 - `det_500m.onnx`: SCRFD-500M face detection with 5-point landmarks at dynamic resolutions (`384`, `480`, `640`).
-- `genderage.onnx`: InsightFace gender and age logits on `96x96` face crops, batched up to `MAX_BATCH_SIZE`.
-- `gender_head.onnx`: MobileNetV4 head and upper-body gender classifier on `224x224` crops.
+- `genderage.onnx`: InsightFace gender and age logits on `96x96` face crops, batched across atlas cells with WebGPU bucket padding.
+- `gender_head.onnx`: MobileNetV4 FairFace FP32 head and upper-body gender classifier (`0=female, 1=male`) on `224x224` crops with dynamic batching.
 - `nsfw_mobilenetv4.onnx`: 5-class NSFW classifier on `224x224` crops; ImageNet normalization is embedded in the graph, so inputs stay in `[0, 1]`.
+
+## Spatial Atlas, Caching, and Scheduling
+
+- **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `640x640` canvas
+  with `8px` gutters (and `1x2` vertical stacking for two landscape photos), reading RGBA once and reusing it zero-copy for `SCRFD-500M` and `YOLOv10n`.
+- **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`)
+  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, neutral alpha-cleared canvas), and L2 IndexedDB (`10k` cap, 10-day TTL, startup hydration).
+- **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
+  with latest-frame-wins coalescing per active `videoId`, closing superseded `ImageBitmap`s immediately.
+- **Direct Offscreen Routing**: Content scripts message `offscreen.html` directly (waking via `background.ts` only when closed),
+  and offscreen batches stats deltas back to `background.ts` using EWMA latency updates.
 
 ## NSFW Crops
 

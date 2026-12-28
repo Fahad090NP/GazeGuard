@@ -385,13 +385,15 @@ function clearRegionOverlays(element: MediaElement): void {
   delete element.dataset["ggHoverRevealed"];
 }
 
-// Delay hover-reveal on region overlays and re-hide immediately on leave
+// Delay hover-reveal on region overlays and text-safe background covers, re-hiding on leave
 function attachHoverListeners(element: MediaElement): void {
   if (hoverAttached.has(element)) return;
   hoverAttached.add(element);
 
   element.addEventListener("mouseenter", () => {
-    if (!activeRevealOnHover || !regionRecords.has(element)) return;
+    const usesJsHover =
+      regionRecords.has(element) || element.classList.contains(CLASS_BG_COVER);
+    if (!activeRevealOnHover || !usesJsHover) return;
     const prevTimer = hoverTimers.get(element);
     if (prevTimer) clearTimeout(prevTimer);
     const timer = setTimeout(() => {
@@ -593,6 +595,7 @@ export function applyDecision(
   if (shouldUseBackgroundCover(element)) {
     element.classList.remove(CLASS_BLUR);
     element.classList.add(CLASS_BG_COVER);
+    attachHoverListeners(element);
     return;
   }
   element.classList.remove(CLASS_BG_COVER);
@@ -683,6 +686,9 @@ export function reevaluateTrackedElements(
       trackedElements.delete(element);
       clearRegionOverlays(element);
       continue;
+    }
+    if (!settings.revealOnHover && element.dataset["ggHoverRevealed"]) {
+      delete element.dataset["ggHoverRevealed"];
     }
     if (!activeForSite || !isMediaTypeEnabled(element, settings)) {
       clearBlur(element);

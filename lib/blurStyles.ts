@@ -53,7 +53,7 @@ function buildElementFilter(settings: GazeGuardSettings): string {
     return `${radius}${gray} brightness(0.4) contrast(0.85)`;
   }
   if (settings.blurStyle === "solid") {
-    return `brightness(0.05) ${radius}`;
+    return "brightness(0) blur(2px)";
   }
   return `${radius}${gray}`;
 }
@@ -111,6 +111,7 @@ ${preloadSelector} {
 html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover,
 :host .${CLASS_BLUR}:hover {
   filter: none !important;
+  clip-path: none !important;
   transition-delay: ${String(settings.hoverDelayMs)}ms !important;
 }
 `
@@ -126,13 +127,15 @@ ${preloadRule}
 ${pendingRule}
 .${CLASS_BLUR} {
   filter: ${blurFilter} !important;
+  clip-path: inset(0) !important;
   transition: filter 0.16s ease !important;
 }
-.${CLASS_BG_COVER}:not(.${CLASS_REVEALED}) {
-  background-image: linear-gradient(135deg, #1e293b, #0f172a) !important;
+.${CLASS_BG_COVER}:not(.${CLASS_REVEALED}):not([data-gg-hover-revealed="true"]) {
+  background-image: ${OVERLAY_TOKENS.bgCoverGradient} !important;
 }
 .${CLASS_REVEALED} {
   filter: none !important;
+  clip-path: none !important;
   animation: none !important;
 }
 #${OVERLAY_ROOT_ID} {
