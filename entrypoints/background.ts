@@ -1,4 +1,4 @@
-// Background service worker managing offscreen inference, per-tab badges, stats, and menus.
+// Background service worker managing offscreen lifecycle, per-tab badges, stats, and menus.
 
 import { BADGE_COLORS, UI_TEXT } from "@/lib/config.ts";
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
@@ -14,6 +14,7 @@ import type {
   AnalyzeBatchResponse,
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
+  EngineStatus,
   GazeGuardSettings,
   GazeGuardStats,
   RuntimeMessage,
@@ -24,6 +25,7 @@ const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
 const MENU_TOGGLE_MODE = "gazeguard-toggle-mode";
+const EWMA_WARM_THRESHOLD = 20;
 
 let offscreenCreating: Promise<void> | undefined;
 let offscreenReady: Promise<void> | undefined;
@@ -33,6 +35,14 @@ let cachedSettings: GazeGuardSettings | undefined;
 let settingsGeneration = 0;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
 let statsWriteQueue: Promise<void> = Promise.resolve();
+
+interface StatsDelta {
+  scanned: number;
+  blurred: number;
+  cacheHits: number;
+  uncachedCount: number;
+  latencySumMs: number;
+}
 
 // Report fire-and-forget background task failures without dropping diagnostics
 function trackTask(label: string, task: () => Promise<unknown>): void {
@@ -79,13 +89,12 @@ async function waitForOffscreenReady(): Promise<void> {
   throw new Error("Offscreen document failed readiness ping");
 }
 
-// Serialize offscreen creation so concurrent media bursts never race or wipe active startups
-async function ensureOffscreenDocument(): Promise<void> {
-  if (
-    offscreenReady &&
-    offscreenEstablished &&
-    !(await hasOffscreenDocument())
-  ) {
+// Serialize offscreen creation and trust fast-path established state unless forceVerify is set
+async function ensureOffscreenDocument(forceVerify = false): Promise<void> {
+  if (offscreenReady && offscreenEstablished && !forceVerify) {
+    return offscreenReady;
+  }
+  if (forceVerify && !(await hasOffscreenDocument())) {
     offscreenReady = undefined;
     offscreenEstablished = false;
   }
@@ -116,14 +125,14 @@ async function ensureOffscreenDocument(): Promise<void> {
 // Send an IPC envelope to offscreen, recreating and retrying once if offscreen died
 async function sendToOffscreen<T>(
   payload: unknown,
-  settings: GazeGuardSettings,
+  settings?: GazeGuardSettings,
 ): Promise<T | undefined> {
   await ensureOffscreenDocument();
   try {
     const response = await browser.runtime.sendMessage<unknown, T | undefined>({
       target: "offscreen",
       payload,
-      settings,
+      ...(settings ? { settings } : {}),
     });
     if (response !== undefined) return response;
   } catch (error: unknown) {
@@ -132,17 +141,17 @@ async function sendToOffscreen<T>(
   }
   offscreenReady = undefined;
   offscreenEstablished = false;
-  await ensureOffscreenDocument();
+  await ensureOffscreenDocument(true);
   return browser.runtime.sendMessage<unknown, T | undefined>({
     target: "offscreen",
     payload,
-    settings,
+    ...(settings ? { settings } : {}),
   });
 }
 
 // Start the offscreen document without leaving a rejected promise unobserved
 function startOffscreen(): void {
-  void ensureOffscreenDocument().catch((error: unknown) => {
+  ensureOffscreenDocument().catch((error: unknown) => {
     console.error("GazeGuard offscreen startup failed", error);
   });
 }
@@ -157,41 +166,43 @@ function scheduleStatsFlush(): void {
   }, 1500);
 }
 
-function applyAnalysisStats(responses: readonly AnalyzeMediaResponse[]): void {
-  if (!cachedStats) return;
-  let { scanned, blurred, cacheHits, avgLatencyMs } = cachedStats;
-  for (const response of responses) {
-    if (!response.ok) continue;
-    scanned += 1;
-    if (response.decision.shouldBlur) blurred += 1;
-    if (response.cached) cacheHits += 1;
+// Merge batched offscreen stats using EWMA after warm-up so latency never freezes at integer values
+function applyStatsDelta(delta: StatsDelta): void {
+  if (!cachedStats || delta.scanned <= 0) return;
+  const prevUncached = Math.max(0, cachedStats.scanned - cachedStats.cacheHits);
+  const scanned = cachedStats.scanned + delta.scanned;
+  const blurred = cachedStats.blurred + delta.blurred;
+  const cacheHits = cachedStats.cacheHits + delta.cacheHits;
+  let avgLatencyMs = cachedStats.avgLatencyMs;
 
-    // Average latency only over actual uncached per-item inference calls
-    const uncachedCount = scanned - cacheHits;
-    if (!response.cached && uncachedCount > 0) {
-      const prevTotal = avgLatencyMs * (uncachedCount - 1);
-      avgLatencyMs = Math.round(
-        (prevTotal + response.latencyMs) / uncachedCount,
-      );
-    }
+  if (delta.uncachedCount > 0) {
+    const sampleAvg = delta.latencySumMs / delta.uncachedCount;
+    const nextUncached = prevUncached + delta.uncachedCount;
+    avgLatencyMs =
+      nextUncached > EWMA_WARM_THRESHOLD && avgLatencyMs > 0
+        ? Math.round(avgLatencyMs * 0.85 + sampleAvg * 0.15)
+        : Math.round(
+            (avgLatencyMs * prevUncached + delta.latencySumMs) / nextUncached,
+          );
   }
+
   cachedStats = { scanned, blurred, cacheHits, avgLatencyMs };
   scheduleStatsFlush();
 }
 
-// Serialize stat updates so concurrent batches never lose increments
-function recordAnalysisStats(responses: readonly AnalyzeMediaResponse[]): void {
+// Serialize stat updates so concurrent deltas never lose increments
+function recordStatsDelta(delta: StatsDelta): void {
   statsWriteQueue = statsWriteQueue
     .then(async () => {
       cachedStats ??= await loadStats();
-      applyAnalysisStats(responses);
+      applyStatsDelta(delta);
     })
     .catch((error: unknown) => {
       console.error("GazeGuard stats update failed", error);
     });
 }
 
-// Forward media payloads and current settings to the offscreen document
+// Fallback forwarder for callers routing single analysis via background
 async function forwardAnalysis(
   request: AnalyzeMediaRequest,
 ): Promise<AnalyzeMediaResponse> {
@@ -200,22 +211,17 @@ async function forwardAnalysis(
     request,
     settings,
   );
-
-  if (!response) {
-    return {
-      ok: false,
-      decision: { shouldBlur: false, reason: "error", confidence: 0 },
-      cached: false,
-      latencyMs: 0,
-      error: "No response from offscreen inference document",
-    };
-  }
-
-  recordAnalysisStats([response]);
-  return response;
+  if (response) return response;
+  return {
+    ok: false,
+    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    cached: false,
+    latencyMs: 0,
+    error: "No response from offscreen inference document",
+  };
 }
 
-// Forward a batch of media items to the offscreen Spatial Atlas engine
+// Fallback forwarder for callers routing batch analysis via background
 async function forwardBatchAnalysis(
   request: AnalyzeBatchRequest,
 ): Promise<AnalyzeBatchResponse> {
@@ -224,18 +230,13 @@ async function forwardBatchAnalysis(
     request,
     settings,
   );
-
-  if (!response) {
-    return {
-      ok: false,
-      results: [],
-      batchLatencyMs: 0,
-      error: "No response from offscreen inference document",
-    };
-  }
-
-  recordAnalysisStats(response.results);
-  return response;
+  if (response) return response;
+  return {
+    ok: false,
+    results: [],
+    batchLatencyMs: 0,
+    error: "No response from offscreen inference document",
+  };
 }
 
 async function applyTabBadge(
@@ -310,6 +311,7 @@ function registerContextMenus(): void {
   );
 }
 
+// Apply context menu toggles for pause state, blur mode, or current-site whitelist
 async function handleContextMenuClick(
   menuItemId: string | number,
   tabId?: number,
@@ -336,9 +338,48 @@ async function handleContextMenuClick(
   }
 }
 
+const HANDLED_MESSAGE_TYPES = new Set([
+  "analyzeMedia",
+  "analyzeBatch",
+  "ensureOffscreen",
+  "getEngineStatus",
+  "recordStatsDelta",
+  "getStats",
+  "resetStats",
+]);
+
+async function fetchEngineStatus(): Promise<EngineStatus> {
+  const status = await sendToOffscreen<EngineStatus>({
+    type: "getEngineStatus",
+  });
+  return status ?? { status: "loading", backend: "wasm", cacheSize: 0 };
+}
+
+async function handleStatsReadOrReset(reset: boolean): Promise<GazeGuardStats> {
+  await statsWriteQueue;
+  if (reset) {
+    cachedStats = { ...DEFAULT_STATS };
+    await saveStats(cachedStats);
+    return cachedStats;
+  }
+  cachedStats ??= await loadStats();
+  return cachedStats;
+}
+
 async function handleMessage(message: RuntimeMessage): Promise<unknown> {
-  // Route media analysis, batching, and stats requests from content and popup scripts
+  // Route lifecycle, status, stats, and fallback analysis messages cleanly
   switch (message.type) {
+    case "ensureOffscreen": {
+      await ensureOffscreenDocument(true);
+      return { ok: true };
+    }
+    case "getEngineStatus": {
+      return fetchEngineStatus();
+    }
+    case "recordStatsDelta": {
+      recordStatsDelta(message);
+      return { ok: true };
+    }
     case "analyzeMedia": {
       return forwardAnalysis(message);
     }
@@ -346,23 +387,26 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
       return forwardBatchAnalysis(message);
     }
     case "getStats": {
-      await statsWriteQueue;
-      cachedStats ??= await loadStats();
-      return cachedStats;
+      return handleStatsReadOrReset(false);
     }
     case "resetStats": {
-      await statsWriteQueue;
-      cachedStats = { ...DEFAULT_STATS };
-      await saveStats(cachedStats);
-      return cachedStats;
+      return handleStatsReadOrReset(true);
     }
-    case "pingOffscreen":
-    case "purgePartialCache": {
+    case "pingOffscreen": {
       return undefined;
     }
   }
 }
 
+function isOffscreenEnvelope(message: unknown): boolean {
+  return (
+    typeof message === "object" &&
+    Boolean(message) &&
+    (message as { target?: unknown }).target === "offscreen"
+  );
+}
+
+// Register service-worker lifecycle hooks, menus, badges, and runtime listeners
 export default defineBackground(() => {
   startOffscreen();
 
@@ -403,16 +447,10 @@ export default defineBackground(() => {
     }
     settingsGeneration += 1;
     cachedSettings = undefined;
-    trackTask("purgePartialCache", () =>
-      browser.runtime.sendMessage({
-        target: "offscreen",
-        payload: { type: "purgePartialCache" },
-      }),
-    );
     trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
   });
 
-  // Route content-script analysis and popup stats messages
+  // Ignore direct content->offscreen envelopes synchronously; handle SW lifecycle/stats messages
   browser.runtime.onMessage.addListener(
     (
       message: unknown,
@@ -423,20 +461,19 @@ export default defineBackground(() => {
       if (senderId && senderId !== browser.runtime.id) {
         return false;
       }
-      const payload = message as RuntimeMessage | undefined;
-      if (!payload || typeof payload.type !== "string") {
+      if (isOffscreenEnvelope(message)) {
         return false;
       }
+      const payload = message as RuntimeMessage | undefined;
       if (
-        payload.type !== "analyzeMedia" &&
-        payload.type !== "analyzeBatch" &&
-        payload.type !== "getStats" &&
-        payload.type !== "resetStats"
+        !payload ||
+        typeof payload.type !== "string" ||
+        !HANDLED_MESSAGE_TYPES.has(payload.type)
       ) {
         return false;
       }
 
-      void handleMessage(payload)
+      handleMessage(payload)
         .then((result) => {
           sendResponse(result);
         })

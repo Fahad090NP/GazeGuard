@@ -43,6 +43,7 @@ import type {
 import { isHostnameWhitelisted } from "@/lib/url.ts";
 import {
   isVideoActivelyTracked,
+  resetVideoForRescan,
   trackVideoElement,
 } from "@/lib/videoTracker.ts";
 
@@ -69,6 +70,39 @@ let activeAnalyses = 0;
 let settingsGeneration = 0;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let siteActiveCheck: () => boolean = () => true;
+let activeSettings: GazeGuardSettings | undefined;
+let ensuringOffscreen: Promise<void> | undefined;
+
+// Wake the offscreen document through background once when direct IPC finds it closed
+async function ensureOffscreenAlive(): Promise<void> {
+  ensuringOffscreen ??= (async () => {
+    await browser.runtime.sendMessage({ type: "ensureOffscreen" });
+  })().finally(() => {
+    ensuringOffscreen = undefined;
+  });
+  await ensuringOffscreen;
+}
+
+// Send analysis envelopes directly to offscreen to skip the service-worker IPC hop
+async function sendDirectToOffscreen<T>(
+  payload: AnalyzeMediaRequest | AnalyzeBatchRequest,
+): Promise<T | undefined> {
+  const envelope = {
+    target: "offscreen",
+    payload,
+    ...(activeSettings ? { settings: activeSettings } : {}),
+  };
+  try {
+    const direct = await browser.runtime.sendMessage<unknown, T | undefined>(
+      envelope,
+    );
+    if (direct !== undefined) return direct;
+  } catch (error: unknown) {
+    console.warn("content: direct offscreen IPC missed, ensuring alive", error);
+  }
+  await ensureOffscreenAlive();
+  return browser.runtime.sendMessage<unknown, T | undefined>(envelope);
+}
 
 function isQueuedEntryCurrent(entry: QueuedAnalysis): boolean {
   return (
@@ -137,13 +171,14 @@ function applyBatchResults(
 }
 
 async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
+  const priority = batch.some((entry) => entry.isInViewport())
+    ? "viewport"
+    : "near";
   try {
-    const response = await browser.runtime.sendMessage<
-      AnalyzeBatchRequest,
-      AnalyzeBatchResponse | undefined
-    >({
+    const response = await sendDirectToOffscreen<AnalyzeBatchResponse>({
       type: "analyzeBatch",
       items: batch.map((entry) => entry.request),
+      priority,
     });
     applyBatchResults(batch, response);
   } catch (error) {
@@ -193,9 +228,15 @@ function enqueueElementAnalysis(item: QueuedAnalysis): void {
 async function sendAnalyzeRequest(
   request: AnalyzeMediaRequest,
 ): Promise<AnalyzeMediaResponse> {
-  return browser.runtime.sendMessage<AnalyzeMediaRequest, AnalyzeMediaResponse>(
-    request,
-  );
+  const response = await sendDirectToOffscreen<AnalyzeMediaResponse>(request);
+  if (response) return response;
+  return {
+    ok: false,
+    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    cached: false,
+    latencyMs: 0,
+    error: "No response from offscreen inference document",
+  };
 }
 
 function tryApplyCachedImage(element: HTMLElement): boolean {
@@ -350,6 +391,7 @@ export default defineContentScript({
     const isSiteActive = (): boolean =>
       settings.status === "active" && !siteWhitelisted;
     siteActiveCheck = isSiteActive;
+    activeSettings = settings;
 
     syncBlurStyles(settings, isSiteActive());
 
@@ -387,10 +429,24 @@ export default defineContentScript({
       if (settings.blurVideos) {
         trackVideoElement({
           video,
-          visible,
+          visible: visible && inViewportElements.has(video),
           getSettings: () => settings,
           isSiteActive,
           analyze: sendAnalyzeRequest,
+          onTaintedPoster: (taintedVideo) => {
+            if (
+              settings.blurImages &&
+              taintedVideo.poster &&
+              !isSkippableUrl(taintedVideo.poster)
+            ) {
+              scannedSignatures.delete(taintedVideo);
+              analyzeStaticElement(
+                taintedVideo,
+                settings,
+                makeProbes(taintedVideo),
+              );
+            }
+          },
         });
       }
       if (!visible || !settings.blurImages || isVideoActivelyTracked(video)) {
@@ -428,6 +484,13 @@ export default defineContentScript({
           inViewportElements.add(entry.target);
         } else {
           inViewportElements.delete(entry.target);
+        }
+        if (entry.target instanceof HTMLVideoElement && isSiteActive()) {
+          handleVideoElement(
+            entry.target,
+            entry.isIntersecting,
+            entry.boundingClientRect,
+          );
         }
       }
     });
@@ -550,6 +613,9 @@ export default defineContentScript({
           continue;
         }
         scannedSignatures.delete(element);
+        if (element instanceof HTMLVideoElement) {
+          resetVideoForRescan(element);
+        }
         processElement(element, true);
       }
     };
@@ -594,11 +660,12 @@ export default defineContentScript({
       if (settingsReloadTimer !== undefined) return;
       settingsReloadTimer = setTimeout(() => {
         settingsReloadTimer = undefined;
-        void loadSettings()
+        loadSettings()
           .then((next) => {
             const prev = settings;
             const wasActive = isSiteActive();
             settings = next;
+            activeSettings = next;
             siteWhitelisted = isWhitelistedSite(next.whitelist);
             const nowActive = isSiteActive();
             reevaluateTrackedElements(settings, nowActive);

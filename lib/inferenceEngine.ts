@@ -80,12 +80,6 @@ let engineState: "loading" | "ready" | "error" = "loading";
 let engineBackend: "webgpu" | "wasm" = "wasm";
 let engineError: string | undefined;
 
-// Stage bitmasks supersede legacy partial-key purging; keep export as a safe no-op
-export function purgePartialPredictionKeys(): void {
-  // Intentionally empty: cached entries carry exact stagesRun bitmasks
-  engineError = undefined;
-}
-
 export function getEngineStatus(): EngineStatus {
   return {
     status: engineState,
@@ -439,6 +433,7 @@ function appendRemainingUnclaimed(
   }
 }
 
+// Pair SCRFD face detections with matching YOLOv10n person boxes
 function claimMatchedPersons(
   rawBoxes: readonly NormalizedBox[],
   persons: readonly PersonDetection[],

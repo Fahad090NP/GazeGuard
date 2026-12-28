@@ -132,7 +132,16 @@ export interface AnalyzeBatchResponse {
 export type RuntimeMessage =
   | AnalyzeMediaRequest
   | AnalyzeBatchRequest
+  | { type: "ensureOffscreen" }
+  | { type: "getEngineStatus" }
+  | {
+      type: "recordStatsDelta";
+      scanned: number;
+      blurred: number;
+      cacheHits: number;
+      uncachedCount: number;
+      latencySumMs: number;
+    }
   | { type: "pingOffscreen" }
-  | { type: "purgePartialCache" }
   | { type: "getStats" }
   | { type: "resetStats" };

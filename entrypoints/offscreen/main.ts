@@ -1,10 +1,10 @@
-// Offscreen document entrypoint handling WebGL/WASM inference requests.
+// Offscreen document entrypoint handling WebGPU/WASM inference and buffered stats reporting.
 
 import { analyzeBatchPayload } from "@/lib/batchEngine.ts";
 import { DEFAULT_SETTINGS } from "@/lib/constants.ts";
 import {
   analyzeMediaPayload,
-  purgePartialPredictionKeys,
+  getEngineStatus,
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
 import type {
@@ -21,8 +21,67 @@ interface OffscreenEnvelope {
     | AnalyzeMediaRequest
     | AnalyzeBatchRequest
     | { type: "pingOffscreen" }
-    | { type: "purgePartialCache" };
+    | { type: "getEngineStatus" };
   settings?: GazeGuardSettings;
+}
+
+const STATS_FLUSH_MS = 2500;
+const STATS_FLUSH_COUNT = 20;
+
+let pendingScanned = 0;
+let pendingBlurred = 0;
+let pendingCacheHits = 0;
+let pendingUncached = 0;
+let pendingLatencySum = 0;
+let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
+
+// Flush buffered offscreen inference metrics to the background worker in one IPC message
+function flushStatsDelta(): void {
+  if (statsFlushTimer !== undefined) {
+    clearTimeout(statsFlushTimer);
+    statsFlushTimer = undefined;
+  }
+  if (pendingScanned === 0) return;
+
+  const delta = {
+    type: "recordStatsDelta" as const,
+    scanned: pendingScanned,
+    blurred: pendingBlurred,
+    cacheHits: pendingCacheHits,
+    uncachedCount: pendingUncached,
+    latencySumMs: pendingLatencySum,
+  };
+  pendingScanned = 0;
+  pendingBlurred = 0;
+  pendingCacheHits = 0;
+  pendingUncached = 0;
+  pendingLatencySum = 0;
+
+  browser.runtime.sendMessage(delta).catch((error: unknown) => {
+    console.warn("offscreen: stats delta flush failed", error);
+  });
+}
+
+// Accumulate successful inference outcomes locally so high-rate bursts do not wake the SW per item
+function bufferResponseStats(responses: readonly AnalyzeMediaResponse[]): void {
+  for (const response of responses) {
+    if (!response.ok) continue;
+    pendingScanned += 1;
+    if (response.decision.shouldBlur) pendingBlurred += 1;
+    if (response.cached) {
+      pendingCacheHits += 1;
+    } else {
+      pendingUncached += 1;
+      pendingLatencySum += response.latencyMs;
+    }
+  }
+  if (pendingScanned >= STATS_FLUSH_COUNT) {
+    flushStatsDelta();
+    return;
+  }
+  if (pendingScanned > 0) {
+    statsFlushTimer ??= setTimeout(flushStatsDelta, STATS_FLUSH_MS);
+  }
 }
 
 async function handleAnalyze(
@@ -31,9 +90,13 @@ async function handleAnalyze(
 ): Promise<AnalyzeMediaResponse | AnalyzeBatchResponse> {
   const effective = settings ?? DEFAULT_SETTINGS;
   if (request.type === "analyzeBatch") {
-    return analyzeBatchPayload(request, effective);
+    const response = await analyzeBatchPayload(request, effective);
+    if (response.ok) bufferResponseStats(response.results);
+    return response;
   }
-  return analyzeMediaPayload(request, effective);
+  const response = await analyzeMediaPayload(request, effective);
+  bufferResponseStats([response]);
+  return response;
 }
 
 // Register listener immediately so early messages queue cleanly during warmup
@@ -55,14 +118,13 @@ browser.runtime.onMessage.addListener(
       return false;
     }
 
-    if (envelope.payload.type === "purgePartialCache") {
-      purgePartialPredictionKeys();
-      sendResponse({ ok: true });
+    if (envelope.payload.type === "getEngineStatus") {
+      sendResponse(getEngineStatus());
       return false;
     }
 
     const payload = envelope.payload;
-    void handleAnalyze(payload, envelope.settings)
+    handleAnalyze(payload, envelope.settings)
       .then((result) => {
         sendResponse(result);
       })

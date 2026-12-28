@@ -1,9 +1,10 @@
-// Fast JPEG pixel capture, frame-diff fingerprinting, and media key helpers.
+// Fast JPEG pixel capture, async OffscreenCanvas encoding, frame-diff fingerprinting, and keys.
 
 import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
 
 const FRAME_SIG_SIZE = 16;
 const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
+const VIDEO_JPEG_QUALITY = 0.74;
 
 let sharedCaptureCanvas: HTMLCanvasElement | undefined;
 let sharedCaptureCtx: CanvasRenderingContext2D | undefined;
@@ -59,7 +60,7 @@ export function captureImageDataUrl(
   }
 }
 
-// Capture a video frame as fast JPEG (3-5x faster than WebP on main thread)
+// Capture a video frame synchronously as JPEG (fallback when OffscreenCanvas is unavailable)
 export function captureVideoFrameDataUrl(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
@@ -73,7 +74,51 @@ export function captureVideoFrameDataUrl(
       canvas.height = dims.height;
     }
     ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/jpeg", 0.76);
+    return canvas.toDataURL("image/jpeg", VIDEO_JPEG_QUALITY);
+  } catch {
+    return undefined;
+  }
+}
+
+function readBlobAsDataUrl(blob: Blob): Promise<string | undefined> {
+  const { promise, resolve } = Promise.withResolvers<{ dataUrl?: string }>();
+  const reader = new FileReader();
+  reader.addEventListener("load", () => {
+    resolve(
+      typeof reader.result === "string" ? { dataUrl: reader.result } : {},
+    );
+  });
+  reader.addEventListener("error", () => {
+    resolve({});
+  });
+  reader.readAsDataURL(blob);
+  return promise.then((entry) => entry.dataUrl);
+}
+
+// Encode a video frame off the main thread via OffscreenCanvas.convertToBlob with sync fallback
+export async function captureVideoFrameAsync(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+): Promise<string | undefined> {
+  if (video.videoWidth <= 0 || video.videoHeight <= 0) return undefined;
+  if (
+    typeof OffscreenCanvas === "undefined" ||
+    typeof FileReader === "undefined"
+  ) {
+    return captureVideoFrameDataUrl(video, canvas, ctx);
+  }
+  try {
+    const dims = scaledDimensions(video.videoWidth, video.videoHeight);
+    const offscreen = new OffscreenCanvas(dims.width, dims.height);
+    const offCtx = offscreen.getContext("2d");
+    if (!offCtx) return captureVideoFrameDataUrl(video, canvas, ctx);
+    offCtx.drawImage(video, 0, 0, dims.width, dims.height);
+    const blob = await offscreen.convertToBlob({
+      type: "image/jpeg",
+      quality: VIDEO_JPEG_QUALITY,
+    });
+    return await readBlobAsDataUrl(blob);
   } catch {
     return undefined;
   }
@@ -116,7 +161,7 @@ export function computeFrameDiff(a: Uint8Array, b: Uint8Array): number {
 
 export const FRAME_SIGNATURE_LENGTH = FRAME_SIG_PIXELS;
 
-// Compute a fast deterministic hash across sampled base64 payload bytes
+// Compute a fast deterministic hash across sampled base64 payload bytes using Murmur3 primes
 export function hashMediaData(value: string): string {
   let h1 = 0x81_1c_9d_c5;
   let h2 = 0x01_00_01_93;
@@ -124,15 +169,17 @@ export function hashMediaData(value: string): string {
   for (let i = 0; i < value.length; i += step) {
     const code = value.codePointAt(i) ?? 0;
     h1 = Math.imul(h1 ^ code, 0x01_00_01_93);
-    h2 = Math.imul(h2 ^ (code + i), 0x81_1c_9d_c5);
+    h2 = Math.imul(h2 ^ (code + i), 0x85_eb_ca_6b);
   }
   return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}_${String(value.length)}`;
 }
 
-// Build a deterministic cache key for images and backgrounds
-export function buildMediaKey(src: string, element: HTMLElement): string {
-  if (src && !src.startsWith("blob:")) return src;
-  const tag = element.tagName.toLowerCase();
-  const rect = element.getBoundingClientRect();
-  return `${tag}:${String(Math.round(rect.width))}x${String(Math.round(rect.height))}:${src}`;
+// Build a deterministic cache key stripping HTTP(S) #fragments without forcing layout reads
+export function buildMediaKey(src: string, element: Element): string {
+  if (src.startsWith("http:") || src.startsWith("https:")) {
+    const hashIdx = src.indexOf("#");
+    return hashIdx === -1 ? src : src.slice(0, hashIdx);
+  }
+  if (src) return src;
+  return `${element.tagName.toLowerCase()}:inline`;
 }
