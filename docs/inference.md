@@ -17,7 +17,9 @@ All five models are bundled under `public/models/` and run locally in the offscr
 - **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `640x640` canvas
   with `8px` gutters (and `1x2` vertical stacking for two landscape photos), reading RGBA once and reusing it zero-copy for `SCRFD-500M` and `YOLOv10n`.
 - **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`)
-  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, neutral alpha-cleared canvas), and L2 IndexedDB (`10k` cap, 10-day TTL, startup hydration).
+  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, neutral alpha-cleared canvas, persisted under `dhash:*`), and L2 IndexedDB (`10k` cap, 10-day TTL, 500ms/`pagehide` flush).
+- **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read that runs before ONNX model warmup,
+  avoiding duplicate inference on page reloads and hydration passes.
 - **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
   with latest-frame-wins coalescing per active `videoId`, closing superseded `ImageBitmap`s immediately.
 - **Direct Offscreen Routing**: Content scripts message `offscreen.html` directly (waking via `background.ts` only when closed),

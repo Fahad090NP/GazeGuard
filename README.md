@@ -6,7 +6,8 @@ Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, 
 
 - **Zero-Leak Local AI Pipeline**: Five ONNX models bundled locally under `public/models/` run via `onnxruntime-web` WebGPU with automatic CPU WASM fallback—no external APIs or telemetry.
 - **640x640 Guttered Spatial Atlas**: Packs up to 4 images into one atlas pass with 8px gutters, 1x2 landscape stacking, prominence ranking, and zero-copy RGBA reuse between `SCRFD-500M` and `YOLOv10n`.
-- **Stage-Bitmask Multi-Tier Caching**: Combines an L1 in-memory LRU, L1.5 64-bit perceptual dHash (matching rotated CDN tokens), and L2 persistent IndexedDB cache (`10k` entries, 10-day TTL).
+- **Stage-Bitmask Multi-Tier Caching**: Combines an L1 in-memory LRU, L1.5 persistent 64-bit perceptual dHash (matching rotated CDN tokens across reloads),
+  L2 persistent IndexedDB cache (`10k` entries, 10-day TTL), and microtask bulk pre-probing so already-scanned images never re-run AI inference on page load.
 - **Real-Time Video Engine**: Uses `requestVideoFrameCallback`, adaptive latency pacing, off-main-thread `OffscreenCanvas` JPEG capture,
   single-readback frame-diff skipping, short-loop caching, and DRM poster fallback.
 - **Flexible Privacy Controls**: Full Blur (zero-leak) or Smart Region overlays, three styles (`Blur`, `Dark Blur`, `Solid Cover`),
@@ -39,6 +40,11 @@ Customize browser shortcuts anytime at `chrome://extensions/shortcuts`:
 - `Alt+Shift+B`: Switch between Full Blur and Smart Region
 - `Alt+Shift+W`: Skip or re-enable GazeGuard on the current site
 - `Alt+Click`: Toggle reveal on any blurred image, video, or background (works behind click-shields and inside Shadow DOM)
+
+## Privacy & Docs
+
+- [Privacy Policy](docs/privacy.md): Local-only processing guarantee, on-device storage breakdown, and Chrome Web Store permission justifications.
+- [Inference Design](docs/inference.md): Spatial atlas, stage-bitmask caching, NSFW crop coverage, face geometry, and MV3 runtime constraints.
 
 ## Scripts
 

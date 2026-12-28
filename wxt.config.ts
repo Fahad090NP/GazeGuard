@@ -24,8 +24,9 @@ export default defineConfig({
   }),
   manifest: {
     name: "GazeGuard",
+    short_name: "GazeGuard",
     description:
-      "Fast, privacy-first local AI content and face filter for the web.",
+      "Privacy-first local AI filter that blurs women, faces, and NSFW content in images and videos—100% offline, zero tracking.",
     minimum_chrome_version: "119",
     permissions: ["storage", "offscreen", "contextMenus"],
     host_permissions: ["<all_urls>"],
