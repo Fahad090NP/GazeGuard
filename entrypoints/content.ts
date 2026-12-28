@@ -1,12 +1,14 @@
-// Content script orchestrating viewport-prioritized media scanning and blurring.
+// Content script orchestrating viewport-prioritized media scanning, Shadow DOM, and blurring.
 
 import {
   applyDecision,
   clearBlur,
+  findBlurredTarget,
   injectPreloadBlurCss,
   markElementChecked,
   markPendingBlur,
   reevaluateTrackedElements,
+  registerShadowRoot,
   syncBlurStyles,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
@@ -18,6 +20,7 @@ import {
   isDecorativeUiElement,
   isEligibleDimensions,
   isSkippableUrl,
+  resolveSiteHostnames,
 } from "@/lib/domScanner.ts";
 import { LruCache } from "@/lib/lruCache.ts";
 import {
@@ -26,6 +29,8 @@ import {
   hashMediaData,
 } from "@/lib/mediaProcessor.ts";
 import {
+  type BooleanSettingKey,
+  getBooleanSetting,
   isHostnameWhitelisted,
   loadSettings,
   saveSettings,
@@ -37,18 +42,25 @@ import type {
   AnalyzeMediaResponse,
   GazeGuardSettings,
 } from "@/lib/types.ts";
-import { trackVideoElement } from "@/lib/videoTracker.ts";
+import {
+  isVideoActivelyTracked,
+  trackVideoElement,
+} from "@/lib/videoTracker.ts";
 
-// Track element signatures to avoid re-scanning identical media URLs
+// Track scanned signatures, tainted cross-origin CDNs, and bounded page caches
 const scannedSignatures = new WeakMap<HTMLElement, string>();
-const MAX_CONCURRENT_ANALYSES = 4;
+const MAX_CONCURRENT_ANALYSES = 2;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
 const CAPTURE_CACHE_LIMIT = 96;
 const CAPTURE_CACHE_MAX_URL_LENGTH = 2048;
+const MAX_TAINTED_ORIGINS = 256;
+
 const pageResponseCache = new LruCache<string, AnalyzeMediaResponse>(
   PAGE_RESPONSE_CACHE_LIMIT,
 );
 const capturedPayloadCache = new LruCache<string, string>(CAPTURE_CACHE_LIMIT);
+const taintedOrigins = new Set<string>();
+
 interface QueuedAnalysis {
   element: HTMLElement;
   signature: string;
@@ -133,7 +145,7 @@ function pumpAnalysisQueue(): void {
     flushTimer = undefined;
   }
 
-  // Pipeline up to MAX_CONCURRENT_ANALYSES batches of 10 simultaneously
+  // Pipeline up to MAX_CONCURRENT_ANALYSES batches of 4 simultaneously
   while (activeAnalyses < MAX_CONCURRENT_ANALYSES && analysisQueue.length > 0) {
     const batch = takeVisibleBatch();
     if (batch.length === 0) break;
@@ -146,14 +158,14 @@ function pumpAnalysisQueue(): void {
   }
 }
 
-// Coalesce burst img.onload arrivals over 16ms so images pack into 10-image atlases
+// Coalesce burst arrivals over 12ms so images pack cleanly into 640x640 2x2 atlases
 function enqueueElementAnalysis(item: QueuedAnalysis): void {
   analysisQueue.push(item);
   if (analysisQueue.length >= MAX_BATCH_SIZE) {
     queueMicrotask(pumpAnalysisQueue);
     return;
   }
-  flushTimer ??= setTimeout(pumpAnalysisQueue, 16);
+  flushTimer ??= setTimeout(pumpAnalysisQueue, 12);
 }
 
 async function sendAnalyzeRequest(
@@ -184,50 +196,70 @@ function getElementSize(
   return { width: rect.width, height: rect.height };
 }
 
+function parseUrlOrigin(url: string): string | undefined {
+  if (!url.startsWith("http:") && !url.startsWith("https:")) return undefined;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 interface StaticPayload {
   mediaKind: "image" | "background";
   src: string;
   dataUrl?: string;
 }
 
-// Reuse captured pixels for repeated image URLs such as avatars and gallery cards
-function captureImageDataUrlCached(
+// Skip canvas capture for cross-origin CDNs already known to throw SecurityError
+function captureImageDataUrlSmart(
   element: HTMLImageElement,
   src: string,
 ): string | undefined {
-  const cached = capturedPayloadCache.get(src);
-  if (cached !== undefined) return cached;
+  const origin = parseUrlOrigin(src);
+  if (origin && taintedOrigins.has(origin)) return undefined;
+
+  const canCache = src.length <= CAPTURE_CACHE_MAX_URL_LENGTH;
+  if (canCache) {
+    const cached = capturedPayloadCache.get(src);
+    if (cached !== undefined) return cached;
+  }
+
   const dataUrl = captureImageDataUrl(
     element,
     element.naturalWidth,
     element.naturalHeight,
   );
-  if (dataUrl) capturedPayloadCache.set(src, dataUrl);
-  return dataUrl;
+  if (dataUrl) {
+    if (canCache) capturedPayloadCache.set(src, dataUrl);
+    return dataUrl;
+  }
+
+  if (
+    origin &&
+    origin !== globalThis.location.origin &&
+    taintedOrigins.size < MAX_TAINTED_ORIGINS
+  ) {
+    taintedOrigins.add(origin);
+  }
+  return undefined;
 }
 
 function extractImagePayload(
   element: HTMLImageElement,
 ): StaticPayload | undefined {
-  if (!element.complete) return undefined;
+  const src = element.currentSrc || element.src;
+  if (!src || !element.complete) return undefined;
   if (element.naturalWidth < 16 || element.naturalHeight < 16) {
     return undefined;
   }
-  const src = element.currentSrc || element.src;
   if (isSkippableUrl(src)) return undefined;
 
   // Pass compact inline data URLs directly to skip redundant canvas re-encoding
   if (src.startsWith("data:image/") && src.length <= 24_000) {
     return { mediaKind: "image", src, dataUrl: src };
   }
-  const dataUrl =
-    src.length <= CAPTURE_CACHE_MAX_URL_LENGTH
-      ? captureImageDataUrlCached(element, src)
-      : captureImageDataUrl(
-          element,
-          element.naturalWidth,
-          element.naturalHeight,
-        );
+  const dataUrl = captureImageDataUrlSmart(element, src);
   return { mediaKind: "image", src, ...(dataUrl ? { dataUrl } : {}) };
 }
 
@@ -274,6 +306,15 @@ interface VisibilityProbes {
   isVisible: () => boolean;
 }
 
+// Keep empty-src lazy images unchecked so preload/pending blur protects them once src arrives
+function handleMissingStaticPayload(element: HTMLElement): void {
+  if (!(element instanceof HTMLImageElement)) return;
+  const src = element.currentSrc || element.src;
+  if (src && element.complete) {
+    markElementChecked(element);
+  }
+}
+
 function analyzeStaticElement(
   element: HTMLElement,
   settings: GazeGuardSettings,
@@ -292,9 +333,7 @@ function analyzeStaticElement(
 
   const payload = extractStaticPayload(element, settings);
   if (!payload) {
-    if (element instanceof HTMLImageElement && element.complete) {
-      markElementChecked(element);
-    }
+    handleMissingStaticPayload(element);
     return;
   }
 
@@ -333,7 +372,7 @@ const MUTATION_OPTIONS: MutationObserverInit = {
   attributeFilter: ["src", "srcset", "poster", "style"],
 };
 
-// Reset cached blur state immediately when a virtualized SPA recycles an img node's src
+// Re-arm pending blur immediately when an SPA recycles an img node or populates a lazy data-src
 function invalidateMutatedImage(
   target: HTMLImageElement,
   settings: GazeGuardSettings,
@@ -341,12 +380,47 @@ function invalidateMutatedImage(
 ): void {
   const nextSrc = target.currentSrc || target.src;
   const prevSig = scannedSignatures.get(target);
-  if (!prevSig || prevSig === `image:${nextSrc}`) return;
+  if (!nextSrc || isSkippableUrl(nextSrc)) return;
+  if (prevSig === `image:${nextSrc}`) return;
+
   scannedSignatures.delete(target);
   if (active && settings.blurImages && !tryApplyCachedImage(target)) {
     clearBlur(target);
     delete target.dataset["ggChecked"];
     markPendingBlur(target, settings);
+  }
+}
+
+const RESCAN_BOOLEAN_KEYS: readonly BooleanSettingKey[] = [
+  "blurImages",
+  "blurVideos",
+  "blurBackgrounds",
+  "blurFemaleFaces",
+  "blurMaleFaces",
+  "blurNsfw",
+];
+
+// Detect settings transitions that require re-scanning visible media instead of pure re-evaluation
+function requiresVisibleRescan(
+  prev: GazeGuardSettings,
+  next: GazeGuardSettings,
+  wasActive: boolean,
+  nowActive: boolean,
+): boolean {
+  if (!nowActive) return false;
+  if (!wasActive || (prev.blurMode === "full" && next.blurMode === "region")) {
+    return true;
+  }
+  return RESCAN_BOOLEAN_KEYS.some(
+    (key) => !getBooleanSetting(prev, key) && getBooleanSetting(next, key),
+  );
+}
+
+function getAncestorOriginList(): string[] {
+  try {
+    return [...globalThis.location.ancestorOrigins];
+  } catch {
+    return [];
   }
 }
 
@@ -359,12 +433,24 @@ export default defineContentScript({
     injectPreloadBlurCss();
 
     let settings = await loadSettings();
-    const hostname = globalThis.location.hostname;
-    let siteWhitelisted = isHostnameWhitelisted(hostname, settings.whitelist);
+    const siteHostnames = resolveSiteHostnames(
+      globalThis.location.hostname,
+      document.referrer,
+      getAncestorOriginList(),
+    );
+    const isWhitelistedSite = (list: readonly string[]): boolean =>
+      siteHostnames.some((host) => isHostnameWhitelisted(host, list));
+
+    let siteWhitelisted = isWhitelistedSite(settings.whitelist);
     const isSiteActive = (): boolean =>
       settings.status === "active" && !siteWhitelisted;
 
     syncBlurStyles(settings, isSiteActive());
+
+    const visibleElements = new Set<HTMLElement>();
+    const inViewportElements = new WeakSet<HTMLElement>();
+    const observedElements = new WeakSet<HTMLElement>();
+    const observedShadows = new WeakSet<ShadowRoot>();
 
     const makeProbes = (element: HTMLElement): VisibilityProbes => ({
       isInViewport: () => inViewportElements.has(element),
@@ -385,7 +471,9 @@ export default defineContentScript({
           analyze: sendAnalyzeRequest,
         });
       }
-      if (!visible || !settings.blurImages) return;
+      if (!visible || !settings.blurImages || isVideoActivelyTracked(video)) {
+        return;
+      }
       if (video.poster && !isSkippableUrl(video.poster)) {
         analyzeStaticElement(video, settings, makeProbes(video), cachedRect);
       }
@@ -410,11 +498,6 @@ export default defineContentScript({
       if (!isDirectMedia && !settings.blurBackgrounds) return;
       analyzeStaticElement(element, settings, makeProbes(element), cachedRect);
     };
-
-    const visibleElements = new WeakSet<HTMLElement>();
-    const inViewportElements = new WeakSet<HTMLElement>();
-    const observedElements = new WeakSet<HTMLElement>();
-    const observedShadows = new WeakSet<ShadowRoot>();
 
     const viewportObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
@@ -472,6 +555,7 @@ export default defineContentScript({
       for (const shadow of collectShadowRoots(root)) {
         if (observedShadows.has(shadow)) continue;
         observedShadows.add(shadow);
+        registerShadowRoot(shadow);
         mutationObserver.observe(shadow, MUTATION_OPTIONS);
       }
     };
@@ -494,7 +578,7 @@ export default defineContentScript({
       }
     };
 
-    // Observe added nodes and attribute updates across the page
+    // Observe added nodes and attribute updates across the page and open Shadow DOMs
     const mutationObserver = new MutationObserver((mutations) => {
       for (const mutation of mutations) {
         if (
@@ -512,23 +596,35 @@ export default defineContentScript({
       }
     });
 
-    const startObserving = (): void => {
-      const root = document.documentElement;
-      observeNode(root);
-      mutationObserver.observe(root, MUTATION_OPTIONS);
+    const rescanVisibleElements = (): void => {
+      observeNode(document.documentElement);
+      for (const element of visibleElements) {
+        if (!element.isConnected) {
+          visibleElements.delete(element);
+          continue;
+        }
+        scannedSignatures.delete(element);
+        processElement(element, true);
+      }
     };
 
     // Start observing immediately at document_start as HTML streams in
-    startObserving();
+    observeNode(document.documentElement);
+    mutationObserver.observe(document.documentElement, MUTATION_OPTIONS);
 
-    // Alt+Click toggles manual reveal on a blurred element; Alt+G pauses/resumes protection
-    document.addEventListener("click", (event) => {
-      if (!event.altKey || !(event.target instanceof HTMLElement)) return;
-      if (toggleManualReveal(event.target)) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-    });
+    // Alt+Click toggles manual reveal even inside Shadow DOM or nested card children
+    document.addEventListener(
+      "click",
+      (event) => {
+        if (!event.altKey) return;
+        const target = findBlurredTarget(event);
+        if (target && toggleManualReveal(target)) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      },
+      { capture: true },
+    );
 
     document.addEventListener("keydown", (event) => {
       if (event.altKey && event.key.toLowerCase() === "g") {
@@ -537,7 +633,7 @@ export default defineContentScript({
       }
     });
 
-    // Coalesce slider drags into one settings reload instead of a full re-scan per tick
+    // Coalesce slider drags and trigger clean rescans when newly enabling models or media types
     let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;
     browser.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
@@ -548,12 +644,19 @@ export default defineContentScript({
       settingsReloadTimer = setTimeout(() => {
         settingsReloadTimer = undefined;
         void loadSettings().then((next) => {
-          // Re-apply updated settings to already tracked media without re-running ML
+          const prev = settings;
+          const wasActive = isSiteActive();
           settings = next;
-          siteWhitelisted = isHostnameWhitelisted(hostname, next.whitelist);
-          reevaluateTrackedElements(settings, isSiteActive());
+          siteWhitelisted = isWhitelistedSite(next.whitelist);
+          const nowActive = isSiteActive();
+
+          // Re-apply policy in memory and trigger visible rescan only when new models or media turn on
+          reevaluateTrackedElements(settings, nowActive);
+          if (requiresVisibleRescan(prev, next, wasActive, nowActive)) {
+            rescanVisibleElements();
+          }
         });
-      }, 120);
+      }, 100);
     });
   },
 });

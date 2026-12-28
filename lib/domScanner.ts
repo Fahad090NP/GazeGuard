@@ -1,6 +1,6 @@
-// DOM media discovery, CSS background extraction, and false-positive filtering.
+// DOM media discovery, multi-layer CSS background extraction, and false-positive filtering.
 
-// Non-rendering and inline text tags never host meaningful background media
+// Non-rendering and inline text tags rarely host class-based background media
 const NON_MEDIA_TAGS = new Set([
   "SCRIPT",
   "STYLE",
@@ -52,7 +52,20 @@ const NON_MEDIA_TAGS = new Set([
   "VAR",
 ]);
 
+const CONTAINER_BG_TAGS = new Set([
+  "DIV",
+  "FIGURE",
+  "A",
+  "SECTION",
+  "ARTICLE",
+  "LI",
+  "HEADER",
+  "MAIN",
+  "ASIDE",
+]);
+
 const URL_START_TOKEN = "url(";
+const IMAGE_SET_TOKEN = "image-set(";
 const SVG_DATA_SCHEME = "data:image/svg+xml";
 const ABOUT_SCHEME = "about:";
 const JAVASCRIPT_SCHEME = "javascript:";
@@ -139,32 +152,74 @@ export function isSkippableUrl(url: string): boolean {
   return hasSkippableExtension(url, start);
 }
 
-// Extract the first url(...) value from a computed CSS background-image string
+// Parse one url(...) token starting right after "url(" and return its value + next cursor
+function parseUrlToken(
+  raw: string,
+  start: number,
+): { url: string; nextIndex: number } | undefined {
+  let cursor = start;
+  while (cursor < raw.length && codeAt(raw, cursor) <= 32) cursor += 1;
+  const quote = raw.charAt(cursor);
+  if (quote === '"' || quote === "'") {
+    const closeQuote = raw.indexOf(quote, cursor + 1);
+    if (closeQuote <= cursor + 1) return undefined;
+    return {
+      url: raw.slice(cursor + 1, closeQuote).trim(),
+      nextIndex: closeQuote + 1,
+    };
+  }
+  const closeParen = raw.indexOf(")", cursor);
+  if (closeParen <= cursor) return undefined;
+  return {
+    url: raw.slice(cursor, closeParen).trim(),
+    nextIndex: closeParen + 1,
+  };
+}
+
+// Extract a quoted image URL from CSS image-set("a.jpg" 1x, ...) notation
+function extractImageSetUrl(backgroundImage: string): string | undefined {
+  const lower = backgroundImage.toLowerCase();
+  const setStart = lower.indexOf(IMAGE_SET_TOKEN);
+  if (setStart === -1) return undefined;
+  let cursor = setStart + IMAGE_SET_TOKEN.length;
+
+  while (cursor < backgroundImage.length) {
+    const ch = backgroundImage.charAt(cursor);
+    if (ch === '"' || ch === "'") {
+      const close = backgroundImage.indexOf(ch, cursor + 1);
+      if (close <= cursor + 1) break;
+      const candidate = backgroundImage.slice(cursor + 1, close).trim();
+      if (candidate && !isSkippableUrl(candidate)) return candidate;
+      cursor = close + 1;
+      continue;
+    }
+    if (ch === ")") break;
+    cursor += 1;
+  }
+  return undefined;
+}
+
+// Extract the first non-skippable raster URL from multi-layer background-image or image-set
 export function extractBackgroundUrl(
   backgroundImage: string,
 ): string | undefined {
   if (!backgroundImage || backgroundImage === "none") return undefined;
+  const lower = backgroundImage.toLowerCase();
+  let cursor = 0;
+  let fallback: string | undefined;
 
-  // Computed styles already use lowercase url( so avoid copying the whole value
-  let urlStart = backgroundImage.indexOf(URL_START_TOKEN);
-  if (urlStart === -1) {
-    urlStart = backgroundImage.toLowerCase().indexOf(URL_START_TOKEN);
-  }
-  if (urlStart === -1) return undefined;
-
-  const afterOpen = backgroundImage
-    .slice(urlStart + URL_START_TOKEN.length)
-    .trimStart();
-  const firstChar = afterOpen.charAt(0);
-  if (firstChar === '"' || firstChar === "'") {
-    const closeQuote = afterOpen.indexOf(firstChar, 1);
-    if (closeQuote <= 1) return undefined;
-    return afterOpen.slice(1, closeQuote).trim();
+  while (cursor < lower.length) {
+    const idx = lower.indexOf(URL_START_TOKEN, cursor);
+    if (idx === -1) break;
+    const parsed = parseUrlToken(backgroundImage, idx + URL_START_TOKEN.length);
+    if (!parsed) break;
+    cursor = parsed.nextIndex;
+    if (!parsed.url) continue;
+    if (!isSkippableUrl(parsed.url)) return parsed.url;
+    fallback ??= parsed.url;
   }
 
-  const closeParen = afterOpen.indexOf(")");
-  if (closeParen <= 0) return undefined;
-  return afterOpen.slice(0, closeParen).trim();
+  return extractImageSetUrl(backgroundImage) ?? fallback;
 }
 
 export function isEligibleDimensions(
@@ -198,17 +253,26 @@ function isDirectMediaElement(node: unknown): node is HTMLElement {
   );
 }
 
-// Reject tags and containers that cannot host a meaningful background image without forcing style recalc
+// Detect elements likely to carry a CSS background image without forcing layout or style recalc
 function hasBackgroundCandidate(el: HTMLElement): boolean {
-  if (NON_MEDIA_TAGS.has(el.tagName)) return false;
   if (el.getAttribute("aria-hidden") === "true") return false;
   if (el.style.backgroundImage) {
-    return Boolean(extractBackgroundUrl(el.style.backgroundImage));
+    const url = extractBackgroundUrl(el.style.backgroundImage);
+    return Boolean(url && !isSkippableUrl(url));
   }
-  if (el.getAttribute("role") === "img" || el.dataset["bg"] !== undefined) {
+  if (NON_MEDIA_TAGS.has(el.tagName)) return false;
+  if (
+    el.getAttribute("role") === "img" ||
+    el.dataset["bg"] !== undefined ||
+    el.dataset["background"] !== undefined
+  ) {
     return true;
   }
-  return el.classList.length > 0 && el.childElementCount <= 2;
+  return (
+    CONTAINER_BG_TAGS.has(el.tagName) &&
+    el.classList.length > 0 &&
+    el.childElementCount <= 1
+  );
 }
 
 function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
@@ -226,7 +290,7 @@ function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
   }
 }
 
-// Collect open Shadow DOM roots within a subtree so MutationObserver can track internal updates
+// Collect open Shadow DOM roots within a subtree so MutationObserver and styles track internals
 export function collectShadowRoots(root: ParentNode): ShadowRoot[] {
   const shadows: ShadowRoot[] = [];
   if (root instanceof Element && root.shadowRoot) {
@@ -251,4 +315,31 @@ export function collectMediaElements(root: ParentNode): HTMLElement[] {
   }
   collectFromRoot(root, results);
   return results;
+}
+
+function parseHostnameSafe(rawUrl: string): string {
+  if (!rawUrl) return "";
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return "";
+  }
+}
+
+// Resolve effective site hostnames across top frames and embedded iframes for whitelisting
+export function resolveSiteHostnames(
+  currentHostname: string,
+  referrer: string,
+  ancestorOrigins: readonly string[] = [],
+): string[] {
+  const hosts = new Set<string>();
+  if (currentHostname) hosts.add(currentHostname);
+  const topOrigin = ancestorOrigins.at(-1);
+  if (topOrigin) {
+    const host = parseHostnameSafe(topOrigin);
+    if (host) hosts.add(host);
+  }
+  const refHost = parseHostnameSafe(referrer);
+  if (refHost) hosts.add(refHost);
+  return [...hosts];
 }

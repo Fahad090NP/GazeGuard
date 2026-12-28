@@ -1,4 +1,4 @@
-// Unit tests for DOM media filtering and CSS background URL extraction.
+// Unit tests for DOM media filtering, multi-layer CSS backgrounds, and iframe host resolution.
 
 import { describe, expect, it } from "bun:test";
 
@@ -6,6 +6,7 @@ import {
   extractBackgroundUrl,
   isEligibleDimensions,
   isSkippableUrl,
+  resolveSiteHostnames,
 } from "./domScanner.ts";
 import { hashMediaData } from "./mediaProcessor.ts";
 
@@ -20,6 +21,20 @@ describe("extractBackgroundUrl", () => {
     expect(extractBackgroundUrl("url(https://cdn.test/b.webp)")).toBe(
       "https://cdn.test/b.webp",
     );
+  });
+
+  // Skip SVG layers and extract real raster URLs in multi-layer and image-set backgrounds
+  it("extracts raster URLs from multi-layer backgrounds and image-set()", () => {
+    expect(
+      extractBackgroundUrl(
+        'url("https://cdn.test/mask.svg"), linear-gradient(#000, #fff), url("https://cdn.test/portrait.jpg")',
+      ),
+    ).toBe("https://cdn.test/portrait.jpg");
+    expect(
+      extractBackgroundUrl(
+        'image-set("https://cdn.test/hero.jpg" 1x, "https://cdn.test/hero@2x.jpg" 2x)',
+      ),
+    ).toBe("https://cdn.test/hero.jpg");
   });
 
   // Ensure gradients and none values do not produce false URLs
@@ -58,10 +73,21 @@ describe("isEligibleDimensions", () => {
   });
 });
 
-// Ensure identical canvas WebP header prefixes hash to distinct keys when body differs
+// Verify embedded iframes inherit top-level hostnames for consistent site whitelisting
+describe("resolveSiteHostnames", () => {
+  it("collects current, ancestor-origin, and referrer hostnames cleanly", () => {
+    expect(
+      resolveSiteHostnames("player.vimeo.com", "https://www.example.com/post", [
+        "https://www.example.com",
+      ]),
+    ).toEqual(["player.vimeo.com", "www.example.com"]);
+  });
+});
+
+// Ensure identical canvas payloads hash to distinct keys when body differs
 describe("hashMediaData", () => {
   it("distinguishes payloads that share an identical 128-character prefix", () => {
-    const sharedPrefix = `data:image/webp;base64,${"A".repeat(128)}`;
+    const sharedPrefix = `data:image/jpeg;base64,${"A".repeat(128)}`;
     const a = `${sharedPrefix}${"B".repeat(512)}`;
     const b = `${sharedPrefix}${"C".repeat(512)}`;
     expect(hashMediaData(a)).not.toBe(hashMediaData(b));
