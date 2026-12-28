@@ -125,33 +125,47 @@ export function mapBoxToCell(
   const cx = (box.x + box.width / 2) * atlasSize;
   const cy = (box.y + box.height / 2) * atlasSize;
 
+  let chosen: AtlasCell | undefined;
+  let nearest: AtlasCell | undefined;
+  let nearestDist = ATLAS_GUTTER_PX * ATLAS_GUTTER_PX;
   for (const cell of cells) {
-    const inside =
+    if (
       cx >= cell.dx &&
       cx <= cell.dx + cell.dw &&
       cy >= cell.dy &&
-      cy <= cell.dy + cell.dh;
-    if (!inside) continue;
+      cy <= cell.dy + cell.dh
+    ) {
+      chosen = cell;
+      break;
+    }
 
-    const x = clamp01((box.x * atlasSize - cell.dx) / cell.dw);
-    const y = clamp01((box.y * atlasSize - cell.dy) / cell.dh);
-    const right = clamp01(
-      ((box.x + box.width) * atlasSize - cell.dx) / cell.dw,
-    );
-    const bottom = clamp01(
-      ((box.y + box.height) * atlasSize - cell.dy) / cell.dh,
-    );
-    return {
-      cellIndex: cell.index,
-      localBox: {
-        x,
-        y,
-        width: Math.max(0.02, right - x),
-        height: Math.max(0.02, bottom - y),
-      },
-    };
+    // Rescue detections whose center falls inside a narrow cell gutter
+    const nearX = Math.min(Math.max(cx, cell.dx), cell.dx + cell.dw);
+    const nearY = Math.min(Math.max(cy, cell.dy), cell.dy + cell.dh);
+    const dist = (cx - nearX) ** 2 + (cy - nearY) ** 2;
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearest = cell;
+    }
   }
-  return undefined;
+  const cell = chosen ?? nearest;
+  if (!cell) return undefined;
+
+  const x = clamp01((box.x * atlasSize - cell.dx) / cell.dw);
+  const y = clamp01((box.y * atlasSize - cell.dy) / cell.dh);
+  const right = clamp01(((box.x + box.width) * atlasSize - cell.dx) / cell.dw);
+  const bottom = clamp01(
+    ((box.y + box.height) * atlasSize - cell.dy) / cell.dh,
+  );
+  return {
+    cellIndex: cell.index,
+    localBox: {
+      x,
+      y,
+      width: Math.max(0.02, right - x),
+      height: Math.max(0.02, bottom - y),
+    },
+  };
 }
 
 function prominenceScore(confidence: number, box: NormalizedBox): number {
