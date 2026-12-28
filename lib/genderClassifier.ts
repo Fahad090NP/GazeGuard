@@ -25,15 +25,13 @@ let ortEnvConfigured = false;
 function stripWindowsWebGpuPowerPreference(): void {
   if (typeof navigator === "undefined" || !("gpu" in navigator)) return;
   if (!navigator.userAgent.includes("Windows")) return;
-  const gpu = (
-    navigator as Navigator & {
-      gpu?: {
+  const gpu = Reflect.get(navigator, "gpu") as
+    | {
         requestAdapter?: (
           options?: Record<string, unknown>,
         ) => Promise<unknown>;
-      };
-    }
-  ).gpu;
+      }
+    | undefined;
   if (!gpu || typeof gpu.requestAdapter !== "function") return;
   const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
   Object.defineProperty(gpu, "requestAdapter", {

@@ -54,6 +54,8 @@ export default defineConfig(
       security.configs.recommended,
     ]),
     languageOptions: {
+      ecmaVersion: 2026,
+      sourceType: "module",
       parserOptions: {
         projectService: true,
         tsconfigRootDir: import.meta.dirname,

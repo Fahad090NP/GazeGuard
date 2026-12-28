@@ -391,27 +391,18 @@ function createFlightEntry(
   slotIdx: number,
   cacheable: boolean,
 ): PendingUniqueItem {
-  let callbacks:
-    | { resolve: (raw: RawPrediction) => void; reject: (err: unknown) => void }
-    | undefined;
-  const flightPromise = new Promise<RawPrediction>((resolve, reject) => {
-    callbacks = { resolve, reject };
-  });
+  const flight = Promise.withResolvers<RawPrediction>();
 
   // Surface unawaited in-flight failures without triggering unhandledRejection
-  flightPromise.catch((error: unknown) => {
+  flight.promise.catch((error: unknown) => {
     console.warn("batchEngine: in-flight inference failed", error);
   });
-  if (cacheable) inFlightRequests.set(item.key, flightPromise);
+  if (cacheable) inFlightRequests.set(item.key, flight.promise);
   return {
     item,
     slotIndices: [slotIdx],
-    resolveFlight: (raw) => {
-      callbacks?.resolve(raw);
-    },
-    rejectFlight: (reason) => {
-      callbacks?.reject(reason);
-    },
+    resolveFlight: flight.resolve,
+    rejectFlight: flight.reject,
   };
 }
 

@@ -545,17 +545,15 @@ export async function withInferenceTimeout<T>(
   task: Promise<T>,
   onTimeout?: () => void,
 ): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      onTimeout?.();
-      reject(new Error("Inference timed out"));
-    }, INFERENCE_TIMEOUT_MS);
-  });
+  const timeout = Promise.withResolvers<never>();
+  const timer = setTimeout(() => {
+    onTimeout?.();
+    timeout.reject(new Error("Inference timed out"));
+  }, INFERENCE_TIMEOUT_MS);
   try {
-    return await Promise.race([task, timeout]);
+    return await Promise.race([task, timeout.promise]);
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
