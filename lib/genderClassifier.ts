@@ -1,66 +1,19 @@
-// ONNX InsightFace gender and age classifier replacing biased FaceRes predictions.
+// ONNX InsightFace gender and age classifier with shared WebGPU/WASM session management.
 
 import * as ort from "onnxruntime-web/webgpu";
 
 const GENDER_INPUT_SIZE = 96;
-const CROP_SCALE = 1.25;
+
+// Match InsightFace attribute.py 1.5x face scale so forehead, hair, and hijab remain visible
+const CROP_SCALE = 1.5;
 const GENDER_PLANE = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
 const singleChwBuffer = new Float32Array(3 * GENDER_PLANE);
 const batchChwBuffers = new Map<number, Float32Array>();
 
-// Solve 2D similarity transform mapping 5 detected keypoints onto a target landmark template
-export function estimateSimilarityTransform(
-  src: readonly (readonly [number, number])[],
-  template: readonly (readonly [number, number])[],
-): { a: number; b: number; tx: number; ty: number } {
-  let sx = 0;
-  let sy = 0;
-  let dx = 0;
-  let dy = 0;
-  const count = src.length;
-
-  for (let i = 0; i < count; i += 1) {
-    const sPt = src.at(i);
-    const dPt = template.at(i);
-    if (!sPt || !dPt) continue;
-    sx += sPt[0];
-    sy += sPt[1];
-    dx += dPt[0];
-    dy += dPt[1];
-  }
-  sx /= count;
-  sy /= count;
-  dx /= count;
-  dy /= count;
-
-  let numA = 0;
-  let numB = 0;
-  let den = 0;
-
-  for (let i = 0; i < count; i += 1) {
-    const sPt = src.at(i);
-    const dPt = template.at(i);
-    if (!sPt || !dPt) continue;
-    const xs = sPt[0] - sx;
-    const ys = sPt[1] - sy;
-    const xd = dPt[0] - dx;
-    const yd = dPt[1] - dy;
-    numA += xs * xd + ys * yd;
-    numB += xs * yd - ys * xd;
-    den += xs * xs + ys * ys;
-  }
-
-  const safeDen = Math.max(den, 1e-6);
-  const a = numA / safeDen;
-  const b = numB / safeDen;
-  const tx = dx - (a * sx - b * sy);
-  const ty = dy - (b * sx + a * sy);
-  return { a, b, tx, ty };
-}
-
-interface GenderPrediction {
+export interface GenderPrediction {
   gender: "male" | "female";
   genderScore: number;
+  probFemale: number;
   age: number;
 }
 
@@ -179,15 +132,13 @@ export function runOrtSession(
 }
 
 // Initialize ONNX Runtime session for InsightFace genderage model
-async function createGenderSession(): Promise<ort.InferenceSession> {
-  return createOrtSession("/models/genderage.onnx");
-}
-
 export function getGenderSession(): Promise<ort.InferenceSession> {
-  sessionPromise ??= createGenderSession().catch((error: unknown) => {
-    sessionPromise = undefined;
-    throw error;
-  });
+  sessionPromise ??= createOrtSession("/models/genderage.onnx").catch(
+    (error: unknown) => {
+      sessionPromise = undefined;
+      throw error;
+    },
+  );
   return sessionPromise;
 }
 
@@ -210,13 +161,13 @@ function computeEyeRollAngle(
   return Math.atan2(rightEye[1] - leftEye[1], rightEye[0] - leftEye[0]);
 }
 
-// Render a 1.25x face crop (de-rotated via eye landmarks when tilted) into an NCHW float buffer
+// Render a 1.5x centered face crop (de-rotated via eye landmarks when tilted) into NCHW floats
 function renderFaceToChw(input: FaceRenderInput): void {
   const { ctx, source, box, keypoints, flipX, target, baseOffset } = input;
   const [bx, by, bw, bh] = box;
   const side = Math.max(bw, bh) * CROP_SCALE;
   const cx = bx + bw / 2;
-  const cy = by + bh * 0.55;
+  const cy = by + bh * 0.5;
   const angle = computeEyeRollAngle(keypoints);
 
   ctx.save();
@@ -280,12 +231,12 @@ function decodeGenderAgeRaw(logits: Float32Array): {
 function toGenderPrediction(probFemale: number, age: number): GenderPrediction {
   const gender: "male" | "female" = probFemale >= 0.5 ? "female" : "male";
   const genderScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
-  return { gender, genderScore, age };
+  return { gender, genderScore, probFemale, age };
 }
 
 interface SinglePassInput {
   session: ort.InferenceSession;
-  sourceCanvas: HTMLCanvasElement;
+  source: HTMLCanvasElement | ImageBitmap;
   box: readonly [number, number, number, number];
   keypoints?: readonly (readonly [number, number])[];
   flipX: boolean;
@@ -297,7 +248,7 @@ async function runSingleGenderPass(
   const inputName = input.session.inputNames[0] ?? "data";
   renderFaceToChw({
     ctx: getCropSurface(),
-    source: input.sourceCanvas,
+    source: input.source,
     box: input.box,
     ...(input.keypoints ? { keypoints: input.keypoints } : {}),
     flipX: input.flipX,
@@ -310,32 +261,32 @@ async function runSingleGenderPass(
     GENDER_INPUT_SIZE,
     GENDER_INPUT_SIZE,
   ]);
+  let outputTensor: ort.Tensor | undefined;
 
   try {
     // Execute gender-age inference and dispose temporary input/output tensors
     const outputs = await runOrtSession(input.session, {
       [inputName]: inputTensor,
     });
-    const outputTensor = Object.values(outputs)[0];
+    outputTensor = Object.values(outputs)[0];
     const logits = outputTensor?.data as Float32Array | undefined;
-    const raw = decodeGenderAgeRaw(logits ?? new Float32Array(3));
-    outputTensor?.dispose();
-    return raw;
+    return decodeGenderAgeRaw(logits ?? new Float32Array(3));
   } finally {
+    outputTensor?.dispose();
     inputTensor.dispose();
   }
 }
 
 // Classify gender and age with horizontal-flip TTA on borderline predictions
 export async function classifyFaceGenderAge(
-  sourceCanvas: HTMLCanvasElement,
+  source: HTMLCanvasElement | ImageBitmap,
   box: readonly [number, number, number, number],
   keypoints?: readonly (readonly [number, number])[],
 ): Promise<GenderPrediction> {
   const session = await getGenderSession();
   const primary = await runSingleGenderPass({
     session,
-    sourceCanvas,
+    source,
     box,
     ...(keypoints ? { keypoints } : {}),
     flipX: false,
@@ -347,7 +298,7 @@ export async function classifyFaceGenderAge(
 
   const flipped = await runSingleGenderPass({
     session,
-    sourceCanvas,
+    source,
     box,
     ...(keypoints ? { keypoints } : {}),
     flipX: true,
@@ -373,18 +324,21 @@ function getBatchBuffer(bucket: number): Float32Array {
   return created;
 }
 
+function resolveGenderBucket(count: number, useWebGpu: boolean): number {
+  if (!useWebGpu) return count;
+  return [4, 8, 16, 32].find((size) => size >= count) ?? count;
+}
+
 // Classify a batch of face crops in one ONNX call using bucketed sizes on WebGPU
 export async function classifyFaceBatchGenderAge(
   items: readonly BatchGenderItem[],
 ): Promise<GenderPrediction[]> {
   if (items.length === 0) return [];
   const session = await getGenderSession();
-  const useWebGpu = await hasWebGpu();
-  const bucket = useWebGpu
-    ? ([4, 8, 16, 32].find((size) => size >= items.length) ?? items.length)
-    : items.length;
+  const bucket = resolveGenderBucket(items.length, await hasWebGpu());
   const batchChw = getBatchBuffer(bucket);
   const ctx = getCropSurface();
+  const stride = 3 * GENDER_PLANE;
 
   for (const [idx, item] of items.entries()) {
     renderFaceToChw({
@@ -393,8 +347,11 @@ export async function classifyFaceBatchGenderAge(
       box: item.box,
       ...(item.keypoints ? { keypoints: item.keypoints } : {}),
       target: batchChw,
-      baseOffset: idx * 3 * GENDER_PLANE,
+      baseOffset: idx * stride,
     });
+  }
+  if (bucket > items.length) {
+    batchChw.fill(0, items.length * stride);
   }
 
   const inputName = session.inputNames[0] ?? "data";
@@ -404,21 +361,21 @@ export async function classifyFaceBatchGenderAge(
     GENDER_INPUT_SIZE,
     GENDER_INPUT_SIZE,
   ]);
+  let outputTensor: ort.Tensor | undefined;
 
   try {
     // Execute batched gender-age inference and slice out padded slots
     const outputs = await runOrtSession(session, { [inputName]: inputTensor });
-    const outputTensor = Object.values(outputs)[0];
+    outputTensor = Object.values(outputs)[0];
     const logits =
       (outputTensor?.data as Float32Array | undefined) ??
       new Float32Array(bucket * 3);
-    const results = items.map((_, idx) => {
+    return items.map((_, idx) => {
       const raw = decodeGenderAgeRaw(logits.subarray(idx * 3, idx * 3 + 3));
       return toGenderPrediction(raw.probFemale, raw.age);
     });
-    outputTensor?.dispose();
-    return results;
   } finally {
+    outputTensor?.dispose();
     inputTensor.dispose();
   }
 }

@@ -1,4 +1,4 @@
-// Smoke tests verifying all bundled ONNX models load and output expected tensor shapes.
+// Smoke tests verifying all five bundled ONNX models load, run, and output expected shapes.
 
 import { describe, expect, it } from "bun:test";
 import path from "node:path";
@@ -6,51 +6,74 @@ import * as ort from "onnxruntime-web";
 
 const MODELS_DIR = path.resolve(import.meta.dirname, "..", "public", "models");
 
+interface ModelCheck {
+  file: string;
+  inputShape: readonly number[];
+  fillValue: number;
+  expectedOutDims: readonly number[];
+}
+
+// Run one ONNX model with a synthetic tensor, assert output dims, and dispose all tensors
+async function verifyModelShape(check: ModelCheck): Promise<number> {
+  const session = await ort.InferenceSession.create(
+    path.join(MODELS_DIR, check.file),
+  );
+  const total = check.inputShape.reduce((acc, dim) => acc * dim, 1);
+  const inputTensor = new ort.Tensor(
+    "float32",
+    new Float32Array(total).fill(check.fillValue),
+    check.inputShape,
+  );
+  const inputName = session.inputNames[0] ?? "input";
+
+  try {
+    const outputs = await session.run({ [inputName]: inputTensor });
+    const firstOut = Object.values(outputs)[0];
+    expect(firstOut?.dims).toEqual(check.expectedOutDims);
+    for (const tensor of Object.values(outputs)) {
+      tensor.dispose();
+    }
+    return session.outputNames.length;
+  } finally {
+    inputTensor.dispose();
+  }
+}
+
 describe("bundled ONNX model inference smoke", () => {
-  it("runs MobileNetV4 NSFW, YOLOv10n, and ResNet-50 head gender cleanly", async () => {
-    const nsfw = await ort.InferenceSession.create(
-      path.join(MODELS_DIR, "nsfw_mobilenetv4.onnx"),
-    );
-    const nsfwOut = await nsfw.run({
-      [nsfw.inputNames[0] ?? "input"]: new ort.Tensor(
-        "float32",
-        new Float32Array(3 * 224 * 224),
-        [3, 224, 224],
-      ),
+  it("runs NSFW MobileNetV4, SCRFD, GenderAge, Head MobileNetV4, and YOLOv10n cleanly", async () => {
+    // Verify single-image NSFW [3,224,224] -> [1,5] and SCRFD 640x640 -> 9 outputs
+    await verifyModelShape({
+      file: "nsfw_mobilenetv4.onnx",
+      inputShape: [3, 224, 224],
+      fillValue: 0.5,
+      expectedOutDims: [1, 5],
     });
-    const nsfwTensor = Reflect.get(nsfwOut, nsfw.outputNames[0] ?? "output") as
-      ort.Tensor | undefined;
-    expect(nsfwTensor?.dims).toEqual([1, 5]);
+    const scrfdOutputs = await verifyModelShape({
+      file: "det_500m.onnx",
+      inputShape: [1, 3, 640, 640],
+      fillValue: 0,
+      expectedOutDims: [12_800, 1],
+    });
+    expect(scrfdOutputs).toBe(9);
 
-    // Verify NMS-free YOLOv10n [1, 300, 6] output shape
-    const yolo = await ort.InferenceSession.create(
-      path.join(MODELS_DIR, "yolov10n.onnx"),
-    );
-    const yoloOut = await yolo.run({
-      [yolo.inputNames[0] ?? "images"]: new ort.Tensor(
-        "float32",
-        new Float32Array(3 * 640 * 640),
-        [1, 3, 640, 640],
-      ),
+    // Verify batched genderage [2,3,96,96], batched head MobileNetV4 [2,3,224,224], and YOLOv10n
+    await verifyModelShape({
+      file: "genderage.onnx",
+      inputShape: [2, 3, 96, 96],
+      fillValue: 128,
+      expectedOutDims: [2, 3],
     });
-    const yoloTensor = Reflect.get(
-      yoloOut,
-      yolo.outputNames[0] ?? "output0",
-    ) as ort.Tensor | undefined;
-    expect(yoloTensor?.dims).toEqual([1, 300, 6]);
-
-    const head = await ort.InferenceSession.create(
-      path.join(MODELS_DIR, "gender_head.onnx"),
-    );
-    const headOut = await head.run({
-      [head.inputNames[0] ?? "pixel_values"]: new ort.Tensor(
-        "float32",
-        new Float32Array(3 * 224 * 224),
-        [1, 3, 224, 224],
-      ),
+    await verifyModelShape({
+      file: "gender_head.onnx",
+      inputShape: [2, 3, 224, 224],
+      fillValue: 0,
+      expectedOutDims: [2, 2],
     });
-    const headTensor = Reflect.get(headOut, head.outputNames[0] ?? "logits") as
-      ort.Tensor | undefined;
-    expect(headTensor?.dims).toEqual([1, 2]);
-  }, 20_000);
+    await verifyModelShape({
+      file: "yolov10n.onnx",
+      inputShape: [1, 3, 640, 640],
+      fillValue: 0,
+      expectedOutDims: [1, 300, 6],
+    });
+  }, 30_000);
 });
