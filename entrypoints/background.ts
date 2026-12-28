@@ -33,6 +33,13 @@ let settingsGeneration = 0;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
 let statsWriteQueue: Promise<void> = Promise.resolve();
 
+// Report fire-and-forget background task failures without dropping diagnostics
+function trackTask(label: string, task: () => Promise<unknown>): void {
+  task().catch((error: unknown) => {
+    console.warn(`background: ${label} failed`, error);
+  });
+}
+
 async function hasOffscreenDocument(): Promise<boolean> {
   const contexts = await browser.runtime.getContexts({
     contextTypes: ["OFFSCREEN_DOCUMENT"],
@@ -140,8 +147,9 @@ function startOffscreen(): void {
 function scheduleStatsFlush(): void {
   statsFlushTimer ??= setTimeout(() => {
     statsFlushTimer = undefined;
-    if (cachedStats) {
-      void saveStats(cachedStats);
+    const stats = cachedStats;
+    if (stats) {
+      trackTask("saveStats", () => saveStats(stats));
     }
   }, 1500);
 }
@@ -287,23 +295,25 @@ async function refreshActiveTabBadges(): Promise<void> {
 }
 
 function registerContextMenus(): void {
-  void browser.contextMenus.removeAll().then(() => {
-    browser.contextMenus.create({
-      id: MENU_TOGGLE_SITE,
-      title: "Toggle GazeGuard on this site",
-      contexts: ["page", "image", "video"],
-    });
-    browser.contextMenus.create({
-      id: MENU_TOGGLE_MODE,
-      title: "Switch Blur Mode (Full / Region)",
-      contexts: ["page", "image", "video"],
-    });
-    browser.contextMenus.create({
-      id: MENU_TOGGLE_PAUSE,
-      title: "Pause / Resume GazeGuard",
-      contexts: ["page", "image", "video"],
-    });
-  });
+  trackTask("registerContextMenus", () =>
+    browser.contextMenus.removeAll().then(() => {
+      browser.contextMenus.create({
+        id: MENU_TOGGLE_SITE,
+        title: "Toggle GazeGuard on this site",
+        contexts: ["page", "image", "video"],
+      });
+      browser.contextMenus.create({
+        id: MENU_TOGGLE_MODE,
+        title: "Switch Blur Mode (Full / Region)",
+        contexts: ["page", "image", "video"],
+      });
+      browser.contextMenus.create({
+        id: MENU_TOGGLE_PAUSE,
+        title: "Pause / Resume GazeGuard",
+        contexts: ["page", "image", "video"],
+      });
+    }),
+  );
 }
 
 async function handleContextMenuClick(
@@ -364,28 +374,32 @@ export default defineBackground(() => {
 
   browser.runtime.onInstalled.addListener(() => {
     registerContextMenus();
-    void refreshActiveTabBadges();
+    trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
     startOffscreen();
   });
 
   browser.runtime.onStartup.addListener(() => {
     registerContextMenus();
-    void refreshActiveTabBadges();
+    trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
     startOffscreen();
   });
 
   // Handle context menu actions for pausing, switching blur mode, or whitelisting the active site
   browser.contextMenus.onClicked.addListener((info, tab) => {
-    void handleContextMenuClick(info.menuItemId, tab?.id, tab?.url);
+    trackTask("handleContextMenuClick", () =>
+      handleContextMenuClick(info.menuItemId, tab?.id, tab?.url),
+    );
   });
 
   browser.tabs.onActivated.addListener(({ tabId }) => {
-    void updateActionBadge(tabId);
+    trackTask("updateActionBadge", () => updateActionBadge(tabId));
   });
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.url || changeInfo.status === "loading") {
-      void updateActionBadge(tabId, changeInfo.url ?? tab.url);
+      trackTask("updateActionBadge", () =>
+        updateActionBadge(tabId, changeInfo.url ?? tab.url),
+      );
     }
   });
 
@@ -395,16 +409,13 @@ export default defineBackground(() => {
     }
     settingsGeneration += 1;
     cachedSettings = undefined;
-    void browser.runtime
-      .sendMessage({
+    trackTask("purgePartialCache", () =>
+      browser.runtime.sendMessage({
         target: "offscreen",
         payload: { type: "purgePartialCache" },
-      })
-      .catch((error: unknown) => {
-        console.warn("background: purgePartialCache failed", error);
-        return false;
-      });
-    void refreshActiveTabBadges();
+      }),
+    );
+    trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
   });
 
   // Route content-script analysis and popup stats messages
@@ -443,7 +454,7 @@ export default defineBackground(() => {
           });
         });
 
-      return true;
+      return true; // Keep the MV3 message channel open until sendResponse runs
     },
   );
 });

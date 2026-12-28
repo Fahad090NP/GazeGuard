@@ -205,7 +205,9 @@ function scheduleTick(state: VideoState, delayMs: number): void {
   state.timer = setTimeout(
     () => {
       state.timer = undefined;
-      void processTick(state);
+      processTick(state).catch((error: unknown) => {
+        console.warn("videoTracker: tick failed", error);
+      });
     },
     Math.max(0, delayMs),
   );

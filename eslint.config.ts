@@ -83,6 +83,10 @@ export default defineConfig(
         { allowExpressions: true },
       ],
       "@typescript-eslint/explicit-member-accessibility": "error",
+      "@typescript-eslint/no-floating-promises": [
+        "error",
+        { ignoreVoid: false },
+      ],
       "@typescript-eslint/no-empty-function": "error",
       "@typescript-eslint/no-explicit-any": "error",
       "@typescript-eslint/no-non-null-assertion": "error",

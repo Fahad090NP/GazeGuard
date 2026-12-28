@@ -172,10 +172,14 @@ function pumpAnalysisQueue(): void {
     if (batch.length === 0) break;
 
     activeAnalyses += 1;
-    void processQueuedBatch(batch).finally(() => {
-      activeAnalyses -= 1;
-      pumpAnalysisQueue();
-    });
+    processQueuedBatch(batch)
+      .finally(() => {
+        activeAnalyses -= 1;
+        pumpAnalysisQueue();
+      })
+      .catch((error: unknown) => {
+        console.warn("content: batch analysis failed", error);
+      });
   }
 }
 
@@ -574,7 +578,11 @@ export default defineContentScript({
     document.addEventListener("keydown", (event) => {
       if (event.altKey && event.key.toLowerCase() === "g") {
         const nextStatus = settings.status === "paused" ? "active" : "paused";
-        void saveSettings({ ...settings, status: nextStatus });
+        saveSettings({ ...settings, status: nextStatus }).catch(
+          (error: unknown) => {
+            console.warn("content: saveSettings failed", error);
+          },
+        );
       }
     });
 
@@ -589,19 +597,23 @@ export default defineContentScript({
       if (settingsReloadTimer !== undefined) return;
       settingsReloadTimer = setTimeout(() => {
         settingsReloadTimer = undefined;
-        void loadSettings().then((next) => {
-          const prev = settings;
-          const wasActive = isSiteActive();
-          settings = next;
-          siteWhitelisted = isWhitelistedSite(next.whitelist);
-          const nowActive = isSiteActive();
-          reevaluateTrackedElements(settings, nowActive);
+        void loadSettings()
+          .then((next) => {
+            const prev = settings;
+            const wasActive = isSiteActive();
+            settings = next;
+            siteWhitelisted = isWhitelistedSite(next.whitelist);
+            const nowActive = isSiteActive();
+            reevaluateTrackedElements(settings, nowActive);
 
-          // Trigger a visible rescan whenever newly enabled stages or thresholds invalidate cached results
-          if (requiresVisibleRescan(prev, next, wasActive, nowActive)) {
-            rescanVisibleElements();
-          }
-        });
+            // Trigger a visible rescan whenever newly enabled stages or thresholds invalidate cached results
+            if (requiresVisibleRescan(prev, next, wasActive, nowActive)) {
+              rescanVisibleElements();
+            }
+          })
+          .catch((error: unknown) => {
+            console.warn("content: loadSettings failed", error);
+          });
       }, 100);
     });
   },

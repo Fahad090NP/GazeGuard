@@ -27,6 +27,13 @@ import {
   WhitelistCard,
 } from "./components.tsx";
 
+// Surface popup promise failures instead of dropping them silently
+const logFailure =
+  (label: string) =>
+  (error: unknown): void => {
+    console.warn(`popup: ${label} failed`, error);
+  };
+
 async function fetchActiveHostname(): Promise<string> {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   const url = tabs[0]?.url;
@@ -57,8 +64,10 @@ function App(): ReactElement {
   );
 
   useEffect(() => {
-    void loadSettings().then(setSettings);
-    void fetchActiveHostname().then(setHostname);
+    loadSettings().then(setSettings).catch(logFailure("loadSettings"));
+    fetchActiveHostname()
+      .then(setHostname)
+      .catch(logFailure("fetchActiveHostname"));
 
     const refreshStats = (): void => {
       void browser.runtime
@@ -66,10 +75,7 @@ function App(): ReactElement {
         .then((res) => {
           if (isValidStats(res)) setStats(res);
         })
-        .catch((error: unknown) => {
-          console.warn("popup: getStats failed", error);
-          return false;
-        });
+        .catch(logFailure("getStats"));
     };
 
     const handleStorageChange = (
@@ -77,7 +83,7 @@ function App(): ReactElement {
       areaName: string,
     ): void => {
       if (areaName === "sync" && Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
-        void loadSettings().then(setSettings);
+        loadSettings().then(setSettings).catch(logFailure("loadSettings"));
       }
     };
 
@@ -98,7 +104,7 @@ function App(): ReactElement {
       saveTimerRef.current = undefined;
     }
     setSettings(next);
-    void saveSettings(next);
+    saveSettings(next).catch(logFailure("saveSettings"));
   };
 
   // Debounce continuous slider drags to prevent excessive sync storage writes
@@ -109,7 +115,7 @@ function App(): ReactElement {
     }
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = undefined;
-      void saveSettings(next);
+      saveSettings(next).catch(logFailure("saveSettings"));
     }, 100);
   };
 
@@ -211,10 +217,7 @@ function App(): ReactElement {
               .then((res) => {
                 if (isValidStats(res)) setStats(res);
               })
-              .catch((error: unknown) => {
-                console.warn("popup: resetStats failed", error);
-                return false;
-              });
+              .catch(logFailure("resetStats"));
           }}
         >
           Reset Stats
