@@ -64,22 +64,51 @@ describe("Spatial Atlas layout and coordinate mapping", () => {
   });
 });
 
-// Verify multi-crop NSFW covers 100% of 16:9 and 9:16 frames without outer-third blindspots
+// Verify multi-crop NSFW covers 100% of wide, tall, and ultrawide frames
 describe("computeNsfwCropWindows", () => {
-  it("uses 1 crop for near-square media and 2 overlapping crops for wide/tall frames", () => {
+  it("uses 1 crop for near-square media and 2 overlapping crops for 16:9 / 9:16 frames", () => {
     expect(computeNsfwCropWindows(500, 450)).toHaveLength(1);
 
     const wide = computeNsfwCropWindows(1280, 720);
     expect(wide).toEqual([
-      { sx: 0, sy: 0, side: 720 },
-      { sx: 560, sy: 0, side: 720 },
+      { sx: 0, sy: 0, sw: 720, sh: 720 },
+      { sx: 560, sy: 0, sw: 720, sh: 720 },
     ]);
 
     const tall = computeNsfwCropWindows(720, 1280);
     expect(tall).toEqual([
-      { sx: 0, sy: 0, side: 720 },
-      { sx: 0, sy: 560, side: 720 },
+      { sx: 0, sy: 0, sw: 720, sh: 720 },
+      { sx: 0, sy: 560, sw: 720, sh: 720 },
     ]);
+  });
+
+  it("covers the full long axis of ultrawide and extreme panorama media", () => {
+    const cases = [
+      [2560, 1080],
+      [5120, 1080],
+      [4000, 400],
+      [1080, 2560],
+    ] as const;
+    for (const [width, height] of cases) {
+      const windows = computeNsfwCropWindows(width, height);
+      const horizontal = width >= height;
+      const start = horizontal
+        ? Math.min(...windows.map((crop) => crop.sx))
+        : Math.min(...windows.map((crop) => crop.sy));
+      const end = horizontal
+        ? Math.max(...windows.map((crop) => crop.sx + crop.sw))
+        : Math.max(...windows.map((crop) => crop.sy + crop.sh));
+      expect(start).toBe(0);
+      expect(end).toBeCloseTo(horizontal ? width : height, 5);
+      for (const crop of windows) {
+        expect(crop.sx).toBeGreaterThanOrEqual(0);
+        expect(crop.sy).toBeGreaterThanOrEqual(0);
+        expect(crop.sx + crop.sw).toBeLessThanOrEqual(width + 0.001);
+        expect(crop.sy + crop.sh).toBeLessThanOrEqual(height + 0.001);
+        expect(crop.sw).toBeGreaterThan(0);
+        expect(crop.sh).toBeGreaterThan(0);
+      }
+    }
   });
 });
 

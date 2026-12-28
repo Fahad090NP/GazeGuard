@@ -52,8 +52,8 @@ function stripWindowsWebGpuPowerPreference(): void {
   });
 }
 
-// Configure ONNX Runtime WASM paths, SIMD, and proxy worker isolation once
-export function ensureOrtWasmEnv(useWebGpu = true): void {
+// Configure local ONNX Runtime WASM paths, SIMD, and single-threaded MV3 execution once
+export function ensureOrtWasmEnv(): void {
   if (ortEnvConfigured) return;
   ortEnvConfigured = true;
   stripWindowsWebGpuPowerPreference();
@@ -61,7 +61,9 @@ export function ensureOrtWasmEnv(useWebGpu = true): void {
   ort.env.wasm.wasmPaths = modelUrl.replace(/models\/genderage\.onnx$/, "ort/");
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
-  ort.env.wasm.proxy = !useWebGpu && typeof Worker !== "undefined";
+
+  // MV3 CSP blocks ORT module-worker proxies, so keep WASM execution on the offscreen document
+  ort.env.wasm.proxy = false;
   ort.env.logLevel = "error";
 }
 
@@ -107,7 +109,7 @@ export function createOrtSession(
 ): Promise<ort.InferenceSession> {
   const task = ortCreateQueue.then(async () => {
     const useWebGpu = await hasWebGpu();
-    ensureOrtWasmEnv(useWebGpu);
+    ensureOrtWasmEnv();
     const modelUrl = browser.runtime.getURL(
       modelPath as Parameters<typeof browser.runtime.getURL>[0],
     );

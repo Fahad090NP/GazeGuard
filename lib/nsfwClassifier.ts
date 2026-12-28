@@ -9,6 +9,7 @@ import type { NsfwScores } from "./types.ts";
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_INV_255 = 1 / 255;
 const MULTI_CROP_ASPECT_THRESHOLD = 1.35;
+const MAX_NSFW_CROPS = 16;
 const nsfwChwBuffer = new Float32Array(3 * NSFW_PLANE);
 
 let nsfwSessionPromise: Promise<ort.InferenceSession> | undefined;
@@ -43,32 +44,45 @@ export function getNsfwSession(): Promise<ort.InferenceSession> {
 export interface NsfwCropWindow {
   sx: number;
   sy: number;
-  side: number;
+  sw: number;
+  sh: number;
 }
 
-// Compute 1 center crop for near-square media or 2 overlapping crops covering 100% of 16:9 / 9:16 frames
+// Compute overlapping crops covering 100% of any aspect ratio within the inference budget
 export function computeNsfwCropWindows(
   width: number,
   height: number,
 ): NsfwCropWindow[] {
   const srcW = Math.max(1, width);
   const srcH = Math.max(1, height);
-  const side = Math.min(srcW, srcH);
-  const aspect = Math.max(srcW, srcH) / side;
+  const short = Math.min(srcW, srcH);
+  const long = Math.max(srcW, srcH);
+  const aspect = long / short;
 
   if (aspect <= MULTI_CROP_ASPECT_THRESHOLD) {
-    return [{ sx: (srcW - side) / 2, sy: (srcH - side) / 2, side }];
-  }
-  if (srcW > srcH) {
     return [
-      { sx: 0, sy: 0, side },
-      { sx: srcW - side, sy: 0, side },
+      { sx: (srcW - short) / 2, sy: (srcH - short) / 2, sw: short, sh: short },
     ];
   }
-  return [
-    { sx: 0, sy: 0, side },
-    { sx: 0, sy: srcH - side, side },
-  ];
+
+  const horizontal = srcW >= srcH;
+  const count = Math.min(MAX_NSFW_CROPS, Math.ceil(aspect));
+
+  // Extreme panoramas compress along the long axis so every pixel stays classified
+  const along = Math.max(short, long / count);
+  const crossOffset = horizontal ? (srcH - short) / 2 : (srcW - short) / 2;
+  const step = (long - along) / (count - 1);
+  const windows: NsfwCropWindow[] = [];
+
+  for (let i = 0; i < count; i += 1) {
+    const offset = i * step;
+    windows.push(
+      horizontal
+        ? { sx: offset, sy: crossOffset, sw: along, sh: short }
+        : { sx: crossOffset, sy: offset, sw: short, sh: along },
+    );
+  }
+  return windows;
 }
 
 // Build a [3, 224, 224] RGB tensor in [0, 1] because the ONNX graph embeds ImageNet normalization
@@ -77,12 +91,15 @@ function buildNsfwCropTensor(
   crop: NsfwCropWindow,
 ): ort.Tensor {
   const ctx = getNsfwSurface();
+
+  // Clear the shared canvas so transparent pixels never retain the previous crop
+  ctx.clearRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   ctx.drawImage(
     bitmap,
     crop.sx,
     crop.sy,
-    crop.side,
-    crop.side,
+    crop.sw,
+    crop.sh,
     0,
     0,
     MODEL_INPUT_SIZE,
