@@ -56,6 +56,7 @@ const TRACK_MAX_MISSED = 2;
 const TRACK_EMA_ALPHA = 0.45;
 const TRACK_JUMP_ALPHA = 0.18;
 const MAX_FRAME_STALE_MEDIA_S = 0.5;
+const SCROLL_SETTLE_MS = 140;
 const SECONDARY_VIDEO_MAX_FPS = 3;
 const MAX_LOOP_DURATION_S = 15;
 const MAX_LOOP_CACHE_ENTRIES = 64;
@@ -101,11 +102,19 @@ const trackers = new WeakMap<HTMLVideoElement, VideoState>();
 const activeVideoStates = new Set<VideoState>();
 let nextVideoId = 0;
 let visibilityListenerAttached = false;
+let lastScrollMs = 0;
 
-// Pause all sampling when tab is hidden and resume visible videos immediately on return
+// Pause sampling during active scroll so smooth scrolling never chases changing layout
 function ensureVisibilityListener(): void {
   if (visibilityListenerAttached || typeof document === "undefined") return;
   visibilityListenerAttached = true;
+  globalThis.addEventListener(
+    "scroll",
+    () => {
+      lastScrollMs = performance.now();
+    },
+    { passive: true, capture: true },
+  );
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) return;
     for (const state of activeVideoStates) {
@@ -576,6 +585,10 @@ function isVideoInactive(state: VideoState): boolean {
 function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   if (isVideoInactive(state)) {
     return { nextDelay: IDLE_CHECK_MS, shouldSample: false };
+  }
+  const scrollWait = SCROLL_SETTLE_MS - (performance.now() - lastScrollMs);
+  if (scrollWait > 0 && lastScrollMs > 0) {
+    return { nextDelay: scrollWait, shouldSample: false };
   }
 
   const targetFps = Math.max(
