@@ -61,17 +61,29 @@ browser.runtime.onMessage.addListener(
       return false;
     }
 
-    void handleAnalyze(envelope.payload, envelope.settings)
+    const payload = envelope.payload;
+    void handleAnalyze(payload, envelope.settings)
       .then((result) => {
         sendResponse(result);
       })
       .catch((error: unknown) => {
+        const errorText =
+          error instanceof Error ? error.message : String(error);
+        if (payload.type === "analyzeBatch") {
+          sendResponse({
+            ok: false,
+            results: [],
+            batchLatencyMs: 0,
+            error: errorText,
+          });
+          return;
+        }
         sendResponse({
           ok: false,
           decision: { shouldBlur: false, reason: "error", confidence: 0 },
           cached: false,
           latencyMs: 0,
-          error: error instanceof Error ? error.message : String(error),
+          error: errorText,
         });
       });
 

@@ -26,6 +26,7 @@ const MENU_TOGGLE_MODE = "gazeguard-toggle-mode";
 
 let offscreenCreating: Promise<void> | undefined;
 let offscreenReady: Promise<void> | undefined;
+let offscreenEstablished = false;
 let cachedStats: GazeGuardStats | undefined;
 let cachedSettings: GazeGuardSettings | undefined;
 let settingsGeneration = 0;
@@ -69,10 +70,15 @@ async function waitForOffscreenReady(): Promise<void> {
   throw new Error("Offscreen document failed readiness ping");
 }
 
-// Serialize offscreen creation so concurrent media bursts never race
+// Serialize offscreen creation so concurrent media bursts never race or wipe active startups
 async function ensureOffscreenDocument(): Promise<void> {
-  if (offscreenReady && !(await hasOffscreenDocument())) {
+  if (
+    offscreenReady &&
+    offscreenEstablished &&
+    !(await hasOffscreenDocument())
+  ) {
     offscreenReady = undefined;
+    offscreenEstablished = false;
   }
   offscreenReady ??= (async () => {
     if (!(await hasOffscreenDocument())) {
@@ -89,8 +95,10 @@ async function ensureOffscreenDocument(): Promise<void> {
       await offscreenCreating;
     }
     await waitForOffscreenReady();
+    offscreenEstablished = true;
   })().catch((error: unknown) => {
     offscreenReady = undefined;
+    offscreenEstablished = false;
     throw error;
   });
   return offscreenReady;
@@ -113,6 +121,7 @@ async function sendToOffscreen<T>(
     // Recreate crashed offscreen document below and retry once
   }
   offscreenReady = undefined;
+  offscreenEstablished = false;
   await ensureOffscreenDocument();
   return browser.runtime.sendMessage<unknown, T | undefined>({
     target: "offscreen",

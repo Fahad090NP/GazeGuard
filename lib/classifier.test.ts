@@ -175,6 +175,43 @@ describe("evaluateFaces", () => {
     expect(ambiguousAdult.matched).toBe(true);
     expect(clearMale.matched).toBe(false);
   });
+
+  // Verify Strict mode (both genders enabled) blurs unknown and borderline faces without leaking
+  it("blurs unknown unclaimed persons and borderline faces when both genders are enabled", () => {
+    const strictBoth = {
+      ...DEFAULT_SETTINGS,
+      blurFemaleFaces: true,
+      blurMaleFaces: true,
+      strictness: 0.8,
+    };
+    const unknownPerson = evaluateFaces(
+      [
+        {
+          confidence: 0.7,
+          gender: "unknown",
+          genderScore: 0.04,
+          age: 25,
+          boxAreaRatio: 0.12,
+        },
+      ],
+      strictBoth,
+    );
+    const borderlineFace = evaluateFaces(
+      [
+        {
+          confidence: 0.8,
+          gender: "female",
+          genderScore: 0.01,
+          age: 24,
+          boxAreaRatio: 0.08,
+        },
+      ],
+      strictBoth,
+    );
+
+    expect(unknownPerson.matched).toBe(true);
+    expect(borderlineFace.matched).toBe(true);
+  });
 });
 
 // Verify instant policy re-evaluation and full vs region blur mode handling
@@ -239,6 +276,7 @@ describe("evaluatePrediction", () => {
       { ...DEFAULT_SETTINGS, blurMode: "region" },
     );
 
+    // Confirm full mode omits regions, region mode emits face regions, and NSFW omits regions
     expect(fullModeDecision.reason).toBe("face");
     expect(fullModeDecision.regions).toBeUndefined();
     expect(regionModeDecision.reason).toBe("face");

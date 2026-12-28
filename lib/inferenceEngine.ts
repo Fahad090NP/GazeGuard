@@ -65,12 +65,18 @@ const CPU_VIDEO_YOLO_INTERVAL = 5;
 
 let warmupPromise: Promise<void> | undefined;
 let cpuVideoYoloCounter = 0;
+let cacheGeneration = 0;
+
+export function getCacheGeneration(): number {
+  return cacheGeneration;
+}
 
 export function markPartialPredictionKey(key: string): void {
   partialCacheKeys.add(key);
 }
 
 export function purgePartialPredictionKeys(): void {
+  cacheGeneration += 1;
   for (const key of partialCacheKeys) {
     predictionCache.delete(key);
   }
@@ -207,7 +213,8 @@ export function fuseGenderProbabilities(
 ): { gender: "female" | "male"; genderScore: number; probFemale: number } {
   const probFemale = clamp01(gaProbFemale * 0.35 + headProbFemale * 0.65);
   const gender: "female" | "male" = probFemale >= 0.48 ? "female" : "male";
-  const genderScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
+  const rawScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
+  const genderScore = gender === "female" ? Math.max(rawScore, 0.12) : rawScore;
   return { gender, genderScore, probFemale };
 }
 
@@ -345,6 +352,7 @@ async function classifyDetectedFaces(
   };
 }
 
+// Decide whether overflow unclaimed persons beyond upper-body cap should pass as unknown
 function isHeadlessAllowed(
   nsfw: NsfwScores,
   settings: GazeGuardSettings,
@@ -522,11 +530,15 @@ async function shouldRunYoloStage(input: {
   return cpuVideoYoloCounter % CPU_VIDEO_YOLO_INTERVAL === 0;
 }
 
-// Race inference against a bounded timeout so stalled requests never wedge queues
-export async function withInferenceTimeout<T>(task: Promise<T>): Promise<T> {
+// Race inference against a bounded timeout and invoke onTimeout so queued tasks bail cleanly
+export async function withInferenceTimeout<T>(
+  task: Promise<T>,
+  onTimeout?: () => void,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
+      onTimeout?.();
       reject(new Error("Inference timed out"));
     }, INFERENCE_TIMEOUT_MS);
   });
@@ -537,11 +549,31 @@ export async function withInferenceTimeout<T>(task: Promise<T>): Promise<T> {
   }
 }
 
+function isFullModeFaceHit(
+  summaries: readonly DetectedFaceSummary[],
+  settings: GazeGuardSettings,
+): boolean {
+  return (
+    settings.blurMode === "full" && evaluateFaces(summaries, settings).matched
+  );
+}
+
+function isFullModeNsfwHit(
+  nsfw: NsfwScores,
+  settings: GazeGuardSettings,
+): boolean {
+  return (
+    settings.blurMode === "full" &&
+    settings.blurNsfw &&
+    evaluateNsfw(nsfw, settings.strictness).matched
+  );
+}
+
 async function runPersonInference(
   bitmap: ImageBitmap,
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
-): Promise<RawPrediction> {
+): Promise<{ raw: RawPrediction; partial: boolean }> {
   const isVideo = request.mediaKind === "video";
   const scrfd = await detectFacesScrfd(
     bitmap,
@@ -555,21 +587,13 @@ async function runPersonInference(
   );
 
   // Short-circuit NSFW and YOLO immediately in full-blur mode when a target face is already confirmed
-  if (
-    settings.blurMode === "full" &&
-    evaluateFaces(summaries, settings).matched
-  ) {
-    if (!isVideo) markPartialPredictionKey(request.key);
-    return { nsfw: ZERO_NSFW, faces: summaries };
+  if (isFullModeFaceHit(summaries, settings)) {
+    return { raw: { nsfw: ZERO_NSFW, faces: summaries }, partial: true };
   }
 
   const nsfw = settings.blurNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
-  if (
-    settings.blurMode === "full" &&
-    settings.blurNsfw &&
-    evaluateNsfw(nsfw, settings.strictness).matched
-  ) {
-    return { nsfw, faces: summaries };
+  if (isFullModeNsfwHit(nsfw, settings)) {
+    return { raw: { nsfw, faces: summaries }, partial: true };
   }
 
   const runYolo = await shouldRunYoloStage({
@@ -587,30 +611,46 @@ async function runPersonInference(
       settings,
     });
   }
-  return { nsfw, faces: summaries };
+  const skippedHead = settings.blurFemaleFaces && settings.blurMaleFaces;
+  const partial = !settings.blurNsfw || !runYolo || skippedHead;
+  return { raw: { nsfw, faces: summaries }, partial };
+}
+
+interface InferenceRunResult {
+  raw: RawPrediction;
+  partial: boolean;
 }
 
 // Run NSFW-only or full staged person/face/NSFW inference inside the serialized queue
 async function runInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
-): Promise<RawPrediction> {
-  const [, bitmap] = await Promise.all([
+  isCancelled: () => boolean,
+): Promise<InferenceRunResult> {
+  const [warmupOutcome, bitmapOutcome] = await Promise.allSettled([
     warmUpInferenceEngine(),
     decodeMediaBitmap(request),
   ]);
+  if (warmupOutcome.status === "rejected") {
+    if (bitmapOutcome.status === "fulfilled") bitmapOutcome.value.close();
+    throw warmupOutcome.reason;
+  }
+  if (bitmapOutcome.status === "rejected") {
+    throw bitmapOutcome.reason;
+  }
+  const bitmap = bitmapOutcome.value;
 
   return serializeInference(async () => {
     try {
+      if (isCancelled()) {
+        throw new Error("Inference cancelled after timeout");
+      }
       const needsPeople = settings.blurFemaleFaces || settings.blurMaleFaces;
       if (!needsPeople) {
         const nsfw = settings.blurNsfw
           ? await classifyNsfwOnnx(bitmap)
           : ZERO_NSFW;
-        if (request.mediaKind !== "video") {
-          markPartialPredictionKey(request.key);
-        }
-        return { nsfw, faces: [] };
+        return { raw: { nsfw, faces: [] }, partial: true };
       }
       return await runPersonInference(bitmap, request, settings);
     } finally {
@@ -628,7 +668,35 @@ export function serializeInference<T>(task: () => Promise<T>): Promise<T> {
   return result;
 }
 
-// Analyze a media payload with LRU caching, deduplication, and timeout safety
+function startDeduplicatedInference(
+  request: AnalyzeMediaRequest,
+  settings: GazeGuardSettings,
+  cacheable: boolean,
+): Promise<RawPrediction> {
+  const existing = cacheable ? inFlightRequests.get(request.key) : undefined;
+  if (existing) return existing;
+
+  const startGen = cacheGeneration;
+  let cancelled = false;
+  const pending = withInferenceTimeout(
+    runInference(request, settings, () => cancelled).then((res) => {
+      if (cacheable && startGen === cacheGeneration) {
+        if (res.partial) markPartialPredictionKey(request.key);
+        predictionCache.set(request.key, res.raw);
+      }
+      return res.raw;
+    }),
+    () => {
+      cancelled = true;
+    },
+  ).finally(() => {
+    if (cacheable) inFlightRequests.delete(request.key);
+  });
+  if (cacheable) inFlightRequests.set(request.key, pending);
+  return pending;
+}
+
+// Analyze a media payload with LRU caching, deduplication, generation checks, and timeout safety
 export async function analyzeMediaPayload(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
@@ -650,21 +718,7 @@ export async function analyzeMediaPayload(
   }
 
   try {
-    let pending = cacheable ? inFlightRequests.get(request.key) : undefined;
-    if (!pending) {
-      pending = withInferenceTimeout(runInference(request, settings)).finally(
-        () => {
-          if (cacheable) inFlightRequests.delete(request.key);
-        },
-      );
-      if (cacheable) inFlightRequests.set(request.key, pending);
-    }
-
-    const raw = await pending;
-    if (cacheable) {
-      predictionCache.set(request.key, raw);
-    }
-
+    const raw = await startDeduplicatedInference(request, settings, cacheable);
     return {
       ok: true,
       decision: evaluatePrediction(raw, settings),

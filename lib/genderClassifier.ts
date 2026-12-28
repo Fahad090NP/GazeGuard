@@ -8,7 +8,7 @@ const GENDER_INPUT_SIZE = 96;
 const CROP_SCALE = 1.5;
 const GENDER_PLANE = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
 const singleChwBuffer = new Float32Array(3 * GENDER_PLANE);
-const batchChwBuffers = new Map<number, Float32Array>();
+let genderBatchBuffer = new Float32Array(4 * 3 * GENDER_PLANE);
 
 export interface GenderPrediction {
   gender: "male" | "female";
@@ -315,13 +315,13 @@ export interface BatchGenderItem {
   keypoints?: readonly (readonly [number, number])[];
 }
 
-// Reuse one bucket buffer per batch size to avoid multi-megabyte allocations
+// Grow one shared batch buffer on demand instead of retaining a Map per dynamic batch size
 function getBatchBuffer(bucket: number): Float32Array {
-  const existing = batchChwBuffers.get(bucket);
-  if (existing) return existing;
-  const created = new Float32Array(bucket * 3 * GENDER_PLANE);
-  batchChwBuffers.set(bucket, created);
-  return created;
+  const needed = bucket * 3 * GENDER_PLANE;
+  if (genderBatchBuffer.length < needed) {
+    genderBatchBuffer = new Float32Array(needed);
+  }
+  return genderBatchBuffer.subarray(0, needed);
 }
 
 function resolveGenderBucket(count: number, useWebGpu: boolean): number {

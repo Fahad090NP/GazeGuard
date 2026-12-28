@@ -14,7 +14,7 @@ const HEAD_PLANE = HEAD_INPUT_SIZE * HEAD_INPUT_SIZE;
 const HEAD_MEAN = [0.485, 0.456, 0.406] as const;
 const HEAD_STD = [0.229, 0.224, 0.225] as const;
 const FACE_CROP_SCALE = 1.6;
-const headBatchBuffers = new Map<number, Float32Array>();
+let headBatchBuffer = new Float32Array(3 * HEAD_PLANE);
 
 let headSessionPromise: Promise<ort.InferenceSession> | undefined;
 let headCanvas: HTMLCanvasElement | undefined;
@@ -36,13 +36,13 @@ function getHeadSurface(): CanvasRenderingContext2D {
   return headCtx;
 }
 
-// Reuse per-bucket batch buffers to avoid repeated multi-megabyte allocations
+// Grow a single shared batch buffer on demand to cap WASM memory instead of caching per size
 function getHeadBatchBuffer(bucket: number): Float32Array {
-  const existing = headBatchBuffers.get(bucket);
-  if (existing) return existing;
-  const created = new Float32Array(bucket * 3 * HEAD_PLANE);
-  headBatchBuffers.set(bucket, created);
-  return created;
+  const needed = bucket * 3 * HEAD_PLANE;
+  if (headBatchBuffer.length < needed) {
+    headBatchBuffer = new Float32Array(needed);
+  }
+  return headBatchBuffer.subarray(0, needed);
 }
 
 // Lazily load and cache the local MobileNetV4 FP32 FairFace gender ONNX session

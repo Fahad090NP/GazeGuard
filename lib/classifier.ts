@@ -72,6 +72,10 @@ function isTargetGender(
   settings: GazeGuardSettings,
   genderThreshold: number,
 ): boolean {
+  // When both genders are enabled, every adult face or unclaimed person is a blur target
+  if (settings.blurFemaleFaces && settings.blurMaleFaces) {
+    return true;
+  }
   const matchedFemale =
     face.gender === "female" &&
     settings.blurFemaleFaces &&
