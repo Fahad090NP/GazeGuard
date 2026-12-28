@@ -34,6 +34,29 @@ describe("updateVideoTracks", () => {
     const t5 = updateVideoTracks(t4, []);
     expect(t5).toHaveLength(0);
   });
+
+  it("damps sudden box jumps while tracking smooth motion closely", () => {
+    const base = updateVideoTracks(
+      [],
+      [{ x: 0.2, y: 0.1, width: 0.3, height: 0.4 }],
+    );
+    const shifted = updateVideoTracks(base, [
+      { x: 0.23, y: 0.12, width: 0.3, height: 0.4 },
+    ]);
+    const smoothDelta = Math.abs(
+      (shifted[0]?.box.x ?? 0) - (base[0]?.box.x ?? 0),
+    );
+
+    const jumped = updateVideoTracks(base, [
+      { x: 0.35, y: 0.1, width: 0.3, height: 0.4 },
+    ]);
+    const jumpDelta = Math.abs((jumped[0]?.box.x ?? 0) - (base[0]?.box.x ?? 0));
+
+    const smoothRatio = smoothDelta / 0.03;
+    const jumpRatio = jumpDelta / 0.15;
+    expect(smoothRatio).toBeGreaterThan(jumpRatio);
+    expect(jumpDelta).toBeLessThan(0.05);
+  });
 });
 
 // Verify 16x16 luma frame diff distinguishes static frames from scene cuts

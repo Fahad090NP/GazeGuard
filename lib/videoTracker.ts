@@ -8,6 +8,7 @@ import {
 } from "./blurController.ts";
 import { evaluatePrediction } from "./classifier.ts";
 import {
+  INFERENCE_TIMEOUT_MS,
   VIDEO_NEGATIVE_THRESHOLD,
   VIDEO_POSITIVE_THRESHOLD,
 } from "./constants.ts";
@@ -48,9 +49,13 @@ type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 const IDLE_CHECK_MS = 1000;
 const FRAME_DIFF_SKIP_THRESHOLD = 4.5;
 const FRAME_RECHECK_INTERVAL_MS = 1500;
+const TRACK_RECHECK_INTERVAL_MS = 1000;
 const TRACK_MATCH_IOU = 0.25;
+const TRACK_STABLE_IOU = 0.55;
 const TRACK_MAX_MISSED = 2;
-const TRACK_EMA_ALPHA = 0.65;
+const TRACK_EMA_ALPHA = 0.45;
+const TRACK_JUMP_ALPHA = 0.18;
+const MAX_FRAME_STALE_MEDIA_S = 0.5;
 const SECONDARY_VIDEO_MAX_FPS = 3;
 const MAX_LOOP_DURATION_S = 15;
 const MAX_LOOP_CACHE_ENTRIES = 64;
@@ -127,8 +132,12 @@ function padBox(box: NormalizedBox): NormalizedBox {
   };
 }
 
-function smoothBox(prev: NormalizedBox, next: NormalizedBox): NormalizedBox {
-  const a = TRACK_EMA_ALPHA;
+function smoothBox(
+  prev: NormalizedBox,
+  next: NormalizedBox,
+  alpha = TRACK_EMA_ALPHA,
+): NormalizedBox {
+  const a = alpha;
   const b = 1 - a;
   return {
     x: a * next.x + b * prev.x,
@@ -170,7 +179,15 @@ export function updateVideoTracks(
     const matched = bestIdx >= 0 ? prevTracks.at(bestIdx) : undefined;
     if (matched) {
       matchedPrev.add(bestIdx);
-      nextTracks.push({ box: smoothBox(matched.box, padded), missed: 0 });
+
+      // Damp sudden detector jumps so a single noisy frame never shifts a box abruptly
+      const iou = boxIou(matched.box, padded);
+      const alpha =
+        iou >= TRACK_STABLE_IOU ? TRACK_EMA_ALPHA : TRACK_JUMP_ALPHA;
+      nextTracks.push({
+        box: smoothBox(matched.box, padded, alpha),
+        missed: 0,
+      });
     } else {
       nextTracks.push({ box: padded, missed: 0 });
     }
@@ -312,7 +329,11 @@ function canSkipUnchangedFrame(state: VideoState, now: number): boolean {
     state.isBlurred &&
     state.negativeStreak > 0 &&
     !state.lastResponse.decision.shouldBlur;
-  if (clearingBlur || now - state.lastAnalyzedMs >= FRAME_RECHECK_INTERVAL_MS) {
+  const recheckInterval =
+    state.tracks.length > 0
+      ? TRACK_RECHECK_INTERVAL_MS
+      : FRAME_RECHECK_INTERVAL_MS;
+  if (clearingBlur || now - state.lastAnalyzedMs >= recheckInterval) {
     return false;
   }
   return (
@@ -385,7 +406,19 @@ function applySampleResult(
 ): void {
   state.initialSampled = true;
   state.lastAnalyzedMs = now;
-  state.lastResponse = response;
+
+  // Motion blur lowers model confidence, so video frames use slightly relaxed strictness
+  const settings = state.options.getSettings();
+  const effective = response.raw
+    ? {
+        ...response,
+        decision: evaluatePrediction(response.raw, {
+          ...settings,
+          strictness: settings.strictness * 0.85,
+        }),
+      }
+    : response;
+  state.lastResponse = effective;
   if (
     loopKey &&
     response.raw &&
@@ -396,7 +429,7 @@ function applySampleResult(
       stagesRun: response.stagesRun ?? 0,
     });
   }
-  applyTemporalDecision(state, response.decision.shouldBlur, response);
+  applyTemporalDecision(state, effective.decision.shouldBlur, effective);
 }
 
 // Re-evaluate cached short-loop raw predictions against active settings so mode shifts apply immediately
@@ -429,9 +462,10 @@ async function analyzeCapturedFrame(input: {
   frameSrc: string;
   dataUrl: string;
   now: number;
+  frameTime: number;
   loopKey: string | undefined;
 }): Promise<void> {
-  const { state, analyze, frameSrc, dataUrl, now, loopKey } = input;
+  const { state, analyze, frameSrc, dataUrl, now, frameTime, loopKey } = input;
   const sentAt = performance.now();
   const response = await analyze({
     type: "analyzeMedia",
@@ -445,7 +479,14 @@ async function analyzeCapturedFrame(input: {
   const rttMs = Math.max(10, performance.now() - sentAt);
   state.ewmaLatencyMs =
     state.ewmaLatencyMs > 0 ? state.ewmaLatencyMs * 0.7 + rttMs * 0.3 : rttMs;
-  if (response.ok && isVideoFrameStillValid(state, frameSrc)) {
+
+  // Reject results whose source frame is no longer representative after async inference
+  const mediaDrift = Math.abs(state.video.currentTime - frameTime);
+  const stale =
+    mediaDrift >
+      MAX_FRAME_STALE_MEDIA_S * Math.max(1, state.video.playbackRate) ||
+    rttMs > INFERENCE_TIMEOUT_MS + 500;
+  if (response.ok && !stale && isVideoFrameStillValid(state, frameSrc)) {
     commitCapturedSignature(state);
     applySampleResult(state, response, now, loopKey);
   }
@@ -471,6 +512,7 @@ async function sampleVideoFrame(
 
   state.inFlight = true;
   state.lastSampleMs = now;
+  const frameTime = state.video.currentTime;
   try {
     const dataUrl = await captureVideoFrameAsync(
       state.video,
@@ -489,6 +531,7 @@ async function sampleVideoFrame(
       frameSrc,
       dataUrl,
       now,
+      frameTime,
       loopKey,
     });
   } finally {

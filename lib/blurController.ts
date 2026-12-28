@@ -268,9 +268,11 @@ function positionRegionRecord(item: OverlayMeasurement): void {
     }
 
     if (overlay.style.display !== "block") overlay.style.display = "block";
-    overlay.style.transform = `translate3d(${String(Math.round(left))}px, ${String(Math.round(top))}px, 0)`;
-    overlay.style.width = `${String(Math.round(width))}px`;
-    overlay.style.height = `${String(Math.round(height))}px`;
+
+    // Keep subpixel precision so smooth scrolling never snaps boxes by whole pixels
+    overlay.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+    overlay.style.width = `${width.toFixed(2)}px`;
+    overlay.style.height = `${height.toFixed(2)}px`;
   }
 }
 
@@ -414,23 +416,42 @@ function attachHoverListeners(element: MediaElement): void {
   });
 }
 
+// Reuse overlay nodes across decisions so updated boxes never flash or remount
+function syncOverlayNodes(
+  root: HTMLElement,
+  previous: readonly HTMLDivElement[],
+  count: number,
+): HTMLDivElement[] {
+  const overlays: HTMLDivElement[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const overlay = previous.at(index) ?? document.createElement("div");
+    if (!overlay.isConnected) {
+      overlay.className = CLASS_REGION_OVERLAY;
+      root.append(overlay);
+    }
+    overlays.push(overlay);
+  }
+  for (let index = count; index < previous.length; index += 1) {
+    previous.at(index)?.remove();
+  }
+  return overlays;
+}
+
 // Create and mount merged fixed-position region overlays for one media element
 function applyRegionOverlays(
   element: MediaElement,
   regions: NormalizedBox[],
 ): void {
   ensureOverlayListeners();
-  clearRegionOverlays(element);
+  if (element instanceof HTMLVideoElement) {
+    fullscreenFallbackVideos.delete(element);
+  }
+  resizeObserver?.unobserve(element);
 
   const mergedRegions = mergeOverlappingRegions(regions);
   const root = getOverlayRoot();
-  const overlays = mergedRegions.map(() => {
-    const overlay = document.createElement("div");
-    overlay.className = CLASS_REGION_OVERLAY;
-    root.append(overlay);
-    return overlay;
-  });
-
+  const previous = regionRecords.get(element)?.overlays ?? [];
+  const overlays = syncOverlayNodes(root, previous, mergedRegions.length);
   regionRecords.set(element, { regions: mergedRegions, overlays });
   element.classList.add(CLASS_REGION_BLUR);
   if (
