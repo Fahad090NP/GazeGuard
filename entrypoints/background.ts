@@ -1,4 +1,4 @@
-// Background service worker managing offscreen inference, stats, and menus.
+// Background service worker managing offscreen inference, per-tab badges, stats, and menus.
 
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
@@ -22,6 +22,7 @@ import type {
 const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
+const MENU_TOGGLE_MODE = "gazeguard-toggle-mode";
 
 let offscreenCreating: Promise<void> | undefined;
 let offscreenReady: Promise<void> | undefined;
@@ -80,7 +81,7 @@ async function ensureOffscreenDocument(): Promise<void> {
           url: OFFSCREEN_PATH,
           reasons: ["BLOBS"],
           justification:
-            "Run local WebGL/WASM vision models for media filtering.",
+            "Run local WebGPU/WASM vision models for media filtering.",
         })
         .finally(() => {
           offscreenCreating = undefined;
@@ -145,7 +146,7 @@ function applyAnalysisStats(responses: readonly AnalyzeMediaResponse[]): void {
     if (response.decision.shouldBlur) blurred += 1;
     if (response.cached) cacheHits += 1;
 
-    // Average latency only over actual uncached inference calls
+    // Average latency only over actual uncached per-item inference calls
     const uncachedCount = scanned - cacheHits;
     if (!response.cached && uncachedCount > 0) {
       const prevTotal = avgLatencyMs * (uncachedCount - 1);
@@ -217,33 +218,63 @@ async function forwardBatchAnalysis(
   return response;
 }
 
-// Update the toolbar badge to reflect global pause or per-site whitelist state
-async function updateActionBadge(tabId?: number): Promise<void> {
+function parseHostname(url: string | undefined): string {
+  if (!url) return "";
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
+
+async function applyTabBadge(
+  tabId: number | undefined,
+  text: string,
+  color: string,
+): Promise<void> {
+  const target = tabId === undefined ? {} : { tabId };
+  await browser.action.setBadgeText({ ...target, text });
+  await browser.action.setBadgeBackgroundColor({ ...target, color });
+}
+
+// Update the toolbar badge per tab to reflect pause or site-specific whitelist status
+async function updateActionBadge(
+  tabId?: number,
+  knownUrl?: string,
+): Promise<void> {
   const settings = await getSettings();
   if (settings.status === "paused") {
-    await browser.action.setBadgeText({ text: "OFF" });
-    await browser.action.setBadgeBackgroundColor({ color: "#b45309" });
+    await applyTabBadge(tabId, "OFF", "#b45309");
     return;
   }
 
-  let hostname = "";
-  if (tabId !== undefined) {
+  let hostname = parseHostname(knownUrl);
+  if (!hostname && tabId !== undefined) {
     try {
       const tab = await browser.tabs.get(tabId);
-      if (tab.url) hostname = new URL(tab.url).hostname;
+      hostname = parseHostname(tab.url);
     } catch {
       hostname = "";
     }
   }
 
   if (hostname && isHostnameWhitelisted(hostname, settings.whitelist)) {
-    await browser.action.setBadgeText({ text: "SKIP" });
-    await browser.action.setBadgeBackgroundColor({ color: "#475569" });
+    await applyTabBadge(tabId, "SKIP", "#475569");
     return;
   }
+  await applyTabBadge(tabId, "ON", "#0f766e");
+}
 
-  await browser.action.setBadgeText({ text: "ON" });
-  await browser.action.setBadgeBackgroundColor({ color: "#0f766e" });
+// Refresh every active tab's badge when global settings or whitelist change
+async function refreshActiveTabBadges(): Promise<void> {
+  const activeTabs = await browser.tabs.query({ active: true });
+  if (activeTabs.length === 0) {
+    await updateActionBadge();
+    return;
+  }
+  await Promise.all(
+    activeTabs.map((tab) => updateActionBadge(tab.id, tab.url)),
+  );
 }
 
 function registerContextMenus(): void {
@@ -254,11 +285,42 @@ function registerContextMenus(): void {
       contexts: ["page", "image", "video"],
     });
     browser.contextMenus.create({
+      id: MENU_TOGGLE_MODE,
+      title: "Switch Blur Mode (Full / Region)",
+      contexts: ["page", "image", "video"],
+    });
+    browser.contextMenus.create({
       id: MENU_TOGGLE_PAUSE,
       title: "Pause / Resume GazeGuard",
       contexts: ["page", "image", "video"],
     });
   });
+}
+
+async function handleContextMenuClick(
+  menuItemId: string | number,
+  tabId?: number,
+  tabUrl?: string,
+): Promise<void> {
+  const settings = await getSettings();
+  if (menuItemId === MENU_TOGGLE_PAUSE) {
+    const nextStatus = settings.status === "paused" ? "active" : "paused";
+    await saveSettings({ ...settings, status: nextStatus });
+    await refreshActiveTabBadges();
+    return;
+  }
+  if (menuItemId === MENU_TOGGLE_MODE) {
+    const nextMode = settings.blurMode === "full" ? "region" : "full";
+    await saveSettings({ ...settings, blurMode: nextMode });
+    return;
+  }
+  if (menuItemId === MENU_TOGGLE_SITE) {
+    const hostname = parseHostname(tabUrl);
+    if (!hostname) return;
+    const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
+    await saveSettings({ ...settings, whitelist });
+    await updateActionBadge(tabId, tabUrl);
+  }
 }
 
 async function handleMessage(message: RuntimeMessage): Promise<unknown> {
@@ -282,8 +344,7 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
       return cachedStats;
     }
     case "pingOffscreen":
-    case "togglePagePause":
-    case "toggleSiteWhitelist": {
+    case "purgePartialCache": {
       return undefined;
     }
   }
@@ -294,37 +355,29 @@ export default defineBackground(() => {
 
   browser.runtime.onInstalled.addListener(() => {
     registerContextMenus();
-    void updateActionBadge();
+    void refreshActiveTabBadges();
     startOffscreen();
   });
 
   browser.runtime.onStartup.addListener(() => {
     registerContextMenus();
-    void updateActionBadge();
+    void refreshActiveTabBadges();
     startOffscreen();
   });
 
-  // Handle context menu actions for pausing or whitelisting the active site
+  // Handle context menu actions for pausing, switching blur mode, or whitelisting the active site
   browser.contextMenus.onClicked.addListener((info, tab) => {
-    void (async () => {
-      const settings = await getSettings();
-      if (info.menuItemId === MENU_TOGGLE_PAUSE) {
-        const nextStatus = settings.status === "paused" ? "active" : "paused";
-        await saveSettings({ ...settings, status: nextStatus });
-        await updateActionBadge(tab?.id);
-        return;
-      }
-      if (info.menuItemId === MENU_TOGGLE_SITE && tab?.url) {
-        const hostname = new URL(tab.url).hostname;
-        const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
-        await saveSettings({ ...settings, whitelist });
-        await updateActionBadge(tab.id);
-      }
-    })();
+    void handleContextMenuClick(info.menuItemId, tab?.id, tab?.url);
   });
 
   browser.tabs.onActivated.addListener(({ tabId }) => {
     void updateActionBadge(tabId);
+  });
+
+  browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.url || changeInfo.status === "loading") {
+      void updateActionBadge(tabId, changeInfo.url ?? tab.url);
+    }
   });
 
   browser.storage.onChanged.addListener((changes, areaName) => {
@@ -339,7 +392,7 @@ export default defineBackground(() => {
         payload: { type: "purgePartialCache" },
       })
       .catch(() => false);
-    void updateActionBadge();
+    void refreshActiveTabBadges();
   });
 
   // Route content-script analysis and popup stats messages

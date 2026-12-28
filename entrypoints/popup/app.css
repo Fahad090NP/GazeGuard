@@ -1,10 +1,10 @@
-/* Popup layout, header pill, stats grid, preset pills, and slider card styles. */
+/* Popup layout, header pill, stats grid, blur mode, presets, sliders, and whitelist styles. */
 
 .root {
   padding: 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 .gg-header {
@@ -60,6 +60,11 @@
   border-color: #14b8a6;
 }
 
+.gg-btn-compact {
+  padding: 3px 8px;
+  font-size: 11px;
+}
+
 .gg-card {
   background-color: #1e293b;
   border: 1px solid #334155;
@@ -105,6 +110,12 @@
   color: #94a3b8;
 }
 
+.gg-modes {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
 .gg-presets {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -119,6 +130,10 @@
   padding: 5px 4px;
   font-size: 11px;
   font-weight: 600;
+}
+
+.gg-preset-badge {
+  text-align: center;
 }
 
 .gg-preset-active {
@@ -152,6 +167,34 @@
 .gg-slider {
   width: 100%;
   accent-color: #14b8a6;
+}
+
+.gg-details {
+  gap: 6px;
+}
+
+.gg-summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: #cbd5e1;
+  cursor: pointer;
+  user-select: none;
+}
+
+.gg-details-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.gg-whitelist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  max-height: 120px;
+  overflow-y: auto;
 }
 
 .gg-footer {

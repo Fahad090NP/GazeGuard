@@ -1,9 +1,13 @@
-// Popup control center for GazeGuard settings, presets, and local statistics.
+// Popup control center for GazeGuard settings, blur mode, whitelist, and live statistics.
 
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
-import { DEFAULT_SETTINGS, DEFAULT_STATS } from "@/lib/constants.ts";
+import {
+  DEFAULT_SETTINGS,
+  DEFAULT_STATS,
+  SETTINGS_STORAGE_KEY,
+} from "@/lib/constants.ts";
 import {
   type BooleanSettingKey,
   getBooleanSetting,
@@ -15,7 +19,13 @@ import {
 import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
 
 import "./app.css";
-import { PresetsCard, SlidersCard, StatsCard } from "./components.tsx";
+import {
+  AdvancedCard,
+  PresetsCard,
+  SlidersCard,
+  StatsCard,
+  WhitelistCard,
+} from "./components.tsx";
 
 async function fetchActiveHostname(): Promise<string> {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
@@ -28,35 +38,68 @@ async function fetchActiveHostname(): Promise<string> {
   }
 }
 
-// Render the GazeGuard popup control panel
+function isValidStats(value: unknown): value is GazeGuardStats {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<GazeGuardStats>;
+  return (
+    typeof candidate.scanned === "number" &&
+    typeof candidate.blurred === "number"
+  );
+}
+
+// Render the GazeGuard popup control panel with instant click persistence and live sync
 function App(): ReactElement {
   const [settings, setSettings] = useState<GazeGuardSettings>(DEFAULT_SETTINGS);
   const [stats, setStats] = useState<GazeGuardStats>(DEFAULT_STATS);
   const [hostname, setHostname] = useState("");
-
-  useEffect(() => {
-    void loadSettings().then(setSettings);
-    void fetchActiveHostname().then(setHostname);
-    const refreshStats = (): void => {
-      void browser.runtime
-        .sendMessage<{ type: string }, GazeGuardStats>({ type: "getStats" })
-        .then((res) => {
-          setStats(res);
-        });
-    };
-
-    refreshStats();
-    const intervalId = globalThis.setInterval(refreshStats, 1000);
-    return () => {
-      globalThis.clearInterval(intervalId);
-    };
-  }, []);
-
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
 
-  const updateSettings = (next: GazeGuardSettings): void => {
+  useEffect(() => {
+    void loadSettings().then(setSettings);
+    void fetchActiveHostname().then(setHostname);
+
+    const refreshStats = (): void => {
+      void browser.runtime
+        .sendMessage<{ type: string }, unknown>({ type: "getStats" })
+        .then((res) => {
+          if (isValidStats(res)) setStats(res);
+        })
+        .catch(() => false);
+    };
+
+    const handleStorageChange = (
+      changes: Record<string, unknown>,
+      areaName: string,
+    ): void => {
+      if (areaName === "sync" && Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
+        void loadSettings().then(setSettings);
+      }
+    };
+
+    // Poll stats and stay in sync if Alt+G or context menus change settings
+    refreshStats();
+    browser.storage.onChanged.addListener(handleStorageChange);
+    const intervalId = globalThis.setInterval(refreshStats, 1000);
+    return () => {
+      globalThis.clearInterval(intervalId);
+      browser.storage.onChanged.removeListener(handleStorageChange);
+    };
+  }, []);
+
+  // Save discrete button/toggle clicks immediately so closing the popup never loses them
+  const saveImmediate = (next: GazeGuardSettings): void => {
+    if (saveTimerRef.current !== undefined) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = undefined;
+    }
+    setSettings(next);
+    void saveSettings(next);
+  };
+
+  // Debounce continuous slider drags to prevent excessive sync storage writes
+  const saveDebounced = (next: GazeGuardSettings): void => {
     setSettings(next);
     if (saveTimerRef.current !== undefined) {
       clearTimeout(saveTimerRef.current);
@@ -64,13 +107,12 @@ function App(): ReactElement {
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = undefined;
       void saveSettings(next);
-    }, 120);
+    }, 100);
   };
 
-  // Flip a boolean setting and mark preset as custom
   const toggleBoolean = (key: BooleanSettingKey): void => {
     const current = getBooleanSetting(settings, key);
-    updateSettings({ ...settings, preset: "custom", [key]: !current });
+    saveImmediate({ ...settings, preset: "custom", [key]: !current });
   };
 
   const isWhitelisted =
@@ -83,7 +125,7 @@ function App(): ReactElement {
     statusLabel = "Whitelisted";
   }
 
-  // Render header, site toggle, stats, presets, sliders, and footer
+  // Render header, site toggle, stats, presets, sliders, advanced options, and whitelist
   return (
     <main className="root">
       <header className="gg-header">
@@ -99,7 +141,7 @@ function App(): ReactElement {
           type="button"
           className={`gg-btn ${isPaused ? "gg-btn-primary" : ""}`}
           onClick={() => {
-            updateSettings({
+            saveImmediate({
               ...settings,
               status: isPaused ? "active" : "paused",
             });
@@ -119,7 +161,7 @@ function App(): ReactElement {
               type="button"
               className="gg-btn"
               onClick={() => {
-                updateSettings({
+                saveImmediate({
                   ...settings,
                   whitelist: toggleWhitelistHost(settings.whitelist, hostname),
                 });
@@ -135,11 +177,24 @@ function App(): ReactElement {
 
       <PresetsCard
         settings={settings}
-        onChange={updateSettings}
+        onImmediateChange={saveImmediate}
         onToggle={toggleBoolean}
       />
 
-      <SlidersCard settings={settings} onChange={updateSettings} />
+      <SlidersCard settings={settings} onSlideChange={saveDebounced} />
+
+      <AdvancedCard settings={settings} onSlideChange={saveDebounced} />
+
+      <WhitelistCard
+        whitelist={settings.whitelist}
+        onRemove={(host) => {
+          // Persist domain removal immediately so popup closure never drops it
+          saveImmediate({
+            ...settings,
+            whitelist: toggleWhitelistHost(settings.whitelist, host),
+          });
+        }}
+      />
 
       <footer className="gg-footer">
         <span>Alt+G: Pause • Alt+Click: Reveal</span>
@@ -149,10 +204,11 @@ function App(): ReactElement {
           onClick={() => {
             // Reset persisted local scan and latency counters
             void browser.runtime
-              .sendMessage<{ type: string }, GazeGuardStats>({
-                type: "resetStats",
+              .sendMessage<{ type: string }, unknown>({ type: "resetStats" })
+              .then((res) => {
+                if (isValidStats(res)) setStats(res);
               })
-              .then(setStats);
+              .catch(() => false);
           }}
         >
           Reset Stats

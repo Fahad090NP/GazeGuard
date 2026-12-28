@@ -1,4 +1,4 @@
-// Reusable popup UI cards for statistics, presets, toggles, and sliders.
+// Reusable popup UI cards for statistics, blur mode, presets, sliders, and whitelist management.
 
 import type { ReactElement } from "react";
 
@@ -8,6 +8,7 @@ import {
   getBooleanSetting,
 } from "@/lib/storage.ts";
 import type {
+  BlurMode,
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
@@ -33,7 +34,12 @@ const PRESET_LIST: { id: Exclude<DetectionPreset, "custom">; label: string }[] =
     { id: "nsfwOnly", label: "NSFW" },
   ];
 
-// Render local scan, blur, cache hit-rate, and latency counters
+const BLUR_MODES: { id: BlurMode; label: string }[] = [
+  { id: "full", label: "Full Blur (Zero-Leak)" },
+  { id: "region", label: "Smart Region" },
+];
+
+// Render local scan, blur, cache hit-rate, and per-item latency counters
 export function StatsCard({
   stats,
 }: Readonly<{ stats: GazeGuardStats }>): ReactElement {
@@ -59,25 +65,40 @@ export function StatsCard({
         </div>
         <div>
           <div className="gg-stat-val">{stats.avgLatencyMs}ms</div>
-          <div className="gg-stat-lbl">Latency</div>
+          <div className="gg-stat-lbl">Avg / Item</div>
         </div>
       </div>
     </section>
   );
 }
 
-// Render preset selector pills and detection/visual boolean toggles
+// Render blur mode segmented selector, preset pills, and detection/visual toggles
 export function PresetsCard({
   settings,
-  onChange,
+  onImmediateChange,
   onToggle,
 }: Readonly<{
   settings: GazeGuardSettings;
-  onChange: (next: GazeGuardSettings) => void;
+  onImmediateChange: (next: GazeGuardSettings) => void;
   onToggle: (key: BooleanSettingKey) => void;
 }>): ReactElement {
   return (
     <section className="gg-card">
+      <div className="gg-modes">
+        {BLUR_MODES.map((mode) => (
+          <button
+            key={mode.id}
+            type="button"
+            className={`gg-preset-btn ${settings.blurMode === mode.id ? "gg-preset-active" : ""}`}
+            onClick={() => {
+              onImmediateChange({ ...settings, blurMode: mode.id });
+            }}
+          >
+            {mode.label}
+          </button>
+        ))}
+      </div>
+
       <div className="gg-presets">
         {PRESET_LIST.map((item) => (
           <button
@@ -85,15 +106,14 @@ export function PresetsCard({
             type="button"
             className={`gg-preset-btn ${settings.preset === item.id ? "gg-preset-active" : ""}`}
             onClick={() => {
-              onChange(applyPreset(settings, item.id));
+              onImmediateChange(applyPreset(settings, item.id));
             }}
           >
             {item.label}
           </button>
         ))}
         <span
-          className={`gg-preset-btn ${settings.preset === "custom" ? "gg-preset-active" : ""}`}
-          style={{ textAlign: "center" }}
+          className={`gg-preset-btn gg-preset-badge ${settings.preset === "custom" ? "gg-preset-active" : ""}`}
         >
           Custom
         </span>
@@ -117,13 +137,13 @@ export function PresetsCard({
   );
 }
 
-// Render strictness and blur-radius sliders with live updates
+// Render core strictness and blur-radius sliders with live updates
 export function SlidersCard({
   settings,
-  onChange,
+  onSlideChange,
 }: Readonly<{
   settings: GazeGuardSettings;
-  onChange: (next: GazeGuardSettings) => void;
+  onSlideChange: (next: GazeGuardSettings) => void;
 }>): ReactElement {
   return (
     <section className="gg-card">
@@ -140,7 +160,7 @@ export function SlidersCard({
         value={settings.strictness}
         className="gg-slider"
         onChange={(event) => {
-          onChange({
+          onSlideChange({
             ...settings,
             preset: "custom",
             strictness: Number(event.target.value),
@@ -162,12 +182,127 @@ export function SlidersCard({
         className="gg-slider"
         onChange={(event) => {
           // Update blur radius immediately without altering preset
-          onChange({
+          onSlideChange({
             ...settings,
             blurRadiusPx: Number(event.target.value),
           });
         }}
       />
     </section>
+  );
+}
+
+// Collapsible advanced tuning sliders for video sampling rate, hover delay, and minimum media size
+export function AdvancedCard({
+  settings,
+  onSlideChange,
+}: Readonly<{
+  settings: GazeGuardSettings;
+  onSlideChange: (next: GazeGuardSettings) => void;
+}>): ReactElement {
+  return (
+    <details className="gg-card gg-details">
+      <summary className="gg-summary">Advanced Tuning</summary>
+      <div className="gg-details-body">
+        <label className="gg-slider-label" htmlFor="gg-video-fps">
+          <span>Video Scan Rate</span>
+          <span>{settings.maxVideoFps} fps</span>
+        </label>
+        <input
+          id="gg-video-fps"
+          type="range"
+          min="2"
+          max="24"
+          step="2"
+          value={settings.maxVideoFps}
+          className="gg-slider"
+          onChange={(event) => {
+            onSlideChange({
+              ...settings,
+              maxVideoFps: Number(event.target.value),
+            });
+          }}
+        />
+
+        <label className="gg-slider-label" htmlFor="gg-hover-delay">
+          <span>Hover Reveal Delay</span>
+          <span>{settings.hoverDelayMs}ms</span>
+        </label>
+        <input
+          id="gg-hover-delay"
+          type="range"
+          min="0"
+          max="2000"
+          step="100"
+          value={settings.hoverDelayMs}
+          className="gg-slider"
+          onChange={(event) => {
+            // Update hover reveal delay without altering the active detection preset
+            onSlideChange({
+              ...settings,
+              hoverDelayMs: Number(event.target.value),
+            });
+          }}
+        />
+
+        <label className="gg-slider-label" htmlFor="gg-min-size">
+          <span>Min Media Size</span>
+          <span>{settings.minMediaSizePx}px</span>
+        </label>
+        <input
+          id="gg-min-size"
+          type="range"
+          min="16"
+          max="160"
+          step="8"
+          value={settings.minMediaSizePx}
+          className="gg-slider"
+          onChange={(event) => {
+            onSlideChange({
+              ...settings,
+              preset: "custom",
+              minMediaSizePx: Number(event.target.value),
+            });
+          }}
+        />
+      </div>
+    </details>
+  );
+}
+
+// Collapsible whitelist manager allowing one-click removal of skipped domains
+export function WhitelistCard({
+  whitelist,
+  onRemove,
+}: Readonly<{
+  whitelist: readonly string[];
+  onRemove: (host: string) => void;
+}>): ReactElement | undefined {
+  if (whitelist.length === 0) return undefined;
+
+  return (
+    <details className="gg-card gg-details">
+      <summary className="gg-summary">
+        Skipped Sites ({whitelist.length})
+      </summary>
+      <div className="gg-whitelist">
+        {whitelist.map((host) => (
+          <div key={host} className="gg-row">
+            <span className="gg-host" title={host}>
+              {host}
+            </span>
+            <button
+              type="button"
+              className="gg-btn gg-btn-compact"
+              onClick={() => {
+                onRemove(host);
+              }}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+      </div>
+    </details>
   );
 }

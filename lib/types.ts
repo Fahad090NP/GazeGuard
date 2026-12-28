@@ -108,7 +108,6 @@ export type RuntimeMessage =
   | AnalyzeMediaRequest
   | AnalyzeBatchRequest
   | { type: "pingOffscreen" }
+  | { type: "purgePartialCache" }
   | { type: "getStats" }
-  | { type: "resetStats" }
-  | { type: "toggleSiteWhitelist"; hostname: string }
-  | { type: "togglePagePause" };
+  | { type: "resetStats" };
