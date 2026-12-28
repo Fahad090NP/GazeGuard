@@ -186,11 +186,14 @@ async function commitTasks(): Promise<TaskSpec[]> {
       label: "eslint (full repo)",
       args: ["x", "eslint", ".", "--max-warnings", "0"],
     });
-  } else if (lintPlan.files.length > 0) {
-    tasks.unshift({
-      label: `eslint (${String(lintPlan.files.length)} affected)`,
-      args: ["x", "eslint", "--max-warnings", "0", ...lintPlan.files],
-    });
+  } else {
+    const eslintFiles = lintPlan.files.filter((file) => /\.tsx?$/.test(file));
+    if (eslintFiles.length > 0) {
+      tasks.unshift({
+        label: `eslint (${String(eslintFiles.length)} affected)`,
+        args: ["x", "eslint", "--max-warnings", "0", ...eslintFiles],
+      });
+    }
   }
 
   // Verify formatting only for Bun-supported extensions to avoid parser errors

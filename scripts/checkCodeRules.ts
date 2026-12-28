@@ -1,18 +1,17 @@
-// Enforces repository comment, size, header, filename and source rules.
+// Enforces repository comment, size, header, filename, and source rules.
 
-import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+import { isIgnoredPath, ROOT } from "./ignore.ts";
+
 const MAX_LINES = 800;
 const MAX_COMMENT = 200;
 const COMMENT_BLOCK = 50;
-const SOURCE_DIRS = ["entrypoints", "lib", "scripts", "tests"];
-const SOURCE_EXTENSIONS = new Set([".ts", ".tsx"]);
-const STYLE_AND_DOC_EXTENSIONS = new Set([".css", ".html"]);
+const SOURCE_DIRS = ["entrypoints", "lib", "scripts", "tests", "rust"] as const;
+const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".rs"]);
+const STRUCTURED_EXTENSIONS = new Set([".css", ".html", ".jsonc", ".md"]);
 const BANNED_EXTENSIONS = new Set([
   ".mjs",
   ".cjs",
@@ -27,24 +26,41 @@ const FILENAME_EXCEPTIONS = new Set([
   "stylelint.config",
 ]);
 
+// Run git through Bun without swallowing failures
 function gitList(args: string[]): string[] {
-  const result = spawnSync("git", args, { cwd: ROOT, encoding: "utf8" });
-  if (result.status !== 0) return [];
-  return (result.stdout || "").split(/\r?\n/).filter(Boolean);
+  const result = Bun.spawnSync(["git", ...args], {
+    cwd: ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `git ${args.join(" ")} failed: ${result.stderr.toString().trim()}`,
+    );
+  }
+  return result.stdout
+    .toString()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
 }
 
 function walk(dir: string, out: string[]): void {
   if (!existsSync(dir)) return;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
-      walk(fullPath, out);
-    } else {
-      const ext = path.extname(entry.name);
-      if (SOURCE_EXTENSIONS.has(ext) || STYLE_AND_DOC_EXTENSIONS.has(ext)) {
-        out.push(path.relative(ROOT, fullPath).replaceAll("\\", "/"));
-      }
+  for (const entry of new Bun.Glob("**/*").scanSync(dir)) {
+    const fullPath = path.join(dir, entry);
+    const parts = fullPath.split(path.sep);
+    if (
+      parts.some(
+        (part) =>
+          part.startsWith(".") || part === "node_modules" || part === "target",
+      )
+    ) {
+      continue;
+    }
+    const ext = path.extname(fullPath);
+    if (SOURCE_EXTENSIONS.has(ext) || STRUCTURED_EXTENSIONS.has(ext)) {
+      out.push(path.relative(ROOT, fullPath).replaceAll("\\", "/"));
     }
   }
 }
@@ -54,16 +70,13 @@ function allSourceFiles(): string[] {
   for (const dir of SOURCE_DIRS) {
     walk(path.join(ROOT, dir), files);
   }
-
-  // Include root TypeScript configuration files
-  for (const entry of readdirSync(ROOT, { withFileTypes: true })) {
-    if (entry.isFile() && SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
-      files.push(entry.name);
-    }
+  for (const entry of new Bun.Glob("*").scanSync(ROOT)) {
+    if (SOURCE_EXTENSIONS.has(path.extname(entry))) files.push(entry);
   }
-  return files;
+  return [...new Set(files)];
 }
 
+// Rescan template continuations when an interpolation brace closes
 function handleCloseBrace(
   scanner: ts.Scanner,
   depths: number[],
@@ -112,6 +125,44 @@ function stepScanner(
   return scanner.scan();
 }
 
+// Mask string, template, and regex literals so detector patterns never match their own definitions
+function maskLiterals(text: string): string {
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    false,
+    ts.LanguageVariant.JSX,
+    text,
+  );
+  const parts: string[] = [];
+  const depths: number[] = [];
+  const state = { braceDepth: 0, file: "", text, issues: [] as string[] };
+  let cursor = 0;
+  let kind = scanner.scan();
+  while (kind !== ts.SyntaxKind.EndOfFileToken) {
+    if (kind === ts.SyntaxKind.SlashToken) {
+      kind = scanner.reScanSlashToken();
+    }
+    const start = scanner.getTokenStart();
+    const end = scanner.getTokenEnd();
+    const token = text.slice(start, end);
+    const isLiteral =
+      kind === ts.SyntaxKind.StringLiteral ||
+      kind === ts.SyntaxKind.NoSubstitutionTemplateLiteral ||
+      kind === ts.SyntaxKind.TemplateHead ||
+      kind === ts.SyntaxKind.TemplateMiddle ||
+      kind === ts.SyntaxKind.TemplateTail ||
+      kind === ts.SyntaxKind.RegularExpressionLiteral;
+    parts.push(
+      text.slice(cursor, start),
+      isLiteral ? token.replaceAll(/\S/g, " ") : token,
+    );
+    cursor = end;
+    kind = stepScanner(scanner, kind, depths, state);
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
+}
+
 function commentIssues(file: string, text: string): string[] {
   const issues: string[] = [];
   const scanner = ts.createScanner(
@@ -126,6 +177,31 @@ function commentIssues(file: string, text: string): string[] {
 
   while (kind !== ts.SyntaxKind.EndOfFileToken) {
     kind = stepScanner(scanner, kind, depths, state);
+  }
+  return issues;
+}
+
+// Rust strings may contain /* without opening a block comment, so scan outside quotes
+function rustBlockCommentIssues(file: string, text: string): string[] {
+  const issues: string[] = [];
+  let inString = false;
+  let line = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text.charAt(i);
+    if (char === "\n") {
+      line += 1;
+      inString = false;
+      continue;
+    }
+    if (char === '"' && text.charAt(i - 1) !== "\\") {
+      inString = !inString;
+      continue;
+    }
+    if (!inString && char === "/" && text.charAt(i + 1) === "*") {
+      issues.push(
+        `${file}:${String(line)}: block comment /* ... */ is not allowed`,
+      );
+    }
   }
   return issues;
 }
@@ -156,6 +232,29 @@ function checkCommentLine(
   return issues;
 }
 
+// Rules shared by TypeScript and Rust sources
+function checkSharedCodeLine(
+  file: string,
+  line: string,
+  lineNumber: number,
+): string[] {
+  const issues: string[] = [];
+  if (
+    /eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck/.test(line) &&
+    !/(?:--|:)\s*\S+/.test(line)
+  ) {
+    issues.push(
+      `${file}:${String(lineNumber)}: suppression needs a written reason`,
+    );
+  }
+  if (/TODO|FIXME/.test(line) && !/#\d+|https?:\/\//.test(line)) {
+    issues.push(
+      `${file}:${String(lineNumber)}: TODO/FIXME needs an issue reference`,
+    );
+  }
+  return issues;
+}
+
 function checkCodeLine(
   file: string,
   line: string,
@@ -169,16 +268,46 @@ function checkCodeLine(
     issues.push(`${file}:${String(lineNumber)}: debugger is not allowed`);
   }
   if (
-    /eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck/.test(line) &&
-    !/(?:--|:)\s*\S+/.test(line)
+    /\.catch\s*\(\s*\(\s*\)\s*=>\s*(?:\{\s*\}|false|void\s+0)\s*\)/.test(line)
   ) {
     issues.push(
-      `${file}:${String(lineNumber)}: suppression needs a written reason`,
+      `${file}:${String(lineNumber)}: silent catch callback must handle the error`,
     );
   }
-  if (/TODO|FIXME/.test(line) && !/#\d+|https?:\/\//.test(line)) {
+  return [...issues, ...checkSharedCodeLine(file, line, lineNumber)];
+}
+
+// Rust forbids panics, unsafe without justification, and debug output
+function checkRustLine(
+  file: string,
+  line: string,
+  lineNumber: number,
+  previous: string,
+): string[] {
+  const issues = checkSharedCodeLine(file, line, lineNumber);
+  if (/\bunsafe\b/.test(line) && !`${previous} ${line}`.includes("SAFETY:")) {
     issues.push(
-      `${file}:${String(lineNumber)}: TODO/FIXME needs an issue reference`,
+      `${file}:${String(lineNumber)}: unsafe requires a SAFETY comment`,
+    );
+  }
+  if (/\.unwrap\s*\(/.test(line)) {
+    issues.push(
+      `${file}:${String(lineNumber)}: unwrap is forbidden; use ? or expect with reason`,
+    );
+  }
+  if (/\.expect\s*\(\s*(?:""|\)|[^"])/.test(line)) {
+    issues.push(
+      `${file}:${String(lineNumber)}: expect requires a written reason`,
+    );
+  }
+  if (/\b(?:dbg|println|eprintln)!\s*\(/.test(line)) {
+    issues.push(
+      `${file}:${String(lineNumber)}: debug and print macros are forbidden`,
+    );
+  }
+  if (/#!?\[allow\(/.test(line) && !/(?:--|:|\/\/)\s*\S+/.test(line)) {
+    issues.push(
+      `${file}:${String(lineNumber)}: lint allowance needs a written reason`,
     );
   }
   return issues;
@@ -211,22 +340,44 @@ function checkBlockCoverage(
   return issues;
 }
 
+interface LineContext {
+  file: string;
+  line: string;
+  codeLine: string;
+  previous: string;
+}
+
+function lineRuleIssues(context: LineContext, lineNumber: number): string[] {
+  const { file, line, codeLine, previous } = context;
+  const trimmed = line.trim();
+  if (trimmed.startsWith("//") || trimmed.startsWith("{/*")) {
+    return checkCommentLine(file, line, lineNumber, previous);
+  }
+  if (file.endsWith(".rs")) {
+    return checkRustLine(file, line, lineNumber, previous);
+  }
+  return checkCodeLine(file, codeLine, lineNumber);
+}
+
+// Check per-line rules using masked code lines and collect comment line numbers
 function ruleIssues(file: string, text: string): string[] {
-  if (file.endsWith("checkCodeRules.ts")) return [];
-  const issues: string[] = [];
   const lines = text.split(/\r?\n/);
+  const maskedLines = (file.endsWith(".rs") ? text : maskLiterals(text)).split(
+    /\r?\n/,
+  );
   const comments = new Set<number>();
+  const issues: string[] = [];
 
   for (const [index, line] of lines.entries()) {
     const lineNumber = index + 1;
-    const trimmed = line.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("{/*")) {
+    if (line.trim().startsWith("//") || line.trim().startsWith("{/*")) {
       comments.add(lineNumber);
-      const previous = lines.at(lineNumber - 2)?.trim() ?? "";
-      issues.push(...checkCommentLine(file, line, lineNumber, previous));
-      continue;
     }
-    issues.push(...checkCodeLine(file, line, lineNumber));
+    const previous = lines.at(lineNumber - 2)?.trim() ?? "";
+    const codeLine = maskedLines.at(index) ?? "";
+    issues.push(
+      ...lineRuleIssues({ file, line, codeLine, previous }, lineNumber),
+    );
   }
 
   issues.push(...checkBlockCoverage(file, lines.length, comments));
@@ -239,82 +390,89 @@ function ruleIssues(file: string, text: string): string[] {
   return issues;
 }
 
-function checkLineFormatting(file: string, lines: string[]): string[] {
+// Limit blank runs to a single line throughout the file
+function checkBlankLines(file: string, lines: string[]): string[] {
   const issues: string[] = [];
   let consecutiveBlanks = 0;
-
   for (const [index, rawLine] of lines.entries()) {
-    const curr = rawLine.trim();
-    const next = lines.at(index + 1)?.trim() ?? "";
-    if (curr.startsWith("//") && next.startsWith("//")) {
-      issues.push(`${file}:${String(index + 1)}: consecutive comment lines`);
-    }
-    if (curr === "") {
-      consecutiveBlanks++;
-      if (consecutiveBlanks > 1 && index < lines.length - 1) {
-        issues.push(
-          `${file}:${String(index + 1)}: more than 1 consecutive blank line`,
-        );
-      }
-    } else {
+    if (rawLine.trim() !== "") {
       consecutiveBlanks = 0;
+      continue;
+    }
+    consecutiveBlanks++;
+    if (consecutiveBlanks > 1 && index < lines.length - 1) {
+      issues.push(
+        `${file}:${String(index + 1)}: more than 1 consecutive blank line`,
+      );
     }
   }
   return issues;
 }
 
+// Enforce one blank line between standalone comments and between blocks
+function checkLineFormatting(file: string, lines: string[]): string[] {
+  const issues: string[] = [];
+  for (const [index, rawLine] of lines.entries()) {
+    const curr = rawLine.trim();
+    const next = lines.at(index + 1)?.trim() ?? "";
+    const rustDocRun =
+      file.endsWith(".rs") && curr.startsWith("///") && next.startsWith("///");
+    if (curr.startsWith("//") && next.startsWith("//") && !rustDocRun) {
+      issues.push(`${file}:${String(index + 1)}: consecutive comment lines`);
+    }
+  }
+  return [...issues, ...checkBlankLines(file, lines)];
+}
+
 function checkHeader(file: string, lines: string[]): string[] {
-  if (lines.length === 0) return [];
-  if (!lines.at(0)?.trim().startsWith("//")) {
+  const first = lines.at(0)?.trim() ?? "";
+  if (
+    !first.startsWith("//") ||
+    (first.startsWith("//!") && !file.endsWith(".rs"))
+  ) {
     return [`${file}:1: missing file header comment`];
   }
+
+  // Every file header must be followed by exactly one blank line
   if (lines.length < 2 || (lines.at(1)?.trim().length ?? 0) > 0) {
     return [`${file}:2: file header needs a blank line after it`];
   }
   return [];
 }
 
-function structuralIssues(file: string, text: string): string[] {
-  const issues: string[] = [];
-  const lines = text.split(/\r?\n/);
-  if (lines.length > MAX_LINES) {
-    issues.push(
-      `${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`,
-    );
-  }
-
-  issues.push(...checkHeader(file, lines), ...checkLineFormatting(file, lines));
+function checkFilename(file: string): string[] {
   const base =
     file
       .split("/")
       .pop()
       ?.replace(/\.d\.ts$/, "")
-      .replace(/\.(test\.)?tsx?$/, "") ?? "";
-  if (!FILENAME_EXCEPTIONS.has(base) && !/^[a-z][a-zA-Z0-9]*$/.test(base)) {
-    issues.push(`${file}: filename is not camelCase`);
+      .replace(/\.(test\.)?tsx?$/, "")
+      .replace(/\.rs$/, "") ?? "";
+  if (FILENAME_EXCEPTIONS.has(base)) return [];
+  if (file.endsWith(".rs")) {
+    return /^[a-z][a-z0-9_]*$/.test(base)
+      ? []
+      : [`${file}: Rust filename is not snake_case`];
   }
-  return issues;
+  return /^[a-z][a-zA-Z0-9]*$/.test(base)
+    ? []
+    : [`${file}: filename is not camelCase`];
 }
 
-function resolveTargets(staged: boolean, explicit: string[]): string[] {
-  if (explicit.length > 0) return explicit;
-  if (staged) {
-    return gitList(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]);
-  }
-  return allSourceFiles();
+// Enforce line budget, header, comment layout, and naming conventions
+function structuralIssues(file: string, text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  return [
+    ...(lines.length > MAX_LINES
+      ? [`${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`]
+      : []),
+    ...checkHeader(file, lines),
+    ...checkLineFormatting(file, lines),
+    ...checkFilename(file),
+  ];
 }
 
-const staged = process.argv.includes("--staged");
-const explicit = process.argv
-  .slice(2)
-  .filter((arg) => !arg.startsWith("--"))
-  .map((arg) => arg.replaceAll("\\", "/"));
-const trackedFiles = resolveTargets(staged, explicit);
-const sourceFiles = trackedFiles.filter((file) =>
-  SOURCE_EXTENSIONS.has(path.extname(file)),
-);
-
-function styleOrHtmlIssues(file: string, ext: string, text: string): string[] {
+function styleOrDocIssues(file: string, ext: string, text: string): string[] {
   const lines = text.split(/\r?\n/);
   const issues: string[] = [];
   if (lines.length > MAX_LINES) {
@@ -332,21 +490,45 @@ function styleOrHtmlIssues(file: string, ext: string, text: string): string[] {
   return issues;
 }
 
-const issues = trackedFiles.flatMap((file) => {
-  if (file.startsWith("tmp/") || file.startsWith("public/ort/")) return [];
+function resolveTargets(staged: boolean, explicit: string[]): string[] {
+  if (explicit.length > 0) return explicit;
+  if (staged) {
+    return gitList(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]);
+  }
+  return allSourceFiles();
+}
+
+const staged = Bun.argv.includes("--staged");
+const explicit = Bun.argv
+  .slice(2)
+  .filter((arg) => !arg.startsWith("--"))
+  .map((arg) => arg.replaceAll("\\", "/"));
+const trackedFiles = resolveTargets(staged, explicit);
+const sourceFiles = trackedFiles.filter((file) =>
+  SOURCE_EXTENSIONS.has(path.extname(file)),
+);
+
+// Vendored and git-ignored files are excluded through the central ignore list
+const texts = await Promise.all(
+  trackedFiles
+    .filter((file) => !isIgnoredPath(file))
+    .map(
+      async (file) =>
+        [file, await Bun.file(path.join(ROOT, file)).text()] as const,
+    ),
+);
+const issues = texts.flatMap(([file, text]) => {
   const ext = path.extname(file);
   if (BANNED_EXTENSIONS.has(ext)) {
-    return [`${file}: banned ${ext} extension; use .ts or .tsx`];
+    return [`${file}: banned ${ext} extension; use .ts, .tsx, or .rs`];
   }
-  if (STYLE_AND_DOC_EXTENSIONS.has(ext)) {
-    const text = readFileSync(path.join(ROOT, file), "utf8");
-    return styleOrHtmlIssues(file, ext, text);
-  }
+  if (STRUCTURED_EXTENSIONS.has(ext)) return styleOrDocIssues(file, ext, text);
   if (!SOURCE_EXTENSIONS.has(ext)) return [];
-  const text = readFileSync(path.join(ROOT, file), "utf8");
   return [
     ...structuralIssues(file, text),
-    ...commentIssues(file, text),
+    ...(file.endsWith(".rs")
+      ? rustBlockCommentIssues(file, text)
+      : commentIssues(file, text)),
     ...ruleIssues(file, text),
   ];
 });
