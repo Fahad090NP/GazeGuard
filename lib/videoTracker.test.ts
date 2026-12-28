@@ -1,7 +1,8 @@
-// Unit tests for IoU video track smoothing and missed-frame persistence.
+// Unit tests for IoU video track smoothing, persistence, and frame-diff skipping.
 
 import { describe, expect, it } from "bun:test";
 
+import { computeFrameDiff } from "./mediaProcessor.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 
 describe("updateVideoTracks", () => {
@@ -25,5 +26,18 @@ describe("updateVideoTracks", () => {
     const t3 = updateVideoTracks(t2, []);
     expect(t3).toHaveLength(1);
     expect(t3[0]?.missed).toBe(1);
+  });
+});
+
+// Verify 16x16 luma frame diff distinguishes static frames from scene cuts
+describe("computeFrameDiff", () => {
+  it("returns near-zero diff for static frames and high diff for scene changes", () => {
+    const frameA = new Uint8Array(256).fill(100);
+    const frameNear = new Uint8Array(256).fill(102);
+    const frameCut = new Uint8Array(256).fill(210);
+
+    expect(computeFrameDiff(frameA, frameA)).toBe(0);
+    expect(computeFrameDiff(frameA, frameNear)).toBe(2);
+    expect(computeFrameDiff(frameA, frameCut)).toBe(110);
   });
 });

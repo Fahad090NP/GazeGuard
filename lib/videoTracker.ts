@@ -1,11 +1,16 @@
-// Per-video throttled frame sampling and temporal hysteresis controller.
+// Per-video throttled frame sampling, frame-diff skipping, and temporal hysteresis controller.
 
 import { applyDecision, clearBlur } from "./blurController.ts";
 import {
   VIDEO_NEGATIVE_THRESHOLD,
   VIDEO_POSITIVE_THRESHOLD,
 } from "./constants.ts";
-import { captureVideoFrameDataUrl } from "./mediaProcessor.ts";
+import {
+  captureFrameSignature,
+  captureVideoFrameDataUrl,
+  computeFrameDiff,
+  FRAME_SIGNATURE_LENGTH,
+} from "./mediaProcessor.ts";
 import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
@@ -28,33 +33,42 @@ export interface TrackVideoOptions {
 type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 
 const IDLE_CHECK_MS = 1000;
+const TAINT_BACKOFF_MS = 5000;
+const FRAME_DIFF_SKIP_THRESHOLD = 4.5;
+const FRAME_RECHECK_INTERVAL_MS = 1500;
+const TRACK_MATCH_IOU = 0.25;
+const TRACK_MAX_MISSED = 2;
+const TRACK_EMA_ALPHA = 0.65;
 
 export interface VideoTrack {
   box: NormalizedBox;
   missed: number;
 }
 
-// Track per-video sampling state without mutating DOM attributes
+// Track per-video sampling, frame-diff signature, and temporal state without DOM mutations
 interface VideoState {
   video: HTMLVideoElement;
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
+  sigCtx: CanvasRenderingContext2D;
+  prevSig: Uint8Array;
+  currSig: Uint8Array;
+  hasPrevSig: boolean;
+  lastAnalyzedMs: number;
+  lastResponse: AnalyzeMediaResponse | undefined;
   options: VideoLoopOptions;
   visible: boolean;
   inFlight: boolean;
   lastSampleMs: number;
   positiveStreak: number;
   negativeStreak: number;
+  captureFailures: number;
   initialSampled: boolean;
-  disposed: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
   tracks: VideoTrack[];
 }
 
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
-const TRACK_MATCH_IOU = 0.25;
-const TRACK_MAX_MISSED = 2;
-const TRACK_EMA_ALPHA = 0.65;
 
 function boxIou(a: NormalizedBox, b: NormalizedBox): number {
   const ix1 = Math.max(a.x, b.x);
@@ -177,7 +191,7 @@ function clearScheduledTick(state: VideoState): void {
 // Schedule a single timer per video instead of waking on every rendered frame
 function scheduleTick(state: VideoState, delayMs: number): void {
   clearScheduledTick(state);
-  if (state.disposed) return;
+  if (!state.video.isConnected) return;
   state.timer = setTimeout(
     () => {
       state.timer = undefined;
@@ -187,18 +201,53 @@ function scheduleTick(state: VideoState, delayMs: number): void {
   );
 }
 
+// Skip IPC and ML when a static/unchanged frame matches the previous analyzed fingerprint
+function canSkipUnchangedFrame(state: VideoState, now: number): boolean {
+  if (
+    !state.lastResponse ||
+    !state.hasPrevSig ||
+    now - state.lastAnalyzedMs >= FRAME_RECHECK_INTERVAL_MS
+  ) {
+    return false;
+  }
+  const captured = captureFrameSignature(
+    state.video,
+    state.sigCtx,
+    state.currSig,
+  );
+  if (!captured) return false;
+  return (
+    computeFrameDiff(state.prevSig, state.currSig) < FRAME_DIFF_SKIP_THRESHOLD
+  );
+}
+
 async function sampleVideoFrame(
   state: VideoState,
   analyze: AnalyzeFn,
   now: number,
 ): Promise<void> {
+  if (canSkipUnchangedFrame(state, now)) {
+    state.lastSampleMs = now;
+    return;
+  }
+
   const dataUrl = captureVideoFrameDataUrl(
     state.video,
     state.canvas,
     state.ctx,
   );
-  if (!dataUrl) return;
+  if (!dataUrl) {
+    state.captureFailures += 1;
+    state.lastSampleMs = now;
+    return;
+  }
 
+  state.captureFailures = 0;
+  state.hasPrevSig = captureFrameSignature(
+    state.video,
+    state.sigCtx,
+    state.prevSig,
+  );
   state.inFlight = true;
   state.lastSampleMs = now;
   try {
@@ -211,6 +260,8 @@ async function sampleVideoFrame(
     });
     if (response.ok) {
       state.initialSampled = true;
+      state.lastAnalyzedMs = now;
+      state.lastResponse = response;
       applyTemporalDecision(state, response.decision.shouldBlur, response);
     }
   } finally {
@@ -231,7 +282,10 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
     return { nextDelay: IDLE_CHECK_MS, shouldSample: false };
   }
 
-  const intervalMs = 1000 / Math.max(1, settings.maxVideoFps);
+  // Back off polling on tainted/DRM videos that repeatedly fail canvas capture
+  const baseInterval = 1000 / Math.max(1, settings.maxVideoFps);
+  const intervalMs =
+    state.captureFailures >= 3 ? TAINT_BACKOFF_MS : baseInterval;
   if (state.inFlight) return { nextDelay: intervalMs, shouldSample: false };
 
   const waitMs = state.lastSampleMs + intervalMs - performance.now();
@@ -243,10 +297,7 @@ async function processTick(state: VideoState): Promise<void> {
   let nextDelay = IDLE_CHECK_MS;
   try {
     const { video, options } = state;
-    if (state.disposed || !video.isConnected) {
-      state.disposed = true;
-      return;
-    }
+    if (!video.isConnected) return;
 
     const settings = options.getSettings();
     if (!options.isSiteActive() || !settings.blurVideos) {
@@ -262,12 +313,25 @@ async function processTick(state: VideoState): Promise<void> {
   } catch (error) {
     console.warn("[GazeGuard] Video tick failed:", error);
   } finally {
-    // Always keep the loop alive, even after a transient capture or IPC failure
+    // Pause silently while detached and resume automatically if SPA reparents the element
     scheduleTick(state, nextDelay);
   }
 }
 
-// Start or update visibility for a video element without mutating its DOM attributes
+// Check whether a video already has live frame tracking so poster scans never overwrite it
+export function isVideoActivelyTracked(video: HTMLVideoElement): boolean {
+  const state = trackers.get(video);
+  return Boolean(state && (state.initialSampled || !video.paused));
+}
+
+function createSignatureContext(): CanvasRenderingContext2D | undefined {
+  const sigCanvas = document.createElement("canvas");
+  sigCanvas.width = 16;
+  sigCanvas.height = 16;
+  return sigCanvas.getContext("2d", { willReadFrequently: true }) ?? undefined;
+}
+
+// Start or resume tracking for a video element without mutating its DOM attributes
 export function trackVideoElement(options: TrackVideoOptions): void {
   const existing = trackers.get(options.video);
   if (existing) {
@@ -280,12 +344,19 @@ export function trackVideoElement(options: TrackVideoOptions): void {
 
   const canvas = document.createElement("canvas");
   const ctx = canvas.getContext("2d");
-  if (!ctx) return;
+  const sigCtx = createSignatureContext();
+  if (!ctx || !sigCtx) return;
 
   const state: VideoState = {
     video: options.video,
     canvas,
     ctx,
+    sigCtx,
+    prevSig: new Uint8Array(FRAME_SIGNATURE_LENGTH),
+    currSig: new Uint8Array(FRAME_SIGNATURE_LENGTH),
+    hasPrevSig: false,
+    lastAnalyzedMs: 0,
+    lastResponse: undefined,
     options: {
       getSettings: options.getSettings,
       isSiteActive: options.isSiteActive,
@@ -296,21 +367,26 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     lastSampleMs: 0,
     positiveStreak: 0,
     negativeStreak: 0,
+    captureFailures: 0,
     initialSampled: false,
-    disposed: false,
     timer: undefined,
     tracks: [],
   };
 
-  // Sample freshly decoded or seeked frames immediately even while paused
-  const invalidatePausedSample = (): void => {
+  // Sample immediately on playback start, frame load, or seek without waiting for idle polling
+  const triggerImmediateSample = (): void => {
     state.initialSampled = false;
-    if (state.visible) scheduleTick(state, 0);
+    state.hasPrevSig = false;
+    state.captureFailures = 0;
+    if (state.visible && state.video.isConnected) {
+      scheduleTick(state, 0);
+    }
   };
-  options.video.addEventListener("loadeddata", invalidatePausedSample);
-  options.video.addEventListener("seeked", invalidatePausedSample);
+  options.video.addEventListener("loadeddata", triggerImmediateSample);
+  options.video.addEventListener("seeked", triggerImmediateSample);
+  options.video.addEventListener("play", triggerImmediateSample);
+  options.video.addEventListener("playing", triggerImmediateSample);
 
-  // Initialize per-video offscreen canvas and start the throttled frame loop
   trackers.set(options.video, state);
   scheduleTick(state, 0);
 }

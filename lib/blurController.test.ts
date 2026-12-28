@@ -1,12 +1,37 @@
-// Unit tests for blur overlay object-fit mapping and overlapping box merging.
+// Unit tests for blur preload selectors, object-fit mapping, and overlapping box merging.
 
 import { describe, expect, it } from "bun:test";
 
 import {
+  buildPreloadSelector,
   computeRenderedContentBox,
   mergeOverlappingRegions,
 } from "./blurController.ts";
+import { DEFAULT_SETTINGS } from "./constants.ts";
 
+describe("buildPreloadSelector", () => {
+  it("emits preload selectors only for enabled media types", () => {
+    const allEnabled = buildPreloadSelector(DEFAULT_SETTINGS);
+    expect(allEnabled).toContain("img:not([data-gg-checked])");
+    expect(allEnabled).toContain("video:not([data-gg-checked])");
+    expect(allEnabled).toContain("background-image");
+
+    const imagesOnly = buildPreloadSelector({
+      ...DEFAULT_SETTINGS,
+      blurVideos: false,
+      blurBackgrounds: false,
+    });
+    expect(imagesOnly).toBe("img:not([data-gg-checked])");
+
+    const videosOnly = buildPreloadSelector({
+      ...DEFAULT_SETTINGS,
+      blurImages: false,
+    });
+    expect(videosOnly).toBe("video:not([data-gg-checked])");
+  });
+});
+
+// Verify object-fit mapping across image and video aspect ratios
 describe("computeRenderedContentBox", () => {
   it("maps object-fit cover and contain bounds accurately", () => {
     const rect = { left: 10, top: 20, width: 200, height: 200 };

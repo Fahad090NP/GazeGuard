@@ -1,6 +1,9 @@
-// Safe pixel capture and media key generation for images, canvases, and videos.
+// Fast JPEG pixel capture, frame-diff fingerprinting, and media key helpers.
 
 import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
+
+const FRAME_SIG_SIZE = 16;
+const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
 
 let sharedCaptureCanvas: HTMLCanvasElement | undefined;
 let sharedCaptureCtx: CanvasRenderingContext2D | undefined;
@@ -31,7 +34,7 @@ function scaledDimensions(
   };
 }
 
-// Encode same-origin image or canvas pixels to a compact data URL, returning undefined on CORS taint
+// Encode same-origin image or canvas pixels to fast JPEG data URL, returning undefined on CORS taint
 export function captureImageDataUrl(
   source: HTMLImageElement | HTMLCanvasElement,
   naturalWidth: number,
@@ -47,12 +50,13 @@ export function captureImageDataUrl(
       ctx.clearRect(0, 0, dims.width, dims.height);
     }
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/webp", 0.72);
+    return canvas.toDataURL("image/jpeg", 0.78);
   } catch {
     return undefined;
   }
 }
 
+// Capture a video frame as fast JPEG (3-5x faster than WebP on main thread)
 export function captureVideoFrameDataUrl(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
@@ -66,11 +70,48 @@ export function captureVideoFrameDataUrl(
       canvas.height = dims.height;
     }
     ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/webp", 0.7);
+    return canvas.toDataURL("image/jpeg", 0.76);
   } catch {
     return undefined;
   }
 }
+
+// Compute a 16x16 luma fingerprint for cheap video frame-similarity skipping
+export function captureFrameSignature(
+  video: HTMLVideoElement,
+  sigCtx: CanvasRenderingContext2D,
+  target: Uint8Array,
+): boolean {
+  if (video.videoWidth <= 0 || video.videoHeight <= 0) return false;
+  try {
+    sigCtx.drawImage(video, 0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
+    const { data } = sigCtx.getImageData(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
+    let offset = 0;
+    for (let i = 0; i < FRAME_SIG_PIXELS; i += 1) {
+      const r = data[offset + 0] ?? 0;
+      const g = data[offset + 1] ?? 0;
+      const b = data[offset + 2] ?? 0;
+      target[i + 0] = (r * 77 + g * 150 + b * 29) >> 8;
+      offset += 4;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Compute Mean Absolute Difference [0..255] between two equal-length frame luma signatures
+export function computeFrameDiff(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.length, b.length);
+  if (len === 0) return 255;
+  let total = 0;
+  for (let i = 0; i < len; i += 1) {
+    total += Math.abs((a[i + 0] ?? 0) - (b[i + 0] ?? 0));
+  }
+  return total / len;
+}
+
+export const FRAME_SIGNATURE_LENGTH = FRAME_SIG_PIXELS;
 
 // Compute a fast deterministic hash across sampled base64 payload bytes
 export function hashMediaData(value: string): string {
