@@ -82,14 +82,21 @@ interface ExtensionDomApi {
   openOrClosedShadowRoot?: (element: Element) => ShadowRoot | undefined;
 }
 
-// Access both open and closed shadow roots when the extension DOM helper is available
+function resolveExtensionDomApi(): ExtensionDomApi | undefined {
+  const nsBrowser = Reflect.get(globalThis, "browser") as
+    { dom?: ExtensionDomApi } | undefined;
+  if (nsBrowser?.dom) return nsBrowser.dom;
+  const nsChrome = Reflect.get(globalThis, "chrome") as
+    { dom?: ExtensionDomApi } | undefined;
+  return nsChrome?.dom;
+}
+
+// Access both open and closed shadow roots in Chrome and Firefox extension contexts
 export function getShadowRoot(element: Element): ShadowRoot | undefined {
-  const extBrowser = (globalThis as { browser?: { dom?: ExtensionDomApi } })
-    .browser;
-  const openOrClosed = extBrowser?.dom?.openOrClosedShadowRoot;
-  if (openOrClosed) {
+  const domApi = resolveExtensionDomApi();
+  if (domApi?.openOrClosedShadowRoot) {
     try {
-      const closed = openOrClosed(element);
+      const closed = domApi.openOrClosedShadowRoot(element);
       if (closed) return closed;
     } catch (error: unknown) {
       console.warn("domScanner: openOrClosedShadowRoot failed", error);
@@ -361,7 +368,7 @@ export function collectShadowRoots(root: ParentNode): ShadowRoot[] {
   const shadows: ShadowRoot[] = [];
   if (root instanceof Element) {
     const ownShadow = getShadowRoot(root);
-    if (ownShadow) shadows.push(ownShadow);
+    if (ownShadow) shadows.push(ownShadow, ...collectShadowRoots(ownShadow));
   }
   for (const el of root.querySelectorAll("*")) {
     const shadow = getShadowRoot(el);
@@ -375,8 +382,10 @@ export function collectShadowRoots(root: ParentNode): ShadowRoot[] {
 // Collect all candidate media elements across document, SVG images, and Shadow DOM roots
 export function collectMediaElements(root: ParentNode): MediaElement[] {
   const results: MediaElement[] = [];
-  if (root instanceof Element && isCandidateMedia(root)) {
-    results.push(root);
+  if (root instanceof Element) {
+    if (isCandidateMedia(root)) results.push(root);
+    const ownShadow = getShadowRoot(root);
+    if (ownShadow) collectFromRoot(ownShadow, results);
   }
   collectFromRoot(root, results);
   return results;

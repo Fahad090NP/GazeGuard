@@ -87,13 +87,21 @@ export function buildBlurCss(
 ): string {
   const blurFilter = buildElementFilter(settings);
   const regionBody = buildRegionOverlayBody(settings, blurFilter);
+  const isProtectionActive = activeForSite && settings.status === "active";
   const preloadSelector =
-    activeForSite && settings.status === "active" && settings.blurryStart
+    isProtectionActive && settings.blurryStart
       ? buildPreloadSelector(settings)
       : "";
   const preloadRule = preloadSelector
     ? `
 ${preloadSelector} {
+  animation: gg-pending-failsafe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;
+}
+`
+    : "";
+  const pendingRule = isProtectionActive
+    ? `
+.${CLASS_PENDING} {
   animation: gg-pending-failsafe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;
 }
 `
@@ -115,9 +123,7 @@ html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover,
   100% { filter: none; }
 }
 ${preloadRule}
-.${CLASS_PENDING} {
-  animation: gg-pending-failsafe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;
-}
+${pendingRule}
 .${CLASS_BLUR} {
   filter: ${blurFilter} !important;
   transition: filter 0.16s ease !important;

@@ -27,6 +27,10 @@ import {
   isSvgImageElement,
   type MediaElement,
 } from "./domScanner.ts";
+import {
+  type CachedPrediction,
+  isCachedPredictionSufficient,
+} from "./predictionStore.ts";
 import type {
   DetectionDecision,
   GazeGuardSettings,
@@ -52,7 +56,7 @@ interface RegionRecord {
 }
 
 // Weak and bounded registries tracking blurred elements, Shadow DOMs, and fullscreen fallbacks
-const rawPredictions = new WeakMap<MediaElement, RawPrediction>();
+const trackedPredictions = new WeakMap<MediaElement, CachedPrediction>();
 const trackedElements = new Set<MediaElement>();
 const trackedShadowRoots = new Set<ShadowRoot>();
 const regionRecords = new Map<MediaElement, RegionRecord>();
@@ -559,11 +563,12 @@ export function applyDecision(
   element: MediaElement,
   decision: DetectionDecision,
   raw?: RawPrediction,
+  stagesRun?: number,
 ): void {
   trackedElements.add(element);
   pruneDetachedTracked();
   if (raw) {
-    rawPredictions.set(element, raw);
+    trackedPredictions.set(element, { raw, stagesRun: stagesRun ?? 0 });
   }
   element.classList.remove(CLASS_PENDING);
   element.dataset["ggChecked"] = "1";
@@ -665,12 +670,13 @@ function isMediaTypeEnabled(
   return settings.blurImages && settings.blurBackgrounds;
 }
 
-// Re-evaluate all previously scanned elements when settings change without re-running ML
+// Re-evaluate tracked elements in memory and report whether any need a deeper ML rescan
 export function reevaluateTrackedElements(
   settings: GazeGuardSettings,
   activeForSite: boolean,
-): void {
+): boolean {
   syncBlurStyles(settings, activeForSite);
+  let needsRescan = false;
 
   for (const element of trackedElements) {
     if (!element.isConnected) {
@@ -683,10 +689,14 @@ export function reevaluateTrackedElements(
       continue;
     }
 
-    // Re-run policy evaluation in memory using cached raw model predictions
-    const raw = rawPredictions.get(element);
-    if (raw) {
-      applyDecision(element, evaluatePrediction(raw, settings));
+    // Re-run policy evaluation in memory and flag elements whose cached stages are now insufficient
+    const entry = trackedPredictions.get(element);
+    if (entry) {
+      if (!isCachedPredictionSufficient(entry, settings)) {
+        needsRescan = true;
+      }
+      applyDecision(element, evaluatePrediction(entry.raw, settings));
     }
   }
+  return needsRescan;
 }

@@ -74,6 +74,7 @@ function isEngineStatus(value: unknown): value is EngineStatus {
 
 function formatEngineLabel(engine: EngineStatus | undefined): string {
   if (!engine || engine.status === "loading") return UI_TEXT.engineLoading;
+  if (engine.status === "error") return UI_TEXT.engineError;
   return engine.backend === "webgpu"
     ? UI_TEXT.engineWebGpu
     : UI_TEXT.engineWasm;
@@ -89,7 +90,7 @@ async function fetchActiveTabBlurred(tabId: number): Promise<number> {
   const res = await browser.tabs.sendMessage<
     { type: string },
     { blurred?: number } | undefined
-  >(tabId, { type: "getTabStats" });
+  >(tabId, { type: "getTabStats" }, { frameId: 0 });
   return typeof res?.blurred === "number" ? res.blurred : 0;
 }
 
@@ -106,8 +107,10 @@ function App(): ReactElement {
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
+  const pendingDraftRef = useRef<GazeGuardSettings | undefined>(undefined);
 
   useEffect(() => {
+    // Hydrate settings, global stats, engine backend status, and active-tab blur count
     loadSettings().then(setSettings).catch(logFailure("loadSettings"));
 
     browser.runtime
@@ -136,7 +139,11 @@ function App(): ReactElement {
       changes: Record<string, unknown>,
       areaName: string,
     ): void => {
-      if (areaName === "sync" && Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
+      if (
+        areaName === "sync" &&
+        Reflect.has(changes, SETTINGS_STORAGE_KEY) &&
+        saveTimerRef.current === undefined
+      ) {
         loadSettings().then(setSettings).catch(logFailure("loadSettings"));
       }
       if (areaName === "local" && Reflect.has(changes, STATS_STORAGE_KEY)) {
@@ -144,9 +151,24 @@ function App(): ReactElement {
       }
     };
 
-    // React to live settings and stats writes directly via storage events instead of timer polling
+    const flushPendingDraft = (): void => {
+      if (saveTimerRef.current !== undefined) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = undefined;
+      }
+      const draft = pendingDraftRef.current;
+      if (draft) {
+        pendingDraftRef.current = undefined;
+        saveSettings(draft).catch(logFailure("saveSettings"));
+      }
+    };
+
+    // React to live settings and stats writes and flush pending slider drags if popup closes early
     browser.storage.onChanged.addListener(handleStorageChange);
+    globalThis.addEventListener("pagehide", flushPendingDraft);
     return () => {
+      flushPendingDraft();
+      globalThis.removeEventListener("pagehide", flushPendingDraft);
       browser.storage.onChanged.removeListener(handleStorageChange);
     };
   }, []);
@@ -157,6 +179,7 @@ function App(): ReactElement {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = undefined;
     }
+    pendingDraftRef.current = undefined;
     setSettings(next);
     saveSettings(next).catch(logFailure("saveSettings"));
   };
@@ -164,11 +187,13 @@ function App(): ReactElement {
   // Debounce continuous slider drags to prevent excessive sync storage writes
   const saveDebounced = (next: GazeGuardSettings): void => {
     setSettings(next);
+    pendingDraftRef.current = next;
     if (saveTimerRef.current !== undefined) {
       clearTimeout(saveTimerRef.current);
     }
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = undefined;
+      pendingDraftRef.current = undefined;
       saveSettings(next).catch(logFailure("saveSettings"));
     }, 100);
   };
@@ -217,7 +242,13 @@ function App(): ReactElement {
           >
             {statusLabel}
           </span>
-          <span className="gg-pill gg-pill-engine">
+          <span
+            className={cx(
+              "gg-pill",
+              "gg-pill-engine",
+              engine?.status === "error" && "gg-pill-paused",
+            )}
+          >
             {formatEngineLabel(engine)}
           </span>
         </div>
@@ -242,6 +273,7 @@ function App(): ReactElement {
           isWhitelisted={isWhitelisted}
           onRescan={handleRescanPage}
           onToggleSite={() => {
+            // Persist active-site whitelist change immediately on button click
             saveImmediate({
               ...settings,
               whitelist: toggleWhitelistHost(settings.whitelist, hostname),

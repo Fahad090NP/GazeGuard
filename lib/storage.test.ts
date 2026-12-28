@@ -22,6 +22,7 @@ describe("normalizeHostname", () => {
     expect(
       normalizeHostname("https://www.Example.com:8443/feed?tab=1#top"),
     ).toBe("example.com");
+    expect(normalizeHostname("[2001:db8::1]:8080")).toBe("[2001:db8::1]");
     expect(safeHostname("chrome://extensions")).toBe("");
     expect(safeHostname("about:blank")).toBe("");
     expect(safeHostname("https://news.ycombinator.com/item?id=1")).toBe(

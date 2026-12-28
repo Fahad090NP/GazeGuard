@@ -26,7 +26,7 @@ export default defineConfig({
     name: "GazeGuard",
     description:
       "Fast, privacy-first local AI content and face filter for the web.",
-    minimum_chrome_version: "116",
+    minimum_chrome_version: "119",
     permissions: ["storage", "offscreen", "contextMenus"],
     host_permissions: ["<all_urls>"],
     commands: {

@@ -21,9 +21,11 @@ import {
   getElementSize,
   getImageCacheKey,
   isGazeGuardOverlayNode,
+  readUnderlyingBackgroundImage,
   requiresVisibleRescan,
   resolveMediaMutationTarget,
   type StaticPayload,
+  stripGazeGuardClasses,
 } from "@/lib/contentMedia.ts";
 import {
   bumpQueueGeneration,
@@ -33,7 +35,7 @@ import {
   sendAnalyzeRequest,
   setContentQueueContext,
   tryApplyCachedPrediction,
-} from "@/lib/contentQueue.ts";
+} from "@/lib/contentQueue.ts"; // Batch queue and direct offscreen IPC helpers
 import {
   collectMediaElements,
   collectShadowRoots,
@@ -80,14 +82,18 @@ function tryApplyCachedImage(
   );
 }
 
-// Keep empty-src lazy images unchecked while clearing non-raster inline backgrounds immediately
+// Keep empty-src lazy images unchecked while clearing skippable SVG and inline backgrounds
 function handleMissingStaticPayload(element: MediaElement): void {
   if (element instanceof HTMLImageElement) {
     const src = element.currentSrc || element.src;
     if (src && element.complete) markElementChecked(element);
     return;
   }
-  if (element instanceof HTMLElement && element.style.backgroundImage) {
+  if (isSvgImageElement(element)) {
+    markElementChecked(element);
+    return;
+  }
+  if (element.style.backgroundImage) {
     markElementChecked(element);
   }
 }
@@ -205,6 +211,7 @@ const MUTATION_OPTIONS: MutationObserverInit = {
   childList: true,
   subtree: true,
   attributes: true,
+  attributeOldValue: true,
   attributeFilter: [
     "src",
     "srcset",
@@ -216,24 +223,41 @@ const MUTATION_OPTIONS: MutationObserverInit = {
   ],
 };
 
-// Re-arm pending blur immediately when an SPA recycles an img node, avoiding lagging currentSrc
-function invalidateMutatedImage(
+function invalidateSrcsetMutation(
   target: HTMLImageElement,
   settings: GazeGuardSettings,
   active: boolean,
 ): void {
-  const nextSrc = target.srcset
-    ? target.currentSrc || target.src
-    : target.src || target.currentSrc;
+  scannedSignatures.delete(target);
+  if (!active || !settings.blurImages) return;
+  if (target.complete && tryApplyCachedImage(target, settings)) return;
+  resetElementBlurState(target);
+  markPendingBlur(target, settings);
+}
+
+// Re-arm pending blur immediately on src/srcset swaps without trusting lagging currentSrc
+function invalidateMutatedImage(
+  target: HTMLImageElement,
+  attributeName: string | null,
+  settings: GazeGuardSettings,
+  active: boolean,
+): void {
+  if (attributeName === "srcset") {
+    invalidateSrcsetMutation(target, settings, active);
+    return;
+  }
+
+  const nextSrc = target.src || target.currentSrc;
   if (!nextSrc || isSkippableUrl(nextSrc)) return;
-  const nextSig = `image:${getImageCacheKey(nextSrc)}`;
+  const cacheKey = getImageCacheKey(nextSrc);
+  const nextSig = `image:${cacheKey}`;
   if (scannedSignatures.get(target) === nextSig) return;
 
   scannedSignatures.delete(target);
-  if (active && settings.blurImages && !tryApplyCachedImage(target, settings)) {
-    resetElementBlurState(target);
-    markPendingBlur(target, settings);
-  }
+  if (!active || !settings.blurImages) return;
+  if (tryApplyCachedPrediction(target, cacheKey, nextSig, settings)) return;
+  resetElementBlurState(target);
+  markPendingBlur(target, settings);
 }
 
 function getAncestorOriginList(): string[] {
@@ -255,9 +279,11 @@ export default defineContentScript({
     injectPreloadBlurCss();
 
     let settings = await loadSettings();
+    const frameReferrer =
+      globalThis.self === globalThis.top ? "" : document.referrer;
     const siteHostnames = resolveSiteHostnames(
       globalThis.location.hostname,
-      document.referrer,
+      frameReferrer,
       getAncestorOriginList(),
     );
     const isWhitelistedSite = (list: readonly string[]): boolean =>
@@ -435,12 +461,10 @@ export default defineContentScript({
       }
     };
 
-    // Clear stale background blurs when a container's background-image transitions to none
+    // Clear stale background blurs when the real underlying site background transitions to none
     const checkBackgroundElement = (target: HTMLElement): void => {
       if (!target.isConnected) return;
-      const bgUrl = extractBackgroundUrl(
-        getComputedStyle(target).backgroundImage,
-      );
+      const bgUrl = extractBackgroundUrl(readUnderlyingBackgroundImage(target));
       if (!bgUrl || isSkippableUrl(bgUrl)) {
         if (scannedSignatures.has(target)) {
           scannedSignatures.delete(target);
@@ -474,8 +498,19 @@ export default defineContentScript({
       checkBackgroundElement(target);
     };
 
-    const handleClassMutation = (target: HTMLElement): void => {
+    // Ignore class mutations caused solely by GazeGuard toggling its own gg-* classes
+    const handleClassMutation = (
+      target: HTMLElement,
+      oldValue: string | null,
+    ): void => {
       if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
+      if (
+        typeof oldValue === "string" &&
+        stripGazeGuardClasses(oldValue) ===
+          stripGazeGuardClasses(target.className)
+      ) {
+        return;
+      }
       if (
         CONTAINER_BG_TAGS.has(target.tagName) ||
         scannedSignatures.has(target)
@@ -484,12 +519,15 @@ export default defineContentScript({
       }
     };
 
-    const handleMediaAttributeTarget = (rawTarget: Element): void => {
+    const handleMediaAttributeTarget = (
+      rawTarget: Element,
+      attributeName: string | null,
+    ): void => {
       const target = resolveMediaMutationTarget(rawTarget);
       if (!target) return;
       if (!observedElements.has(target)) observeElement(target);
       if (target instanceof HTMLImageElement) {
-        invalidateMutatedImage(target, settings, isSiteActive());
+        invalidateMutatedImage(target, attributeName, settings, isSiteActive());
         if (!target.complete) return;
       }
       if (visibleElements.has(target) && isSiteActive()) {
@@ -501,6 +539,7 @@ export default defineContentScript({
     const handleAttributeMutation = (
       rawTarget: Element,
       attributeName: string | null,
+      oldValue: string | null,
     ): void => {
       if (isGazeGuardOverlayNode(rawTarget)) return;
       if (rawTarget instanceof HTMLElement && attributeName === "style") {
@@ -508,10 +547,10 @@ export default defineContentScript({
         return;
       }
       if (rawTarget instanceof HTMLElement && attributeName === "class") {
-        handleClassMutation(rawTarget);
+        handleClassMutation(rawTarget, oldValue);
         return;
       }
-      handleMediaAttributeTarget(rawTarget);
+      handleMediaAttributeTarget(rawTarget, attributeName);
     };
 
     // Observe added/removed nodes and attribute updates across the page and Shadow DOMs
@@ -522,7 +561,11 @@ export default defineContentScript({
           mutation.type === "attributes" &&
           mutation.target instanceof Element
         ) {
-          handleAttributeMutation(mutation.target, mutation.attributeName);
+          handleAttributeMutation(
+            mutation.target,
+            mutation.attributeName,
+            mutation.oldValue,
+          );
           continue;
         }
         if (mutation.removedNodes.length > 0) sawRemoval = true;
@@ -621,13 +664,12 @@ export default defineContentScript({
       },
     );
 
-    // Coalesce slider drags and re-evaluate in memory without clearing the stage-bitmask cache
+    // Coalesce slider drags and only bump queue generation when protection stops or rescans
     let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;
     browser.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
         return;
       }
-      bumpQueueGeneration();
       if (settingsReloadTimer !== undefined) return;
       settingsReloadTimer = setTimeout(() => {
         settingsReloadTimer = undefined;
@@ -639,10 +681,19 @@ export default defineContentScript({
             setContentQueueContext(next, isSiteActive);
             siteWhitelisted = isWhitelistedSite(next.whitelist);
             const nowActive = isSiteActive();
-            reevaluateTrackedElements(settings, nowActive);
+            const hasInsufficientStages = reevaluateTrackedElements(
+              settings,
+              nowActive,
+            );
+            const needsRescan =
+              hasInsufficientStages ||
+              requiresVisibleRescan(prev, next, wasActive, nowActive);
 
-            // Trigger a visible rescan whenever newly enabled stages or thresholds invalidate cached results
-            if (requiresVisibleRescan(prev, next, wasActive, nowActive)) {
+            // Keep in-flight batches alive on visual tweaks; invalidate only on pause or full rescan
+            if (!nowActive) {
+              bumpQueueGeneration();
+            } else if (needsRescan) {
+              bumpQueueGeneration();
               rescanVisibleElements();
             }
           })

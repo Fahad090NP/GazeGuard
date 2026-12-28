@@ -82,6 +82,12 @@ describe("buildBlurCss", () => {
     expect(solidCss).toContain("brightness(0.05)");
     expect(solidCss).toContain("background: #0f172a !important;");
     expect(solidCss).not.toContain("mask-image:");
+
+    const pausedCss = buildBlurCss(
+      { ...DEFAULT_SETTINGS, status: "paused" },
+      true,
+    );
+    expect(pausedCss).not.toContain(".gg-blur-pending");
   });
 });
 

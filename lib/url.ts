@@ -1,5 +1,14 @@
 // Shared URL, origin, and hostname helpers across extension and content contexts.
 
+function stripHostPort(host: string): string {
+  if (host.startsWith("[")) {
+    const closeBracket = host.indexOf("]");
+    return closeBracket === -1 ? host : host.slice(0, closeBracket + 1);
+  }
+  const portIdx = host.indexOf(":");
+  return portIdx === -1 ? host : host.slice(0, portIdx);
+}
+
 // Strip pasted schemes, paths, ports, www prefixes, and trailing dots from host input
 export function normalizeHostname(raw: string): string {
   let host = raw.trim().toLowerCase();
@@ -13,8 +22,7 @@ export function normalizeHostname(raw: string): string {
   }
   const slashIdx = host.search(/[/?#]/);
   if (slashIdx !== -1) host = host.slice(0, slashIdx);
-  const portIdx = host.indexOf(":");
-  if (portIdx !== -1) host = host.slice(0, portIdx);
+  host = stripHostPort(host);
 
   const withoutWww = host.startsWith("www.") ? host.slice(4) : host;
   let end = withoutWww.length;

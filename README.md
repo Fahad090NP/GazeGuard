@@ -22,7 +22,7 @@ Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, 
 
 ## Requirements & Installation
 
-Requires Chrome, Edge, Brave, or another Chromium MV3 browser version **116+** (`offscreen` document API).
+Requires Chrome, Edge, Brave, or another Chromium MV3 browser version **119+** (`offscreen` and ES2024 APIs).
 
 ```bash
 bun install

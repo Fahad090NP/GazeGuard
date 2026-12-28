@@ -107,12 +107,35 @@ export async function sendAnalyzeRequest(
   };
 }
 
+function waiterKey(
+  entry: Pick<QueuedAnalysis, "generation" | "signature">,
+): string {
+  return `${String(entry.generation)}:${entry.signature}`;
+}
+
 function isQueuedEntryCurrent(entry: QueuedAnalysis): boolean {
   return (
     entry.element.isConnected &&
     entry.generation === settingsGeneration &&
     scannedSignatures.get(entry.element) === entry.signature
   );
+}
+
+// Promote a surviving waiter if the original leader element detached or mutated before dispatch
+function resolveCurrentLeader(
+  item: QueuedAnalysis,
+): QueuedAnalysis | undefined {
+  if (isQueuedEntryCurrent(item)) return item;
+  const key = waiterKey(item);
+  const waiters = coalescedWaiters.get(key);
+  coalescedWaiters.delete(key);
+  if (!waiters || waiters.length === 0) return undefined;
+
+  const surviving = waiters.filter((entry) => isQueuedEntryCurrent(entry));
+  const promoted = surviving.at(0);
+  if (!promoted) return undefined;
+  coalescedWaiters.set(key, surviving.slice(1));
+  return promoted;
 }
 
 // Separate fast local dataUrl batches from slow remote-fetch batches within priority order
@@ -135,23 +158,21 @@ function takeMatchingBucket(ordered: QueuedAnalysis[]): QueuedAnalysis[] {
   return picked;
 }
 
-// Partition queued items into viewport, near-viewport, and deferred buckets while pruning stale nodes
+// Partition queued items into viewport, near-viewport, and deferred buckets while promoting live waiters
 function takeVisibleBatch(): QueuedAnalysis[] {
   const inView: QueuedAnalysis[] = [];
   const nearView: QueuedAnalysis[] = [];
   const deferred: QueuedAnalysis[] = [];
 
   for (const item of analysisQueue) {
-    if (!isQueuedEntryCurrent(item)) {
-      coalescedWaiters.delete(item.signature);
-      continue;
-    }
-    if (item.isInViewport()) {
-      inView.push(item);
-    } else if (item.isVisible()) {
-      nearView.push(item);
+    const current = resolveCurrentLeader(item);
+    if (!current) continue;
+    if (current.isInViewport()) {
+      inView.push(current);
+    } else if (current.isVisible()) {
+      nearView.push(current);
     } else {
-      deferred.push(item);
+      deferred.push(current);
     }
   }
 
@@ -159,15 +180,27 @@ function takeVisibleBatch(): QueuedAnalysis[] {
   return takeMatchingBucket([...inView, ...nearView, ...deferred]);
 }
 
+function resolveEffectiveDecision(
+  result: AnalyzeMediaResponse | undefined,
+): AnalyzeMediaResponse["decision"] | undefined {
+  if (!result?.ok) return undefined;
+  if (result.raw && activeSettings) {
+    return evaluatePrediction(result.raw, activeSettings);
+  }
+  return result.decision;
+}
+
 function applyPredictionToTargets(
   targets: readonly QueuedAnalysis[],
   result: AnalyzeMediaResponse | undefined,
   active: boolean,
 ): void {
+  const decision = active ? resolveEffectiveDecision(result) : undefined;
+
   for (const entry of targets) {
     if (!isQueuedEntryCurrent(entry)) continue;
-    if (result?.ok) {
-      if (active) applyDecision(entry.element, result.decision, result.raw);
+    if (decision && result) {
+      applyDecision(entry.element, decision, result.raw, result.stagesRun);
       continue;
     }
     scannedSignatures.delete(entry.element);
@@ -181,8 +214,9 @@ function applySingleBatchEntry(
   result: AnalyzeMediaResponse | undefined,
   active: boolean,
 ): void {
-  const waiters = coalescedWaiters.get(entry.signature) ?? [];
-  coalescedWaiters.delete(entry.signature);
+  const key = waiterKey(entry);
+  const waiters = coalescedWaiters.get(key) ?? [];
+  coalescedWaiters.delete(key);
 
   if (result?.ok && result.raw) {
     pagePredictionCache.set(entry.cacheKey, {
@@ -224,8 +258,9 @@ async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
     applyBatchResults(batch, response);
   } catch (error) {
     for (const entry of batch) {
-      const waiters = coalescedWaiters.get(entry.signature) ?? [];
-      coalescedWaiters.delete(entry.signature);
+      const key = waiterKey(entry);
+      const waiters = coalescedWaiters.get(key) ?? [];
+      coalescedWaiters.delete(key);
       applyPredictionToTargets([entry, ...waiters], undefined, false);
     }
     console.warn("[GazeGuard] Batch analysis failed:", error);
@@ -255,14 +290,15 @@ function pumpAnalysisQueue(): void {
   }
 }
 
-// Coalesce identical in-flight signatures and pack unique items cleanly into 2x2 Spatial Atlases
+// Coalesce identical in-flight signatures per generation and pack unique items into 2x2 atlases
 export function enqueueElementAnalysis(item: QueuedAnalysis): void {
-  const existing = coalescedWaiters.get(item.signature);
+  const key = waiterKey(item);
+  const existing = coalescedWaiters.get(key);
   if (existing) {
     existing.push(item);
     return;
   }
-  coalescedWaiters.set(item.signature, []);
+  coalescedWaiters.set(key, []);
   analysisQueue.push(item);
   if (analysisQueue.length >= MAX_BATCH_SIZE) {
     queueMicrotask(pumpAnalysisQueue);
@@ -281,6 +317,11 @@ export function tryApplyCachedPrediction(
   const cached = pagePredictionCache.get(cacheKey);
   if (!cached || !isCachedPredictionSufficient(cached, settings)) return false;
   scannedSignatures.set(element, signature);
-  applyDecision(element, evaluatePrediction(cached.raw, settings), cached.raw);
+  applyDecision(
+    element,
+    evaluatePrediction(cached.raw, settings),
+    cached.raw,
+    cached.stagesRun,
+  );
   return true;
 }

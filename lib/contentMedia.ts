@@ -1,6 +1,10 @@
 // Content-side media payload extraction, blob/SVG capture, tainted-origin cache, and rescan gating.
 
-import { CLASS_REGION_OVERLAY, OVERLAY_ROOT_ID } from "./blurController.ts";
+import {
+  CLASS_BG_COVER,
+  CLASS_REGION_OVERLAY,
+  OVERLAY_ROOT_ID,
+} from "./blurController.ts";
 import {
   extractBackgroundUrl,
   isSkippableUrl,
@@ -154,13 +158,33 @@ function extractImagePayload(
   };
 }
 
+function resolveSvgHref(rawSrc: string, element: SVGImageElement): string {
+  if (
+    rawSrc.startsWith("http:") ||
+    rawSrc.startsWith("https:") ||
+    rawSrc.startsWith("data:") ||
+    rawSrc.startsWith("blob:")
+  ) {
+    return rawSrc;
+  }
+  const baseUri = element.baseURI || document.baseURI;
+  if (!baseUri) return rawSrc;
+  try {
+    return new URL(rawSrc, baseUri).href;
+  } catch {
+    return rawSrc;
+  }
+}
+
 function extractSvgImagePayload(
   element: SVGImageElement,
 ): StaticPayload | undefined {
   const attrHref =
     element.getAttribute("href") ?? element.getAttribute("xlink:href") ?? "";
-  const src = element.href.baseVal || attrHref;
-  if (!src || isSkippableUrl(src)) return undefined;
+  const rawSrc = element.href.baseVal || attrHref;
+  if (!rawSrc) return undefined;
+  const src = resolveSvgHref(rawSrc, element);
+  if (isSkippableUrl(src)) return undefined;
   const keySrc = getImageCacheKey(src);
   if (src.startsWith("data:image/") && src.length <= 24_000) {
     return { mediaKind: "image", src: "", keySrc, dataUrl: src };
@@ -168,12 +192,31 @@ function extractSvgImagePayload(
   return { mediaKind: "image", src, keySrc };
 }
 
+// Read the real site background-image even while GazeGuard's .gg-bg-cover gradient is active
+export function readUnderlyingBackgroundImage(element: HTMLElement): string {
+  if (!element.classList.contains(CLASS_BG_COVER)) {
+    return getComputedStyle(element).backgroundImage;
+  }
+  element.classList.remove(CLASS_BG_COVER);
+  const underlying = getComputedStyle(element).backgroundImage;
+  element.classList.add(CLASS_BG_COVER);
+  return underlying;
+}
+
+// Strip GazeGuard-managed gg-* classes so MutationObserver ignores our own class toggles
+export function stripGazeGuardClasses(className: string): string {
+  return className
+    .split(/\s+/)
+    .filter((token) => token.length > 0 && !token.startsWith("gg-"))
+    .join(" ");
+}
+
 function extractBackgroundPayload(
   element: HTMLElement,
   settings: GazeGuardSettings,
 ): StaticPayload | undefined {
   if (!settings.blurBackgrounds) return undefined;
-  const bgUrl = extractBackgroundUrl(getComputedStyle(element).backgroundImage);
+  const bgUrl = extractBackgroundUrl(readUnderlyingBackgroundImage(element));
   return bgUrl && !isSkippableUrl(bgUrl)
     ? { mediaKind: "background", src: bgUrl, keySrc: getImageCacheKey(bgUrl) }
     : undefined;
@@ -249,21 +292,23 @@ function crossedGateThreshold(
   return prev.strictness < 0.75 && next.strictness >= 0.75;
 }
 
+const DETECTION_STAGE_KEYS: readonly BooleanSettingKey[] = [
+  "blurFemaleFaces",
+  "blurMaleFaces",
+  "blurNsfw",
+];
+
 function droppedShortCircuitedStage(
   prev: GazeGuardSettings,
   next: GazeGuardSettings,
 ): boolean {
-  if (prev.blurFemaleFaces && !next.blurFemaleFaces && next.blurNsfw) {
-    return true;
-  }
-  if (
-    prev.blurNsfw &&
-    !next.blurNsfw &&
-    (next.blurFemaleFaces || next.blurMaleFaces)
-  ) {
-    return true;
-  }
-  return prev.blurMaleFaces && !next.blurMaleFaces && next.blurFemaleFaces;
+  const hasRemainingStage = DETECTION_STAGE_KEYS.some((key) =>
+    getBooleanSetting(next, key),
+  );
+  if (!hasRemainingStage) return false;
+  return DETECTION_STAGE_KEYS.some(
+    (key) => getBooleanSetting(prev, key) && !getBooleanSetting(next, key),
+  );
 }
 
 // Detect settings transitions requiring visible rescan (newly enabled stages or partial-cache shifts)

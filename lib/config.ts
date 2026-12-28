@@ -87,6 +87,7 @@ export const UI_TEXT = {
   engineWebGpu: "WebGPU",
   engineWasm: "WASM",
   engineLoading: "Warming",
+  engineError: "Error",
   pause: "Pause",
   resume: "Resume",
   skipSite: "Skip Site",

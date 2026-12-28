@@ -3,7 +3,11 @@
 import { describe, expect, it } from "bun:test";
 
 import { DEFAULT_SETTINGS } from "./constants.ts";
-import { getImageCacheKey, requiresVisibleRescan } from "./contentMedia.ts";
+import {
+  getImageCacheKey,
+  requiresVisibleRescan,
+  stripGazeGuardClasses,
+} from "./contentMedia.ts";
 
 describe("requiresVisibleRescan", () => {
   it("triggers rescans on gate crossings, mode expansion, and dropped short-circuit stages", () => {
@@ -94,5 +98,8 @@ describe("getImageCacheKey", () => {
     const hashed = getImageCacheKey(dataUrl);
     expect(hashed.startsWith("data:")).toBe(true);
     expect(hashed.length).toBeLessThan(64);
+    expect(stripGazeGuardClasses("hero gg-bg-cover gg-blur-pending card")).toBe(
+      "hero card",
+    );
   });
 });
