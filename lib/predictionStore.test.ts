@@ -82,6 +82,24 @@ describe("stage-bitmask cache sufficiency", () => {
         nsfwOnly,
       ),
     ).toBe(true);
+
+    // Clean drawings that intentionally skipped YOLO in full mode still satisfy cache lookups
+    const cleanDrawing = {
+      raw: {
+        nsfw: { drawing: 0.9, hentai: 0, neutral: 0.1, porn: 0, sexy: 0 },
+        faces: [],
+      },
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE | STAGE_NSFW,
+    };
+    expect(isCachedPredictionSufficient(cleanDrawing, DEFAULT_SETTINGS)).toBe(
+      true,
+    );
+    expect(
+      isCachedPredictionSufficient(cleanDrawing, {
+        ...DEFAULT_SETTINGS,
+        blurMode: "region",
+      }),
+    ).toBe(false);
   });
 });
 

@@ -44,6 +44,7 @@ import {
   type PersonDetection,
 } from "./personDetector.ts";
 import {
+  buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
   dHashCache,
@@ -686,7 +687,8 @@ function startDeduplicatedInference(
   settings: GazeGuardSettings,
   cacheable: boolean,
 ): Promise<CachedPrediction> {
-  const existing = cacheable ? inFlightRequests.get(request.key) : undefined;
+  const flightKey = buildFlightKey(request.key, settings);
+  const existing = cacheable ? inFlightRequests.get(flightKey) : undefined;
   if (existing) return existing;
 
   let cancelled = false;
@@ -696,9 +698,9 @@ function startDeduplicatedInference(
       cancelled = true;
     },
   ).finally(() => {
-    if (cacheable) inFlightRequests.delete(request.key);
+    if (cacheable) inFlightRequests.delete(flightKey);
   });
-  if (cacheable) inFlightRequests.set(request.key, pending);
+  if (cacheable) inFlightRequests.set(flightKey, pending);
   return pending;
 }
 

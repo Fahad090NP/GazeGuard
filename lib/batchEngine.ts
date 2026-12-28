@@ -41,6 +41,7 @@ import {
 import { decodeMediaBitmap } from "./mediaDecoder.ts";
 import { detectPersonsYolo, type PersonDetection } from "./personDetector.ts"; // Person detector for atlas coverage
 import {
+  buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
   dHashCache,
@@ -380,6 +381,7 @@ async function resolveBatchCells(input: {
 
 interface PendingUniqueItem {
   item: AnalyzeMediaRequest;
+  flightKey: string;
   slotIndices: number[];
   resolveFlight: (entry: CachedPrediction) => void;
   rejectFlight: (reason: unknown) => void;
@@ -392,6 +394,7 @@ interface PartitionResult {
 
 function createFlightEntry(
   item: AnalyzeMediaRequest,
+  flightKey: string,
   slotIdx: number,
   cacheable: boolean,
 ): PendingUniqueItem {
@@ -401,9 +404,10 @@ function createFlightEntry(
   flight.promise.catch((error: unknown) => {
     console.warn("batchEngine: in-flight inference failed", error);
   });
-  if (cacheable) inFlightRequests.set(item.key, flight.promise);
+  if (cacheable) inFlightRequests.set(flightKey, flight.promise);
   return {
     item,
+    flightKey,
     slotIndices: [slotIdx],
     resolveFlight: flight.resolve,
     rejectFlight: flight.reject,
@@ -443,23 +447,24 @@ async function partitionBatchItems(
       continue;
     }
 
+    const flightKey = buildFlightKey(item.key, settings);
     const existingFlight = cacheable
-      ? inFlightRequests.get(item.key)
+      ? inFlightRequests.get(flightKey)
       : undefined;
     if (existingFlight) {
       awaiting.push({ idx, promise: existingFlight });
       continue;
     }
 
-    const sameBatch = cacheable ? batchByKey.get(item.key) : undefined;
+    const sameBatch = cacheable ? batchByKey.get(flightKey) : undefined;
     if (sameBatch) {
       sameBatch.slotIndices.push(idx);
       continue;
     }
 
-    const entry = createFlightEntry(item, idx, cacheable);
+    const entry = createFlightEntry(item, flightKey, idx, cacheable);
     uniqueToRun.push(entry);
-    if (cacheable) batchByKey.set(item.key, entry);
+    if (cacheable) batchByKey.set(flightKey, entry);
   }
 
   return { awaiting, uniqueToRun };
@@ -528,7 +533,7 @@ function failDecodeSlot(
   results: AnalyzeMediaResponse[],
   startedAt: number,
 ): void {
-  inFlightRequests.delete(pending.item.key);
+  inFlightRequests.delete(pending.flightKey);
   pending.rejectFlight(new Error("Bitmap decode failed"));
   for (const slotIdx of pending.slotIndices) {
     results.splice(
@@ -563,7 +568,7 @@ function collectDecodedUnique(input: {
       bitmap.close();
       if (cacheable) {
         storePrediction(pending.item.key, hashHit, dHash);
-        inFlightRequests.delete(pending.item.key);
+        inFlightRequests.delete(pending.flightKey);
       }
       pending.resolveFlight(hashHit);
       commitSingleSlot({
@@ -626,7 +631,7 @@ function commitBatchPredictions(input: {
     if (!cached) continue;
     if (item.pending.item.mediaKind !== "video") {
       storePrediction(item.pending.item.key, cached, item.dHash);
-      inFlightRequests.delete(item.pending.item.key);
+      inFlightRequests.delete(item.pending.flightKey);
     }
     item.pending.resolveFlight(cached);
     commitSingleSlot({
@@ -647,7 +652,7 @@ function failPendingEntries(
 ): void {
   const message = error instanceof Error ? error.message : String(error);
   for (const pending of pendingList) {
-    inFlightRequests.delete(pending.item.key);
+    inFlightRequests.delete(pending.flightKey);
     pending.rejectFlight(error);
     for (const slotIdx of pending.slotIndices) {
       results.splice(slotIdx, 1, makeErrorResponse(message, startedAt));

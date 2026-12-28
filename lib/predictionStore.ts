@@ -74,12 +74,29 @@ export function computeRequiredStages(settings: GazeGuardSettings): number {
   return mask;
 }
 
-// Reuse a cached prediction when all required stages ran OR full-mode blur already triggered
+// Build an in-flight deduplication key scoped to the exact stages required by settings
+export function buildFlightKey(
+  key: string,
+  settings: GazeGuardSettings,
+): string {
+  return `${key}:${String(computeRequiredStages(settings))}`;
+}
+
+// Reuse a cached prediction when required stages ran, drawings skipped YOLO, or full blur already fired
 export function isCachedPredictionSufficient(
   entry: CachedPrediction,
   settings: GazeGuardSettings,
 ): boolean {
-  const needed = computeRequiredStages(settings);
+  let needed = computeRequiredStages(settings);
+  const flatDrawingSatisfiesYolo =
+    settings.blurMode === "full" &&
+    entry.raw.faces.length === 0 &&
+    entry.raw.nsfw.drawing >= 0.72 &&
+    (entry.stagesRun & (STAGE_FACES | STAGE_NSFW)) ===
+      (STAGE_FACES | STAGE_NSFW);
+  if (flatDrawingSatisfiesYolo) {
+    needed &= ~STAGE_YOLO;
+  }
   if ((entry.stagesRun & needed) === needed) return true;
   if (settings.blurMode !== "full") return false;
   return evaluatePrediction(entry.raw, settings).shouldBlur;
@@ -137,6 +154,8 @@ export function computeBitmapDHash(bitmap: ImageBitmap): string | undefined {
   const ctx = getDHashContext();
   if (!ctx) return undefined;
   try {
+    ctx.fillStyle = "#808080";
+    ctx.fillRect(0, 0, 9, 8);
     ctx.drawImage(bitmap, 0, 0, 9, 8);
     const { data } = ctx.getImageData(0, 0, 9, 8);
     return computeDHashFromRgba(data, bitmap.width, bitmap.height);

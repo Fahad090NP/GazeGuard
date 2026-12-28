@@ -6,6 +6,7 @@ import {
   markPendingBlur,
   resetElementBlurState,
 } from "./blurController.ts";
+import { evaluatePrediction } from "./classifier.ts";
 import {
   VIDEO_NEGATIVE_THRESHOLD,
   VIDEO_POSITIVE_THRESHOLD,
@@ -17,6 +18,10 @@ import {
   computeFrameDiff,
   FRAME_SIGNATURE_LENGTH,
 } from "./mediaProcessor.ts";
+import {
+  type CachedPrediction,
+  isCachedPredictionSufficient,
+} from "./predictionStore.ts";
 import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
@@ -84,7 +89,7 @@ interface VideoState {
   timer: ReturnType<typeof setTimeout> | undefined;
   rvfcHandle: number | undefined;
   tracks: VideoTrack[];
-  loopCache: Map<string, AnalyzeMediaResponse>;
+  loopCache: Map<string, CachedPrediction>;
 }
 
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
@@ -376,65 +381,111 @@ function applySampleResult(
   state.initialSampled = true;
   state.lastAnalyzedMs = now;
   state.lastResponse = response;
-  if (loopKey && state.loopCache.size < MAX_LOOP_CACHE_ENTRIES) {
-    state.loopCache.set(loopKey, response);
+  if (
+    loopKey &&
+    response.raw &&
+    state.loopCache.size < MAX_LOOP_CACHE_ENTRIES
+  ) {
+    state.loopCache.set(loopKey, {
+      raw: response.raw,
+      stagesRun: response.stagesRun ?? 0,
+    });
   }
   applyTemporalDecision(state, response.decision.shouldBlur, response);
 }
 
-// Sample one frame via short-loop cache or async OffscreenCanvas JPEG capture + priority IPC
+// Re-evaluate cached short-loop raw predictions against active settings so mode shifts apply immediately
+function tryApplyLoopCacheHit(
+  state: VideoState,
+  loopKey: string | undefined,
+  now: number,
+): boolean {
+  if (!loopKey) return false;
+  const cached = state.loopCache.get(loopKey);
+  const settings = state.options.getSettings();
+  if (!cached || !isCachedPredictionSufficient(cached, settings)) return false;
+
+  state.lastSampleMs = now;
+  const response: AnalyzeMediaResponse = {
+    ok: true,
+    decision: evaluatePrediction(cached.raw, settings),
+    raw: cached.raw,
+    stagesRun: cached.stagesRun,
+    cached: true,
+    latencyMs: 0,
+  };
+  applySampleResult(state, response, now);
+  return true;
+}
+
+async function analyzeCapturedFrame(input: {
+  state: VideoState;
+  analyze: AnalyzeFn;
+  frameSrc: string;
+  dataUrl: string;
+  now: number;
+  loopKey: string | undefined;
+}): Promise<void> {
+  const { state, analyze, frameSrc, dataUrl, now, loopKey } = input;
+  const sentAt = performance.now();
+  const response = await analyze({
+    type: "analyzeMedia",
+    key: `video:${state.videoId}:${String(Math.round(now))}`,
+    mediaKind: "video",
+    src: frameSrc,
+    dataUrl,
+    priority: "video",
+    videoId: state.videoId,
+  });
+  const rttMs = Math.max(10, performance.now() - sentAt);
+  state.ewmaLatencyMs =
+    state.ewmaLatencyMs > 0 ? state.ewmaLatencyMs * 0.7 + rttMs * 0.3 : rttMs;
+  if (response.ok && isVideoFrameStillValid(state, frameSrc)) {
+    commitCapturedSignature(state);
+    applySampleResult(state, response, now, loopKey);
+  }
+}
+
+// Sample one frame via stage-checked loop cache or guarded async capture + priority IPC
 async function sampleVideoFrame(
   state: VideoState,
   analyze: AnalyzeFn,
   now: number,
 ): Promise<void> {
+  if (state.inFlight) return;
   const frameSrc = currentVideoSrc(state.video);
   if (state.taintedSrc && state.taintedSrc === frameSrc) return;
 
   const loopKey = buildLoopCacheKey(state.video, frameSrc);
-  const loopHit = loopKey ? state.loopCache.get(loopKey) : undefined;
-  if (loopHit) {
-    state.lastSampleMs = now;
-    applySampleResult(state, loopHit, now);
-    return;
-  }
+  if (tryApplyLoopCacheHit(state, loopKey, now)) return;
 
   if (canSkipUnchangedFrame(state, now)) {
     state.lastSampleMs = now;
     return;
   }
 
-  const dataUrl = await captureVideoFrameAsync(
-    state.video,
-    state.canvas,
-    state.ctx,
-  );
-  if (!dataUrl) {
-    handleCaptureFailure(state, frameSrc, now);
-    return;
-  }
-
-  state.captureFailures = 0;
-  commitCapturedSignature(state);
   state.inFlight = true;
   state.lastSampleMs = now;
-  const sentAt = performance.now();
   try {
-    const response = await analyze({
-      type: "analyzeMedia",
-      key: `video:${state.videoId}:${String(Math.round(now))}`,
-      mediaKind: "video",
-      src: frameSrc,
-      dataUrl,
-      priority: "video",
-      videoId: state.videoId,
-    });
-    const rttMs = Math.max(10, performance.now() - sentAt);
-    state.ewmaLatencyMs =
-      state.ewmaLatencyMs > 0 ? state.ewmaLatencyMs * 0.7 + rttMs * 0.3 : rttMs;
-    if (response.ok && isVideoFrameStillValid(state, frameSrc)) {
-      applySampleResult(state, response, now, loopKey);
+    const dataUrl = await captureVideoFrameAsync(
+      state.video,
+      state.canvas,
+      state.ctx,
+    );
+    if (!dataUrl) {
+      handleCaptureFailure(state, frameSrc, now);
+      return;
     }
+    if (!isVideoFrameStillValid(state, frameSrc)) return;
+    state.captureFailures = 0;
+    await analyzeCapturedFrame({
+      state,
+      analyze,
+      frameSrc,
+      dataUrl,
+      now,
+      loopKey,
+    });
   } finally {
     state.inFlight = false;
   }
@@ -616,6 +667,7 @@ export function trackVideoElement(options: TrackVideoOptions): void {
         scheduleNextTick(existing, 0);
       }
     } else {
+      activeVideoStates.delete(existing);
       clearScheduledTick(existing);
     }
     return;
