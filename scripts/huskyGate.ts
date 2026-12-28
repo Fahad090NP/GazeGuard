@@ -1,38 +1,54 @@
-// Husky gate: parallel secret scan, affected/full lint, types, rules, tests, and formatting.
+// Husky gate: changed-file checks on commit, full-codebase checks on push.
 
-import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { findAffectedLintFiles } from "./affectedFiles.ts";
-import { markdownlintIgnores } from "./ignore.ts";
+import { ROOT } from "./ignore.ts";
+import { runTasks, type TaskSpec } from "./taskRunner.ts";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mode = process.argv[2] === "push" ? "push" : "commit";
+const MD_CONFIG = "scripts/configs/markdownlint.jsonc";
+const FORMATTABLE = new Set([
+  ".css",
+  ".html",
+  ".json",
+  ".jsonc",
+  ".md",
+  ".toml",
+  ".ts",
+  ".tsx",
+  ".yaml",
+  ".yml",
+]);
 
-interface GateResult {
-  label: string;
-  status: number;
-  output: string;
-}
-
-const git = (args: string[]): string[] | undefined => {
-  const res = spawnSync("git", args, { cwd: root, encoding: "utf8" });
-  if (res.status !== 0) return undefined;
-  return (res.stdout || "")
+// Bun-native git wrapper that fails loudly on unexpected git errors
+function git(args: string[], allowFailure = false): string[] | undefined {
+  const result = Bun.spawnSync(["git", ...args], {
+    cwd: ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (result.exitCode !== 0) {
+    if (allowFailure) return undefined;
+    throw new Error(
+      `git ${args.join(" ")} failed: ${result.stderr.toString().trim()}`,
+    );
+  }
+  return result.stdout
+    .toString()
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
-};
+}
 
 const base =
   mode === "push"
-    ? (git(["rev-parse", "--abbrev-ref", "@{u}"])?.[0] ??
-      git(["merge-base", "HEAD", "main"])?.[0] ??
+    ? (git(["rev-parse", "--abbrev-ref", "@{u}"], true)?.[0] ??
+      git(["merge-base", "HEAD", "main"], true)?.[0] ??
       "HEAD~1")
     : undefined;
-
-const diffRange = `${base ?? "HEAD~1"}...HEAD`;
+const diffRange = `${base ?? "HEAD~1"}..HEAD`;
 const files =
   (mode === "commit"
     ? git(["diff", "--cached", "--name-only", "--diff-filter=ACMRD"])
@@ -43,46 +59,33 @@ if (mode === "commit" && files.length === 0) {
   process.exit(0);
 }
 
-// Buffers parallel task output so logs never interleave across checks
-async function runAsync(args: string[], label: string): Promise<GateResult> {
-  const start = performance.now();
-  const proc = Bun.spawn(["bun", ...args], {
-    cwd: root,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  const secs = ((performance.now() - start) / 1000).toFixed(2);
-  return {
-    label: `${label} (${secs}s)`,
-    status: exitCode,
-    output: `${stdout}${stderr}`.trimEnd(),
-  };
-}
+const present = files.filter((file) => existsSync(path.join(ROOT, file)));
 
-// Scan added lines in the pending range, so working-tree copies cannot mask or fake a secret
+// Scan added lines in the pending range so working copies cannot mask a secret
 const SECRET_PATTERNS = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /"private_key"\s*:/,
   /"client_secret"\s*:/,
   /\b(?:ghp|gho|ghu|ghs|ghr)_\w{36,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
+  /\bsk-[A-Za-z0-9_-]{32,}\b/,
 ];
 
-const scanAddedLines = (): void => {
+function scanAddedLines(): void {
   const range = mode === "commit" ? ["--cached"] : [diffRange];
-  const res = spawnSync("git", ["diff", "-U0", ...range, "--", ...files], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  if (res.status !== 0) return;
+  const result = Bun.spawnSync(
+    ["git", "diff", "-U0", ...range, "--", ...files],
+    {
+      cwd: ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+    },
+  );
+  if (result.exitCode !== 0) {
+    throw new Error(`git diff failed: ${result.stderr.toString().trim()}`);
+  }
   let file = "";
-  for (const line of (res.stdout || "").split(/\r?\n/)) {
+  for (const line of result.stdout.toString().split(/\r?\n/)) {
     if (line.startsWith("+++ b/")) {
       file = line.slice(6);
       continue;
@@ -93,14 +96,15 @@ const scanAddedLines = (): void => {
       process.exit(1);
     }
   }
-};
+}
+
 scanAddedLines();
 
 if (mode === "push") {
   // Catch secrets committed with --no-verify anywhere in the tracked tree
-  const tracked = spawnSync(
-    "git",
+  const tracked = Bun.spawnSync(
     [
+      "git",
       "grep",
       "-I",
       "-l",
@@ -108,89 +112,101 @@ if (mode === "push") {
       '-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"[[:space:]]*:|"client_secret"[[:space:]]*:|AKIA[0-9A-Z]{16}',
       "HEAD",
     ],
-    { cwd: root, encoding: "utf8" },
+    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
   );
-  if (tracked.status === 0 && tracked.stdout.trim()) {
+  if (tracked.exitCode > 1) {
+    throw new Error(`git grep failed: ${tracked.stderr.toString().trim()}`);
+  }
+  if (tracked.exitCode === 0 && tracked.stdout.toString().trim()) {
     console.error(
-      `husky-gate: possible secret in tracked files:\n${tracked.stdout.trim()}`,
+      `husky-gate: possible secret in tracked files:\n${tracked.stdout.toString().trim()}`,
     );
     process.exit(1);
   }
 }
 
-// Build the parallel task list for commit (affected files) or push (full repo)
-async function buildTasks(): Promise<Promise<GateResult>[]> {
-  const tasks: Promise<GateResult>[] = [
-    runAsync(["check"], "typecheck"),
-    runAsync(["run", "check:rules"], "rules"),
-    runAsync(["test", "--pass-with-no-tests"], "tests"),
+// Push checks the full codebase including build output and every linter
+function pushTasks(): TaskSpec[] {
+  return [
+    { label: "lint (full codebase)", args: ["run", "lint"] },
+    { label: "typecheck", args: ["check"] },
+    { label: "tests", args: ["test"] },
+    { label: "build", args: ["run", "build"] },
   ];
-  if (mode === "push") {
-    tasks.unshift(runAsync(["run", "lint"], "lint"));
-    tasks.push(runAsync(["run", "check:rust"], "rust"));
-    return tasks;
+}
+
+// Build style and markdown lint tasks scoped to changed files or their configs
+function changedDocTasks(): TaskSpec[] {
+  const tasks: TaskSpec[] = [];
+  const cssFiles = present.filter((file) => file.endsWith(".css"));
+  if (cssFiles.length > 0 || present.includes("stylelint.config.ts")) {
+    tasks.push({
+      label: "stylelint (changed)",
+      args: [
+        "x",
+        "stylelint",
+        ...(cssFiles.length > 0 ? cssFiles : ["**/*.css"]),
+        "--max-warnings",
+        "0",
+      ],
+    });
   }
 
-  const staged =
-    git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]) ?? [];
-  const lintPlan = await findAffectedLintFiles(staged, root);
-  if (lintPlan.fullRepo) {
-    tasks.unshift(
-      runAsync(
-        ["x", "eslint", ".", "--max-warnings", "0"],
-        "eslint (full repo)",
-      ),
-    );
-  } else if (lintPlan.files.length > 0) {
-    tasks.unshift(
-      runAsync(
-        ["x", "eslint", "--max-warnings", "0", ...lintPlan.files],
-        `eslint (${String(lintPlan.files.length)} affected)`,
-      ),
-    );
-  }
-  if (staged.some((f) => f.endsWith(".css") || f === "stylelint.config.ts")) {
-    tasks.push(
-      runAsync(
-        ["x", "stylelint", "**/*.css", "--max-warnings", "0"],
-        "stylelint",
-      ),
-    );
-  }
-  if (
-    staged.some(
-      (f) => f.endsWith(".md") || f === "scripts/configs/markdownlint.jsonc",
-    )
-  ) {
-    tasks.push(
-      runAsync(
-        [
-          "x",
-          "markdownlint-cli2",
-          "**/*.md",
-          ...markdownlintIgnores(),
-          "--config",
-          "scripts/configs/markdownlint.jsonc",
-        ],
-        "markdownlint",
-      ),
-    );
+  const mdFiles = present.filter((file) => file.endsWith(".md"));
+  if (mdFiles.length > 0 || present.includes(MD_CONFIG)) {
+    tasks.push({
+      label: "markdownlint (changed)",
+      args: [
+        "x",
+        "markdownlint-cli2",
+        ...(mdFiles.length > 0 ? mdFiles : ["**/*.md"]),
+        "--config",
+        MD_CONFIG,
+      ],
+    });
   }
   return tasks;
 }
 
-const totalStart = performance.now();
-const results = await Promise.all(await buildTasks());
-let failed = false;
+// Commit checks changed files plus their reverse dependencies with zero-warning tolerance
+async function commitTasks(): Promise<TaskSpec[]> {
+  const tasks: TaskSpec[] = [
+    { label: "typecheck", args: ["check"] },
+    {
+      label: "code:rules (changed)",
+      args: ["./scripts/checkCodeRules.ts", "--staged"],
+    },
+    { label: "rust", args: ["./scripts/rustCheck.ts"] },
+    { label: "tests", args: ["test"] },
+  ];
 
-// Print each check's output cleanly once all parallel tasks settle
-for (const res of results) {
-  console.warn(`\nhusky-gate> ${res.label}`);
-  if (res.output) console.warn(res.output);
-  if (res.status !== 0) failed = true;
+  const lintPlan = await findAffectedLintFiles(present, ROOT);
+  if (lintPlan.fullRepo) {
+    tasks.unshift({
+      label: "eslint (full repo)",
+      args: ["x", "eslint", ".", "--max-warnings", "0"],
+    });
+  } else if (lintPlan.files.length > 0) {
+    tasks.unshift({
+      label: `eslint (${String(lintPlan.files.length)} affected)`,
+      args: ["x", "eslint", "--max-warnings", "0", ...lintPlan.files],
+    });
+  }
+
+  // Verify formatting only for Bun-supported extensions to avoid parser errors
+  const formattable = present.filter((file) =>
+    FORMATTABLE.has(path.extname(file)),
+  );
+  if (formattable.length > 0) {
+    tasks.push({
+      label: `format:check (${String(formattable.length)} changed)`,
+      args: ["fmt", "--check", "--no-script", ...formattable],
+    });
+  }
+  return [...tasks, ...changedDocTasks()];
 }
 
-if (failed) process.exit(1);
-
-const totalSecs = ((performance.now() - totalStart) / 1000).toFixed(2);
-console.warn(`\nhusky-gate: all checks passed in ${totalSecs}s.`);
+// Print labeled results for every gate check and fail on any diagnostic
+console.warn(`\nhusky-gate> ${mode}`);
+const tasks = mode === "push" ? pushTasks() : await commitTasks();
+if (!(await runTasks(tasks, ROOT))) process.exit(1);
