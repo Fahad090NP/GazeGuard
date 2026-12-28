@@ -1,29 +1,37 @@
 // Computes transitive reverse-dependencies for staged files so commit lint catches cross-file errors.
 
+import { existsSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
-const LINTABLE_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)$/i;
+const LINTABLE_RE = /\.(?:ts|tsx|rs)$/i;
+
+// Config and manifest edits can affect every source file, so trigger full-repo checks
 const FULL_REPO_TRIGGERS = new Set([
   "eslint.config.ts",
+  "stylelint.config.ts",
   "tsconfig.json",
   "package.json",
   "bun.lock",
+  "bunfig.toml",
   "wxt.config.ts",
-  "stylelint.config.ts",
-  ".markdownlint-cli2.jsonc",
   "scripts/ignore.ts",
+  "scripts/lint.ts",
+  "scripts/taskRunner.ts",
+  "scripts/rustCheck.ts",
+  "scripts/configs/markdownlint.jsonc",
+  "Cargo.toml",
+  "rust/Cargo.toml",
+  ".editorconfig",
 ]);
-const EXT_CANDIDATES = [
-  "",
-  ".ts",
-  ".tsx",
-  ".js",
-  ".jsx",
-  "/index.ts",
-  "/index.tsx",
-];
-const WORKSPACE_DIRS = ["entrypoints", "lib", "scripts", "tests"] as const;
+const EXT_CANDIDATES = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"];
+const WORKSPACE_DIRS = [
+  "entrypoints",
+  "lib",
+  "scripts",
+  "tests",
+  "rust",
+] as const;
 
 const norm = (filePath: string): string => filePath.replaceAll("\\", "/");
 
@@ -48,19 +56,15 @@ function resolveImport(
   return undefined;
 }
 
-// Collect all workspace JS/TS source files for reverse-dependency scanning
+// Collect all workspace source files for reverse-dependency scanning
 function collectWorkspaceFiles(root: string): string[] {
-  const glob = new Bun.Glob("**/*.{ts,tsx,js,jsx}");
+  const glob = new Bun.Glob("**/*.{ts,tsx,rs}");
   const all: string[] = [];
   for (const dir of WORKSPACE_DIRS) {
+    if (!existsSync(`${root}/${dir}`)) continue;
     for (const rel of glob.scanSync(`${root}/${dir}`)) {
       const normalized = norm(`${dir}/${rel}`);
-      if (
-        !normalized.includes("/node_modules/") &&
-        !normalized.includes("/.")
-      ) {
-        all.push(normalized);
-      }
+      if (!normalized.includes("/.")) all.push(normalized);
     }
   }
   return all;
@@ -72,6 +76,7 @@ function recordFileEdges(
   known: Set<string>,
   reverseDeps: Map<string, Set<string>>,
 ): void {
+  if (!/\.tsx?$/.test(file)) return;
   const { importedFiles } = ts.preProcessFile(text, true, true);
   for (const imp of importedFiles) {
     const target = resolveImport(file, imp.fileName, known);
