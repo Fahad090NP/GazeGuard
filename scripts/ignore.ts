@@ -1,8 +1,10 @@
-// Centralized ignore resolution shared by linters, rule checks, and gates.
+// Git-derived ignore resolution shared by linters, formatters, rule checks, and gates.
 
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { ORT_FILES, ORT_TARGET } from "./configs/assets.ts";
 
 // Config loaders run this module under Node, so keep root resolution runtime-neutral
 const metaDir = Reflect.get(import.meta, "dir") as string | undefined;
@@ -11,18 +13,19 @@ export const ROOT = path.resolve(
   "..",
 );
 
-// Vendored ORT runtime and Bun's binary lockfile are not lintable source files
-export const VENDORED_IGNORES = ["bun.lock", "public/ort/**"] as const;
+const norm = (filePath: string): string =>
+  filePath.replaceAll("\\", "/").replace(/^\.\//, "");
 
-// Ask git for ignored paths so nested and global excludes apply without reimplementation
-export function gitIgnored(): string[] {
-  const result = spawnSync(
-    "git",
-    ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"],
-    { cwd: ROOT, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
-  );
+// Run git and fail loudly instead of silently skipping files from checks
+function git(args: string[], input?: string): string[] {
+  const result = spawnSync("git", args, {
+    cwd: ROOT,
+    input,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
   if (result.status !== 0) {
-    throw new Error(result.stderr.trim() || "git ls-files failed");
+    throw new Error(result.stderr.trim() || `git ${args.join(" ")} failed`);
   }
   return result.stdout
     .split(/\r?\n/)
@@ -30,16 +33,75 @@ export function gitIgnored(): string[] {
     .filter(Boolean);
 }
 
-// Split ignored entries into directory prefixes and loose file paths
+// Every repository-relative path tracked by git
+export function trackedFiles(): string[] {
+  const result = spawnSync("git", ["ls-files", "-z"], {
+    cwd: ROOT,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.status !== 0) {
+    throw new Error(result.stderr.trim() || "git ls-files failed");
+  }
+  return result.stdout
+    .split("\0")
+    .filter(Boolean)
+    .map((entry) => norm(entry));
+}
+
+// Tracked paths that match .gitignore rules, which git does not ignore automatically
+function ignoredTrackedFiles(): string[] {
+  const files = trackedFiles();
+  if (files.length === 0) return [];
+  const result = spawnSync("git", ["check-ignore", "--no-index", "--stdin"], {
+    cwd: ROOT,
+    input: `${files.join("\n")}\n`,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+
+  // Exit 1 means no tracked path matched a .gitignore pattern
+  if (result.status !== 0 && result.status !== 1) {
+    throw new Error(result.stderr.trim() || "git check-ignore failed");
+  }
+  return result.stdout
+    .split(/\r?\n/)
+    .map((line) => norm(line))
+    .filter((line) => line !== "" && !line.startsWith("!"));
+}
+
+// Third-party ORT runtime paths derive from the single asset manifest
+export function vendoredFiles(): string[] {
+  return ORT_FILES.map((file) => `${ORT_TARGET}/${file}`);
+}
+
+// Bun's lockfile is generated during install and is not authored source
+const GENERATED_FILES = new Set(["bun.lock"]);
+
+// Combine git-ignored paths, tracked matches, and generated/vendored assets
 export function ignoredPaths(): { dirs: Set<string>; files: Set<string> } {
+  const ignored = git([
+    "ls-files",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+  ]);
   const dirs = new Set<string>();
   const files = new Set<string>();
-  for (const entry of gitIgnored()) {
+  for (const entry of ignored) {
     if (entry.endsWith("/")) {
       dirs.add(entry.slice(0, -1));
     } else {
-      files.add(entry);
+      files.add(norm(entry));
     }
+  }
+  for (const file of [
+    ...ignoredTrackedFiles(),
+    ...vendoredFiles(),
+    ...GENERATED_FILES,
+  ]) {
+    files.add(norm(file));
   }
   return { dirs, files };
 }
@@ -52,7 +114,6 @@ export function ignoredGlobs(): string[] {
     if ([...dirs].some((dir) => file.startsWith(`${dir}/`))) continue;
     globs.push(file);
   }
-  globs.push(...VENDORED_IGNORES);
   return [...new Set(globs)];
 }
 
@@ -64,28 +125,15 @@ export function markdownlintIgnores(): string[] {
     ...[...files]
       .filter((file) => file.endsWith(".md"))
       .map((file) => `#${file}`),
-    ...VENDORED_IGNORES.map((pattern) => `#${pattern}`),
   ];
 }
 
 // Check whether a repository-relative path falls under central ignores
 export function isIgnoredPath(filePath: string): boolean {
-  const normalized = filePath.replaceAll("\\", "/").replace(/^\.\//, "");
-  if (VENDORED_IGNORES.some((pattern) => matchesGlob(normalized, pattern))) {
-    return true;
-  }
+  const normalized = norm(filePath);
   const { dirs, files } = ignoredPaths();
   if (files.has(normalized)) return true;
   return [...dirs].some(
     (dir) => normalized === dir || normalized.startsWith(`${dir}/`),
   );
-}
-
-// Match simple prefix or recursive trailing-star ignore patterns
-function matchesGlob(filePath: string, pattern: string): boolean {
-  if (pattern.endsWith("/**")) {
-    const prefix = pattern.slice(0, -3);
-    return filePath === prefix || filePath.startsWith(`${prefix}/`);
-  }
-  return filePath === pattern;
 }

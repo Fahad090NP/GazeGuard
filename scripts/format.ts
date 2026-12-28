@@ -1,8 +1,8 @@
-// Centralized Bun formatter runner that honors vendored and git ignores.
+// Centralized Bun formatter runner driven entirely by git-derived ignores.
 
-import { ROOT, VENDORED_IGNORES } from "./ignore.ts";
+import { ignoredGlobs, ROOT } from "./ignore.ts";
 
-const ignoreArgs = VENDORED_IGNORES.map(
+const ignoreArgs = ignoredGlobs().map(
   (pattern) => `--ignore-pattern=${pattern}`,
 );
 const proc = Bun.spawn(
