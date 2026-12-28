@@ -7,6 +7,7 @@ import {
   computeRenderedContentBox,
   mergeOverlappingRegions,
 } from "./blurController.ts";
+import { buildBlurCss, CLASS_BG_COVER } from "./blurStyles.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";
 
 describe("buildPreloadSelector", () => {
@@ -49,6 +50,38 @@ describe("computeRenderedContentBox", () => {
       position: "50% 0%",
     });
     expect(topCover).toEqual({ left: 10, top: 20, width: 200, height: 400 });
+
+    // Support object-fit: none and explicit px object-position offsets
+    const nonePx = computeRenderedContentBox(rect, 120, 80, {
+      fit: "none",
+      position: "20px 10px",
+    });
+    expect(nonePx).toEqual({ left: 30, top: 30, width: 120, height: 80 });
+  });
+});
+
+// Verify blur style variants, text-safe background covers, and cascade-safe failsafe keyframes
+describe("buildBlurCss", () => {
+  it("emits blur, darkBlur, solid cover, and text-safe background rules cleanly", () => {
+    const baseCss = buildBlurCss(DEFAULT_SETTINGS, true);
+    expect(baseCss).toContain(`.${CLASS_BG_COVER}:not(.gg-revealed)`);
+    expect(baseCss).not.toMatch(
+      /\.gg-blur-pending\s*\{[^}]*filter:[^}]*!important/,
+    );
+
+    const darkCss = buildBlurCss(
+      { ...DEFAULT_SETTINGS, blurStyle: "darkBlur" },
+      true,
+    );
+    expect(darkCss).toContain("brightness(0.4) contrast(0.85)");
+
+    const solidCss = buildBlurCss(
+      { ...DEFAULT_SETTINGS, blurStyle: "solid" },
+      true,
+    );
+    expect(solidCss).toContain("brightness(0.05)");
+    expect(solidCss).toContain("background: #0f172a !important;");
+    expect(solidCss).not.toContain("mask-image:");
   });
 });
 

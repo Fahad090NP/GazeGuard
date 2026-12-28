@@ -8,13 +8,25 @@ import {
   sanitizeSettings,
   toggleWhitelistHost,
 } from "./storage.ts";
-import { isHostnameWhitelisted, normalizeHostname } from "./url.ts";
+import {
+  isHostnameWhitelisted,
+  normalizeHostname,
+  safeHostname,
+} from "./url.ts";
 
-// Verify hostname normalization and wildcard subdomain whitelist matching
+// Verify hostname normalization, pasted URL stripping, and HTTP(S)-only tab URL guards
 describe("normalizeHostname", () => {
-  it("strips www prefix, trailing dots, and whitespace", () => {
+  it("strips schemes, paths, ports, www prefix, trailing dots, and whitespace", () => {
     expect(normalizeHostname("  WWW.Example.COM. ")).toBe("example.com");
     expect(normalizeHostname("docs.github.com")).toBe("docs.github.com");
+    expect(
+      normalizeHostname("https://www.Example.com:8443/feed?tab=1#top"),
+    ).toBe("example.com");
+    expect(safeHostname("chrome://extensions")).toBe("");
+    expect(safeHostname("about:blank")).toBe("");
+    expect(safeHostname("https://news.ycombinator.com/item?id=1")).toBe(
+      "news.ycombinator.com",
+    );
   });
 });
 
@@ -33,6 +45,7 @@ describe("sanitizeSettings", () => {
   it("clamps numeric bounds, validates blurMode, and deduplicates whitelist entries", () => {
     const result = sanitizeSettings({
       blurMode: "region",
+      blurStyle: "darkBlur",
       strictness: 5,
       blurRadiusPx: 2,
       maxVideoFps: 99,
@@ -42,6 +55,7 @@ describe("sanitizeSettings", () => {
     });
 
     expect(result.blurMode).toBe("region");
+    expect(result.blurStyle).toBe("darkBlur");
     expect(result.strictness).toBe(1);
     expect(result.blurRadiusPx).toBe(6);
     expect(result.maxVideoFps).toBe(24);
@@ -49,8 +63,12 @@ describe("sanitizeSettings", () => {
     expect(result.minMediaSizePx).toBe(200);
     expect(result.whitelist).toEqual(["example.com"]);
 
-    const invalidMode = sanitizeSettings({ blurMode: "unknown" });
+    const invalidMode = sanitizeSettings({
+      blurMode: "unknown",
+      blurStyle: "neon",
+    });
     expect(invalidMode.blurMode).toBe("full");
+    expect(invalidMode.blurStyle).toBe("blur");
   });
 
   // Ensure invalid payloads fall back safely to default

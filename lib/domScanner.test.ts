@@ -8,7 +8,7 @@ import {
   isSkippableUrl,
   resolveSiteHostnames,
 } from "./domScanner.ts";
-import { hashMediaData } from "./mediaProcessor.ts";
+import { buildMediaKey, hashMediaData } from "./mediaProcessor.ts";
 
 describe("extractBackgroundUrl", () => {
   it("extracts quoted and unquoted CSS background URLs", () => {
@@ -21,6 +21,14 @@ describe("extractBackgroundUrl", () => {
     expect(extractBackgroundUrl("url(https://cdn.test/b.webp)")).toBe(
       "https://cdn.test/b.webp",
     );
+    expect(
+      extractBackgroundUrl(
+        "url(https://upload.wikimedia.org/wiki/Photo_(2024).jpg)",
+      ),
+    ).toBe("https://upload.wikimedia.org/wiki/Photo_(2024).jpg");
+    expect(
+      extractBackgroundUrl(String.raw`url(https://cdn.test/a\(1\).webp)`),
+    ).toBe("https://cdn.test/a(1).webp");
   });
 
   // Skip SVG layers and extract real raster URLs in multi-layer and image-set backgrounds
@@ -92,5 +100,10 @@ describe("hashMediaData", () => {
     const b = `${sharedPrefix}${"C".repeat(512)}`;
     expect(hashMediaData(a)).not.toBe(hashMediaData(b));
     expect(hashMediaData(a)).toBe(hashMediaData(a));
+
+    const fakeEl = { tagName: "IMG" } as Element;
+    expect(buildMediaKey("https://cdn.test/x.jpg#hash", fakeEl)).toBe(
+      "https://cdn.test/x.jpg",
+    );
   });
 });

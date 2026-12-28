@@ -22,10 +22,17 @@ describe("updateVideoTracks", () => {
     expect(t2[0]?.missed).toBe(0);
     expect(t2[0]?.box.x).toBeGreaterThan(0.18);
 
-    // Keep track alive on brief occlusion for up to 2 missed frames
+    // Keep track alive on brief occlusion for up to 2 missed frames, then evict cleanly
     const t3 = updateVideoTracks(t2, []);
     expect(t3).toHaveLength(1);
     expect(t3[0]?.missed).toBe(1);
+
+    const t4 = updateVideoTracks(t3, []);
+    expect(t4).toHaveLength(1);
+    expect(t4[0]?.missed).toBe(2);
+
+    const t5 = updateVideoTracks(t4, []);
+    expect(t5).toHaveLength(0);
   });
 });
 
