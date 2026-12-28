@@ -1,0 +1,11 @@
+// Strictest markdownlint rules shared by CLI and editor integrations.
+
+{
+  "config": {
+    "default": true,
+    "MD013": false,
+    "MD024": {
+      "siblings_only": true,
+    },
+  },
+}

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { findAffectedLintFiles } from "./affectedFiles.ts";
+import { markdownlintIgnores } from "./ignore.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const mode = process.argv[2] === "push" ? "push" : "commit";
@@ -120,13 +121,13 @@ if (mode === "push") {
 // Build the parallel task list for commit (affected files) or push (full repo)
 async function buildTasks(): Promise<Promise<GateResult>[]> {
   const tasks: Promise<GateResult>[] = [
-    runAsync(["run", "check:types"], "typecheck"),
+    runAsync(["check"], "typecheck"),
     runAsync(["run", "check:rules"], "rules"),
     runAsync(["test", "--pass-with-no-tests"], "tests"),
   ];
   if (mode === "push") {
     tasks.unshift(runAsync(["run", "lint"], "lint"));
-    tasks.push(runAsync(["fmt", "--check", "--no-script"], "format:check"));
+    tasks.push(runAsync(["run", "check:rust"], "rust"));
     return tasks;
   }
 
@@ -134,7 +135,12 @@ async function buildTasks(): Promise<Promise<GateResult>[]> {
     git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]) ?? [];
   const lintPlan = await findAffectedLintFiles(staged, root);
   if (lintPlan.fullRepo) {
-    tasks.unshift(runAsync(["run", "lint:eslint"], "eslint (full repo)"));
+    tasks.unshift(
+      runAsync(
+        ["x", "eslint", ".", "--max-warnings", "0"],
+        "eslint (full repo)",
+      ),
+    );
   } else if (lintPlan.files.length > 0) {
     tasks.unshift(
       runAsync(
@@ -144,12 +150,31 @@ async function buildTasks(): Promise<Promise<GateResult>[]> {
     );
   }
   if (staged.some((f) => f.endsWith(".css") || f === "stylelint.config.ts")) {
-    tasks.push(runAsync(["run", "lint:stylelint"], "stylelint"));
+    tasks.push(
+      runAsync(
+        ["x", "stylelint", "**/*.css", "--max-warnings", "0"],
+        "stylelint",
+      ),
+    );
   }
   if (
-    staged.some((f) => f.endsWith(".md") || f === ".markdownlint-cli2.jsonc")
+    staged.some(
+      (f) => f.endsWith(".md") || f === "scripts/configs/markdownlint.jsonc",
+    )
   ) {
-    tasks.push(runAsync(["run", "lint:md"], "markdownlint"));
+    tasks.push(
+      runAsync(
+        [
+          "x",
+          "markdownlint-cli2",
+          "**/*.md",
+          ...markdownlintIgnores(),
+          "--config",
+          "scripts/configs/markdownlint.jsonc",
+        ],
+        "markdownlint",
+      ),
+    );
   }
   return tasks;
 }

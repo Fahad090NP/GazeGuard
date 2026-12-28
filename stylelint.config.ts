@@ -2,9 +2,11 @@
 
 import type { Config } from "stylelint";
 
+import { ignoredGlobs } from "./scripts/ignore.ts";
+
 const config: Config = {
   extends: ["stylelint-config-standard"],
-  ignoreFiles: ["node_modules/**", ".output/**", ".wxt/**", "tmp/**"],
+  ignoreFiles: ignoredGlobs(),
 
   // Enforce strict CSS authoring rules without !important or ID selectors
   rules: {

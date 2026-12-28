@@ -18,7 +18,7 @@ import { configs as ymlConfigs } from "eslint-plugin-yml";
 import { defineConfig, type Config } from "eslint/config";
 import { configs as tsConfigs } from "typescript-eslint";
 
-import { eslintGlobs } from "./scripts/ignore.ts";
+import { ignoredGlobs } from "./scripts/ignore.ts";
 
 const tsFiles = ["**/*.ts", "**/*.tsx"];
 
@@ -29,14 +29,7 @@ function defined(items: (Config | Config[] | undefined)[]): Config[] {
 
 export default defineConfig(
   {
-    ignores: [
-      ...eslintGlobs(),
-      ".output/**",
-      ".wxt/**",
-      "node_modules/**",
-      "tmp/**",
-      "bun.lock",
-    ],
+    ignores: ignoredGlobs(),
   },
   {
     // Stale or bogus eslint-disable comments are lint errors.
@@ -176,7 +169,7 @@ export default defineConfig(
   },
   {
     files: ["**/*.json"],
-    ignores: ["package-lock.json", "tsconfig.json", ".markdownlint-cli2.jsonc"],
+    ignores: ["tsconfig.json"],
     plugins: {
       json,
     },
@@ -189,7 +182,7 @@ export default defineConfig(
     },
   },
   {
-    files: ["tsconfig.json", "**/*.jsonc"],
+    files: ["tsconfig.json", "**/*.jsonc", ".vscode/settings.json"],
     plugins: {
       json,
     },
