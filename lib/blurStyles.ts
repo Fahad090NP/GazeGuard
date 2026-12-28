@@ -1,6 +1,7 @@
 // Pure CSS stylesheet builders, blur style variants, object-fit geometry, and region box merging.
 
 import { OVERLAY_TOKENS } from "./config.ts";
+import { DEFAULT_SETTINGS } from "./constants.ts";
 import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 
 export const STYLE_ID = "gazeguard-style";
@@ -26,17 +27,17 @@ export interface CachedObjectBoxStyle {
   position: string;
 }
 
-// Build preload selectors only for enabled media types, skipping gradients, tiny icons, and SVGs
+// Build preload selectors for enabled media types, skipping tiny fixed icons and SVGs
 export function buildPreloadSelector(settings: GazeGuardSettings): string {
   const parts: string[] = [];
   if (settings.blurImages) {
     parts.push(
-      'img:not([data-gg-checked]):not([aria-hidden="true"]):not([width="16"]):not([width="20"]):not([width="24"]):not([src$=".svg" i]):not([src$=".ico" i]):not([src^="data:image/svg" i])',
+      'img:not([data-gg-checked]):not([width="16"]):not([width="20"]):not([width="24"]):not([src$=".svg" i]):not([src$=".ico" i]):not([src^="data:image/svg" i])',
       "svg image:not([data-gg-checked])",
     );
     if (settings.blurBackgrounds) {
       parts.push(
-        '[style*="background-image"][style*="url("]:not([data-gg-checked]):not([aria-hidden="true"])',
+        '[style*="background-image"][style*="url("]:not([data-gg-checked])',
       );
     }
   }
@@ -44,6 +45,17 @@ export function buildPreloadSelector(settings: GazeGuardSettings): string {
     parts.push("video:not([data-gg-checked])");
   }
   return parts.join(",\n");
+}
+
+// Emit synchronous document_start preload CSS with valid comma-separated selectors and 6.5s failsafe
+export function buildPreloadCssText(
+  settings: GazeGuardSettings = DEFAULT_SETTINGS,
+): string {
+  const selector = buildPreloadSelector(settings).replaceAll("\n", " ");
+  if (!selector) return "";
+  const gray = settings.grayscale ? " grayscale(100%)" : "";
+  const blur = `blur(${String(settings.blurRadiusPx)}px)${gray}`;
+  return `@keyframes gg-preload-safe{0%,94%{filter:${blur};}100%{filter:none;}}${selector}{animation:gg-preload-safe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;}`;
 }
 
 function buildElementFilter(settings: GazeGuardSettings): string {

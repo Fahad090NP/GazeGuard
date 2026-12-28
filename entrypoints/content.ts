@@ -1,6 +1,7 @@
 // Content script orchestrating viewport-prioritized media scanning, Shadow DOM, SVG, and blurring.
 
 import {
+  CLASS_BG_COVER,
   clearBlur,
   countActiveBlurredElements,
   findBlurredTarget,
@@ -30,11 +31,14 @@ import {
 } from "@/lib/contentMedia.ts";
 import {
   bumpQueueGeneration,
+  deleteScannedSignature,
   enqueueElementAnalysis,
   getQueueGeneration,
-  scannedSignatures,
+  getScannedSignature,
+  hasScannedSignature,
   sendAnalyzeRequest,
   setContentQueueContext,
+  setScannedSignature,
   tryApplyCachedPrediction,
 } from "@/lib/contentQueue.ts"; // Batch queue and direct offscreen IPC helpers
 import {
@@ -144,7 +148,7 @@ function queueWithBlobSupport(input: {
       if (
         !input.element.isConnected ||
         startGen !== getQueueGeneration() ||
-        scannedSignatures.get(input.element) !== input.signature
+        getScannedSignature(input.element) !== input.signature
       ) {
         return;
       }
@@ -180,7 +184,7 @@ function analyzeStaticElement(
 ): void {
   // Fast-path exit when this exact element + media URL was already scanned or queued
   const quickSig = getQuickElementSignature(element);
-  if (quickSig && scannedSignatures.get(element) === quickSig) return;
+  if (quickSig && getScannedSignature(element) === quickSig) return;
 
   const { width, height } = getElementSize(element, cachedRect);
   if (isUnloadedZeroImage(element, width, height)) return;
@@ -201,8 +205,8 @@ function analyzeStaticElement(
 
   // Cache element signature so repeated layout passes skip duplicate IPC
   const signature = `${payload.mediaKind}:${payload.keySrc}`;
-  if (scannedSignatures.get(element) === signature) return;
-  scannedSignatures.set(element, signature);
+  if (getScannedSignature(element) === signature) return;
+  setScannedSignature(element, signature);
 
   if (tryApplyCachedPrediction(element, payload.keySrc, signature, settings)) {
     return;
@@ -228,23 +232,13 @@ const MUTATION_OPTIONS: MutationObserverInit = {
   ],
 };
 
-function isUnchangedScannedImage(target: HTMLImageElement): boolean {
-  const currentSrc = target.currentSrc || target.src;
-  if (!currentSrc || !target.complete) return false;
-  return (
-    scannedSignatures.get(target) === `image:${getImageCacheKey(currentSrc)}`
-  );
-}
-
 function invalidateSrcsetMutation(
   target: HTMLImageElement,
   settings: GazeGuardSettings,
   active: boolean,
 ): void {
-  if (isUnchangedScannedImage(target)) return;
-  scannedSignatures.delete(target);
+  deleteScannedSignature(target);
   if (!active || !settings.blurImages) return;
-  if (target.complete && tryApplyCachedImage(target, settings)) return;
   resetElementBlurState(target);
   markPendingBlur(target, settings);
 }
@@ -260,29 +254,36 @@ function rearmMutatedImage(
   markPendingBlur(target, settings);
 }
 
+function resolveMutatedImageSrc(target: HTMLImageElement): string {
+  const usesCandidates =
+    Boolean(target.srcset) || target.parentElement?.tagName === "PICTURE";
+  return usesCandidates
+    ? target.currentSrc || target.src
+    : target.src || target.currentSrc;
+}
+
 // Re-arm pending blur immediately on src/srcset swaps without re-scanning unchanged images
 function invalidateMutatedImage(
   target: HTMLImageElement,
   attributeName: string | null,
   settings: GazeGuardSettings,
   active: boolean,
-): void {
+): boolean {
   if (attributeName === "srcset") {
     invalidateSrcsetMutation(target, settings, active);
-    return;
+    return true;
   }
-  if (target.srcset && isUnchangedScannedImage(target)) return;
-
-  const nextSrc = target.src || target.currentSrc;
-  if (!nextSrc || isSkippableUrl(nextSrc)) return;
+  const nextSrc = resolveMutatedImageSrc(target);
+  if (!nextSrc || isSkippableUrl(nextSrc)) return false;
   const cacheKey = getImageCacheKey(nextSrc);
   const nextSig = `image:${cacheKey}`;
-  if (scannedSignatures.get(target) === nextSig) return;
+  if (getScannedSignature(target) === nextSig) return false;
 
-  scannedSignatures.delete(target);
+  deleteScannedSignature(target);
   if (active && settings.blurImages) {
     rearmMutatedImage(target, cacheKey, nextSig, settings);
   }
+  return false;
 }
 
 function getAncestorOriginList(): string[] {
@@ -294,12 +295,14 @@ function getAncestorOriginList(): string[] {
 }
 
 export default defineContentScript({
-  matches: ["<all_urls>"],
+  matches: ["*://*/*"],
   matchAboutBlank: true,
   matchOriginAsFallback: true,
   runAt: "document_start",
   allFrames: true,
   async main() {
+    if (!(document.documentElement instanceof HTMLElement)) return;
+
     // Blur unverified media from frame 0 at document_start before settings/DOM settle
     injectPreloadBlurCss();
 
@@ -350,6 +353,7 @@ export default defineContentScript({
       isVisible: () => visibleElements.has(element),
     });
 
+    // Track live videos for frame sampling while falling back to static poster scans when paused/DRM
     const handleVideoElement = (
       video: HTMLVideoElement,
       visible: boolean,
@@ -368,7 +372,7 @@ export default defineContentScript({
               taintedVideo.poster &&
               !isSkippableUrl(taintedVideo.poster)
             ) {
-              scannedSignatures.delete(taintedVideo);
+              deleteScannedSignature(taintedVideo);
               analyzeStaticElement(
                 taintedVideo,
                 settings,
@@ -492,8 +496,11 @@ export default defineContentScript({
       if (!target.isConnected) return;
       const bgUrl = extractBackgroundUrl(readUnderlyingBackgroundImage(target));
       if (!bgUrl || isSkippableUrl(bgUrl)) {
-        if (scannedSignatures.has(target)) {
-          scannedSignatures.delete(target);
+        if (
+          hasScannedSignature(target) ||
+          target.classList.contains(CLASS_BG_COVER)
+        ) {
+          deleteScannedSignature(target);
           clearBlur(target);
         }
         return;
@@ -518,7 +525,11 @@ export default defineContentScript({
     };
 
     const handleStyleMutation = (target: HTMLElement): void => {
-      if (!target.style.backgroundImage && !scannedSignatures.has(target)) {
+      if (
+        !target.style.backgroundImage &&
+        !hasScannedSignature(target) &&
+        !target.classList.contains(CLASS_BG_COVER)
+      ) {
         return;
       }
       checkBackgroundElement(target);
@@ -539,21 +550,49 @@ export default defineContentScript({
       }
       if (
         CONTAINER_BG_TAGS.has(target.tagName) ||
-        scannedSignatures.has(target)
+        hasScannedSignature(target)
       ) {
         scheduleClassCheck(target);
       }
     };
 
+    const scheduleSrcsetRecheck = (target: HTMLImageElement): void => {
+      // Recheck next frame in case srcset changed without triggering a new network load
+      requestAnimationFrame(() => {
+        if (
+          target.isConnected &&
+          target.complete &&
+          visibleElements.has(target) &&
+          isSiteActive()
+        ) {
+          processElement(target, true);
+        }
+      });
+    };
+
     const handleMediaAttributeTarget = (
       rawTarget: Element,
       attributeName: string | null,
+      oldValue: string | null,
     ): void => {
+      if (attributeName && oldValue === rawTarget.getAttribute(attributeName)) {
+        return;
+      }
       const target = resolveMediaMutationTarget(rawTarget);
       if (!target) return;
       if (!observedElements.has(target)) observeElement(target);
       if (target instanceof HTMLImageElement) {
-        invalidateMutatedImage(target, attributeName, settings, isSiteActive());
+        if (
+          invalidateMutatedImage(
+            target,
+            attributeName,
+            settings,
+            isSiteActive(),
+          )
+        ) {
+          scheduleSrcsetRecheck(target);
+          return;
+        }
         if (!target.complete) return;
       }
       if (visibleElements.has(target) && isSiteActive()) {
@@ -576,7 +615,7 @@ export default defineContentScript({
         handleClassMutation(rawTarget, oldValue);
         return;
       }
-      handleMediaAttributeTarget(rawTarget, attributeName);
+      handleMediaAttributeTarget(rawTarget, attributeName, oldValue);
     };
 
     // Observe added/removed nodes and attribute updates across the page and Shadow DOMs
@@ -611,7 +650,7 @@ export default defineContentScript({
           visibleElements.delete(element);
           continue;
         }
-        scannedSignatures.delete(element);
+        deleteScannedSignature(element);
         if (element instanceof HTMLVideoElement) {
           resetVideoForRescan(element);
         }

@@ -2,7 +2,7 @@
 
 import {
   buildBlurCss,
-  buildPreloadSelector,
+  buildPreloadCssText,
   type CachedObjectBoxStyle,
   CLASS_BG_COVER,
   CLASS_BLUR,
@@ -19,8 +19,6 @@ import {
   STYLE_ID,
 } from "./blurStyles.ts";
 import { evaluatePrediction } from "./classifier.ts";
-import { OVERLAY_TOKENS } from "./config.ts";
-import { DEFAULT_SETTINGS } from "./constants.ts"; // Default blur parameters for preload CSS
 import {
   getShadowRoot,
   isDirectMediaElement,
@@ -38,6 +36,7 @@ import type {
   RawPrediction,
 } from "./types.ts";
 
+// Re-export pure style builders and geometry helpers for callers and tests
 export {
   buildPreloadSelector,
   CLASS_BG_COVER,
@@ -397,6 +396,7 @@ function attachHoverListeners(element: MediaElement): void {
     const prevTimer = hoverTimers.get(element);
     if (prevTimer) clearTimeout(prevTimer);
     const timer = setTimeout(() => {
+      if (!activeRevealOnHover || !element.isConnected) return;
       element.dataset["ggHoverRevealed"] = "true";
       scheduleOverlaySync();
     }, activeHoverDelayMs);
@@ -469,12 +469,13 @@ export function registerShadowRoot(shadow: ShadowRoot): void {
 // Inject synchronous document_start CSS with animation-driven filter so the 6.5s failsafe works
 export function injectPreloadBlurCss(): void {
   const root = document.documentElement;
+  if (!(root instanceof HTMLElement)) return;
   if (document.querySelector(`#${PRELOAD_STYLE_ID}`)) return;
+  const css = buildPreloadCssText();
+  if (!css) return;
   const style = document.createElement("style");
   style.id = PRELOAD_STYLE_ID;
-  const gray = DEFAULT_SETTINGS.grayscale ? " grayscale(100%)" : "";
-  const blur = `blur(${String(DEFAULT_SETTINGS.blurRadiusPx)}px)${gray}`;
-  style.textContent = `@keyframes gg-preload-safe{0%,94%{filter:${blur};}100%{filter:none;}}${buildPreloadSelector(DEFAULT_SETTINGS).replaceAll("\n", ",")}{animation:gg-preload-safe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;}`;
+  style.textContent = css;
   root.append(style);
 }
 
@@ -496,6 +497,7 @@ export function syncBlurStyles(
   removePreloadBlurCss();
 
   const root = document.documentElement;
+  if (!(root instanceof HTMLElement)) return;
   root.classList.toggle(CLASS_HOVER_ENABLED, settings.revealOnHover);
 
   latestCssText = buildBlurCss(settings, activeForSite);

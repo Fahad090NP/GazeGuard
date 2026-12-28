@@ -204,7 +204,7 @@ function applyTemporalDecision(
         state.tracks.length > 0 && regions && regions.length > 0
           ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
           : response.decision;
-      applyDecision(state.video, decision, response.raw);
+      applyDecision(state.video, decision, response.raw, response.stagesRun);
     }
     return;
   }
@@ -214,7 +214,12 @@ function applyTemporalDecision(
   if (!state.isBlurred || state.negativeStreak >= VIDEO_NEGATIVE_THRESHOLD) {
     state.isBlurred = false;
     state.tracks = [];
-    applyDecision(state.video, response.decision, response.raw);
+    applyDecision(
+      state.video,
+      response.decision,
+      response.raw,
+      response.stagesRun,
+    );
   }
 }
 
@@ -516,6 +521,11 @@ function isVideoInactive(state: VideoState): boolean {
   const frameSrc = currentVideoSrc(video);
   if (state.taintedSrc && state.taintedSrc === frameSrc) return true;
   if (!state.visible || video.ended || video.readyState < 2) return true;
+
+  // Keep paused poster-covered videos at t=0 on static poster classification until playback starts
+  if (video.paused && video.currentTime === 0 && Boolean(video.poster)) {
+    return true;
+  }
   return video.paused && state.initialSampled;
 }
 

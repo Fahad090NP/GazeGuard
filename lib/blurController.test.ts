@@ -7,16 +7,25 @@ import {
   computeRenderedContentBox,
   mergeOverlappingRegions,
 } from "./blurController.ts";
-import { buildBlurCss, CLASS_BG_COVER } from "./blurStyles.ts";
+import {
+  buildBlurCss,
+  buildPreloadCssText,
+  CLASS_BG_COVER,
+} from "./blurStyles.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";
 
 describe("buildPreloadSelector", () => {
-  it("emits preload selectors only for enabled media types and skips non-url/hidden backgrounds", () => {
+  it("emits valid preload selectors skipping tiny icons and SVGs without leaking aria-hidden media", () => {
     const allEnabled = buildPreloadSelector(DEFAULT_SETTINGS);
     expect(allEnabled).toContain("img:not([data-gg-checked])");
     expect(allEnabled).toContain("video:not([data-gg-checked])");
     expect(allEnabled).toContain('[style*="background-image"][style*="url("]');
-    expect(allEnabled).toContain(':not([aria-hidden="true"])');
+    expect(allEnabled).not.toContain('aria-hidden="true"');
+
+    // Verify synchronous document_start preload CSS has valid comma syntax with no double commas
+    const preloadCss = buildPreloadCssText(DEFAULT_SETTINGS);
+    expect(preloadCss).not.toContain(",,");
+    expect(preloadCss).toContain("gg-preload-safe");
 
     const imagesOnly = buildPreloadSelector({
       ...DEFAULT_SETTINGS,
@@ -24,6 +33,7 @@ describe("buildPreloadSelector", () => {
       blurBackgrounds: false,
     });
     expect(imagesOnly).toContain("img:not([data-gg-checked])");
+    expect(imagesOnly).toContain(':not([width="16"])');
     expect(imagesOnly).toContain(':not([src$=".svg" i])');
     expect(imagesOnly).toContain("svg image:not([data-gg-checked])");
     expect(imagesOnly).not.toContain("video:not([data-gg-checked])");

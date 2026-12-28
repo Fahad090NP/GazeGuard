@@ -12,6 +12,10 @@ export class LruCache<K, V> {
     return this.store.size;
   }
 
+  public has(key: K): boolean {
+    return this.store.has(key);
+  }
+
   // Promote accessed entry to most-recently-used position
   public get(key: K): V | undefined {
     const value = this.store.get(key);

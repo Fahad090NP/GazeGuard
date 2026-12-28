@@ -47,6 +47,7 @@ export const dHashCache = new LruCache<string, CachedPrediction>(
 
 const pendingIdbWrites = new Map<string, StoredPredictionRecord>();
 let dbPromise: Promise<IDBDatabase | undefined> | undefined;
+let openedDb: IDBDatabase | undefined;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let dHashCanvas: HTMLCanvasElement | undefined;
 let dHashCtx: CanvasRenderingContext2D | undefined;
@@ -166,6 +167,21 @@ export function computeBitmapDHash(bitmap: ImageBitmap): string | undefined {
   }
 }
 
+// Clear cached DB handles if the browser closes or upgrades IndexedDB (e.g. Clear Site Data)
+function bindDbLifecycle(db: IDBDatabase): void {
+  openedDb = db;
+  const reset = (): void => {
+    if (openedDb !== db) return;
+    openedDb = undefined;
+    dbPromise = undefined;
+  };
+  db.addEventListener("close", reset);
+  db.addEventListener("versionchange", () => {
+    db.close();
+    reset();
+  });
+}
+
 // Open extension-origin IndexedDB lazily; returns undefined cleanly outside browser runtimes
 async function openPredictionDb(): Promise<IDBDatabase | undefined> {
   if (typeof indexedDB === "undefined") return undefined;
@@ -183,13 +199,16 @@ async function openPredictionDb(): Promise<IDBDatabase | undefined> {
       }
     });
     req.addEventListener("success", () => {
+      bindDbLifecycle(req.result);
       resolve({ db: req.result });
     });
     req.addEventListener("error", () => {
+      dbPromise = undefined;
       resolve({});
     });
   } catch (error: unknown) {
     console.warn("predictionStore: indexedDB open failed", error);
+    dbPromise = undefined;
     resolve({});
   }
   return dbPromise;
@@ -223,7 +242,7 @@ export async function flushPredictionStoreNow(): Promise<void> {
   const batch = [...pendingIdbWrites.values()];
   pendingIdbWrites.clear();
 
-  const db = await openPredictionDb();
+  const db = openedDb ?? (await openPredictionDb());
   if (!db) return;
   try {
     const tx = db.transaction(IDB_STORE, "readwrite");
@@ -272,9 +291,11 @@ export function storePrediction(
 
   if (typeof indexedDB === "undefined" || key.startsWith("canvas:")) return;
   const now = Date.now();
-  queueIdbRecord(key, entry, now);
+  if (!key.startsWith("blob:")) {
+    queueIdbRecord(key, entry, now);
+  }
   if (dHash) queueIdbRecord(`${DHASH_KEY_PREFIX}${dHash}`, entry, now);
-  scheduleIdbFlush();
+  if (pendingIdbWrites.size > 0) scheduleIdbFlush();
 }
 
 function toFreshEntry(
@@ -318,7 +339,9 @@ export async function lookupPersistentPrediction(
   settings: GazeGuardSettings,
 ): Promise<CachedPrediction | undefined> {
   const l1 = predictionCache.get(key);
-  if (l1 && isCachedPredictionSufficient(l1, settings)) return l1;
+  if (l1 !== undefined) {
+    return isCachedPredictionSufficient(l1, settings) ? l1 : undefined;
+  }
 
   const db = await openPredictionDb();
   if (!db) return undefined;
@@ -335,7 +358,9 @@ export async function lookupPersistentDHash(
   settings: GazeGuardSettings,
 ): Promise<CachedPrediction | undefined> {
   const mem = dHashCache.get(dHash);
-  if (mem && isCachedPredictionSufficient(mem, settings)) return mem;
+  if (mem !== undefined) {
+    return isCachedPredictionSufficient(mem, settings) ? mem : undefined;
+  }
 
   const db = await openPredictionDb();
   if (!db) return undefined;
@@ -385,22 +410,33 @@ function readIdbBatch(
   return promise;
 }
 
+function collectBatchL1Hits(
+  keys: readonly string[],
+  settings: GazeGuardSettings,
+): { hits: Record<string, CachedPrediction>; misses: string[] } {
+  const hits: Record<string, CachedPrediction> = {};
+  const misses: string[] = [];
+  for (const key of keys) {
+    const l1 = predictionCache.get(key);
+    if (l1 !== undefined) {
+      if (isCachedPredictionSufficient(l1, settings)) {
+        Reflect.set(hits, key, l1);
+      }
+      continue;
+    }
+    if (!key.startsWith("canvas:") && !key.startsWith("blob:")) {
+      misses.push(key);
+    }
+  }
+  return { hits, misses };
+}
+
 // Resolve a batch of cache keys from L1 + one L2 transaction without waking ONNX warmup
 export async function lookupPersistentBatch(
   keys: readonly string[],
   settings: GazeGuardSettings,
 ): Promise<Record<string, CachedPrediction>> {
-  const hits: Record<string, CachedPrediction> = {};
-  const misses: string[] = [];
-
-  for (const key of keys) {
-    const l1 = predictionCache.get(key);
-    if (l1 && isCachedPredictionSufficient(l1, settings)) {
-      Reflect.set(hits, key, l1);
-    } else if (!key.startsWith("canvas:")) {
-      misses.push(key);
-    }
-  }
+  const { hits, misses } = collectBatchL1Hits(keys, settings);
   if (misses.length === 0) return hits;
 
   const db = await openPredictionDb();
@@ -420,7 +456,7 @@ export async function lookupPersistentBatch(
 
 // Pre-hydrate newest L2 URL and dHash entries into L1 on offscreen startup for instant reload hits
 export async function hydratePredictionStore(): Promise<void> {
-  const db = await openPredictionDb();
+  const db = openedDb ?? (await openPredictionDb());
   if (!db) return;
 
   const { promise, resolve } = Promise.withResolvers<boolean>();
@@ -443,8 +479,9 @@ export async function hydratePredictionStore(): Promise<void> {
       const entry = toFreshEntry(record, now);
       if (entry) {
         if (record.key.startsWith(DHASH_KEY_PREFIX)) {
-          dHashCache.set(record.key.slice(DHASH_KEY_PREFIX.length), entry);
-        } else {
+          const hash = record.key.slice(DHASH_KEY_PREFIX.length);
+          if (!dHashCache.has(hash)) dHashCache.set(hash, entry);
+        } else if (!predictionCache.has(record.key)) {
           predictionCache.set(record.key, entry);
         }
         loaded += 1;

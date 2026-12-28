@@ -24,12 +24,31 @@ const MAX_CONCURRENT_ANALYSES = 2;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
 const MAX_CACHE_PROBE_KEYS = 64;
 
-// Bounded in-memory caches and per-element scan tracking across the active document
-export const scannedSignatures = new WeakMap<MediaElement, string>();
+// Bounded in-memory caches and generation-scoped per-element scan tracking across the document
+let scannedSignatures = new WeakMap<MediaElement, string>();
 const retriedFetchFallback = new WeakSet<MediaElement>();
 const pagePredictionCache = new LruCache<string, CachedPrediction>(
   PAGE_RESPONSE_CACHE_LIMIT,
 );
+
+export function getScannedSignature(element: MediaElement): string | undefined {
+  return scannedSignatures.get(element);
+}
+
+export function setScannedSignature(
+  element: MediaElement,
+  signature: string,
+): void {
+  scannedSignatures.set(element, signature);
+}
+
+export function deleteScannedSignature(element: MediaElement): void {
+  scannedSignatures.delete(element);
+}
+
+export function hasScannedSignature(element: MediaElement): boolean {
+  return scannedSignatures.has(element);
+}
 
 export interface QueuedAnalysis {
   element: MediaElement;
@@ -67,6 +86,7 @@ export function getQueueGeneration(): number {
 
 export function bumpQueueGeneration(): void {
   settingsGeneration += 1;
+  scannedSignatures = new WeakMap();
 }
 
 // Wake the offscreen document through background once when direct IPC finds it closed
@@ -227,12 +247,16 @@ function scheduleAnalysisQueue(item: QueuedAnalysis): void {
   flushTimer ??= setTimeout(pumpAnalysisQueue, 12);
 }
 
-// Retry once with same-origin canvas pixel capture if offscreen remote fetch fails
+// Retry once with same-origin canvas pixel capture strictly on remote fetch/decode failures
 function tryFallbackCaptureRetry(
   entry: QueuedAnalysis,
   waiters: QueuedAnalysis[],
+  error: string | undefined,
 ): boolean {
   if (
+    !error ||
+    !/decode|fetch|http|network|cors/i.test(error) ||
+    !isQueuedEntryCurrent(entry) ||
     !(entry.element instanceof HTMLImageElement) ||
     entry.request.dataUrl ||
     retriedFetchFallback.has(entry.element)
@@ -270,11 +294,7 @@ function applySingleBatchEntry(
     applyPredictionToTargets([entry, ...waiters], result, active);
     return;
   }
-  if (
-    active &&
-    isQueuedEntryCurrent(entry) &&
-    tryFallbackCaptureRetry(entry, waiters)
-  ) {
+  if (active && tryFallbackCaptureRetry(entry, waiters, result?.error)) {
     return;
   }
   applyPredictionToTargets([entry, ...waiters], result, active);

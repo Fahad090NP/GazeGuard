@@ -1,6 +1,7 @@
 // Offscreen document entrypoint handling WebGPU/WASM inference, bulk cache probes, and stats.
 
 import { analyzeBatchPayload } from "@/lib/batchEngine.ts";
+import { evaluatePrediction } from "@/lib/classifier.ts";
 import { DEFAULT_SETTINGS } from "@/lib/constants.ts";
 import {
   analyzeMediaPayload,
@@ -8,6 +9,7 @@ import {
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
 import {
+  type CachedPrediction,
   flushPredictionStoreNow,
   lookupPersistentBatch,
 } from "@/lib/predictionStore.ts";
@@ -69,6 +71,16 @@ function flushStatsDelta(): void {
   });
 }
 
+function scheduleOrFlushStats(): void {
+  if (pendingScanned >= STATS_FLUSH_COUNT) {
+    flushStatsDelta();
+    return;
+  }
+  if (pendingScanned > 0) {
+    statsFlushTimer ??= setTimeout(flushStatsDelta, STATS_FLUSH_MS);
+  }
+}
+
 // Accumulate successful inference outcomes locally so high-rate bursts do not wake the SW per item
 function bufferResponseStats(responses: readonly AnalyzeMediaResponse[]): void {
   for (const response of responses) {
@@ -82,15 +94,25 @@ function bufferResponseStats(responses: readonly AnalyzeMediaResponse[]): void {
       pendingLatencySum += response.latencyMs;
     }
   }
-  if (pendingScanned >= STATS_FLUSH_COUNT) {
-    flushStatsDelta();
-    return;
-  }
-  if (pendingScanned > 0) {
-    statsFlushTimer ??= setTimeout(flushStatsDelta, STATS_FLUSH_MS);
-  }
+  scheduleOrFlushStats();
 }
 
+// Count bulk L1/L2 reload cache hits in local stats so the popup cache ratio stays accurate
+function bufferCacheProbeStats(
+  hits: Record<string, CachedPrediction>,
+  settings: GazeGuardSettings,
+): void {
+  for (const entry of Object.values(hits)) {
+    pendingScanned += 1;
+    pendingCacheHits += 1;
+    if (evaluatePrediction(entry.raw, settings).shouldBlur) {
+      pendingBlurred += 1;
+    }
+  }
+  scheduleOrFlushStats();
+}
+
+// Dispatch bulk cache probes immediately without awaiting ONNX model warmup
 async function handlePayload(
   request: AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest,
   settings?: GazeGuardSettings,
@@ -100,6 +122,7 @@ async function handlePayload(
   const effective = settings ?? DEFAULT_SETTINGS;
   if (request.type === "lookupCacheBatch") {
     const hits = await lookupPersistentBatch(request.keys, effective);
+    bufferCacheProbeStats(hits, effective);
     return { ok: true, hits };
   }
   if (request.type === "analyzeBatch") {
@@ -184,9 +207,11 @@ browser.runtime.onMessage.addListener(
   },
 );
 
-// Preload models in the background after registering the message listener
-try {
-  await warmUpInferenceEngine();
-} catch (error) {
-  console.error("GazeGuard offscreen warmup failed", error);
+// Start model warmup asynchronously so chrome.offscreen.createDocument never blocks cache probes
+function startBackgroundWarmup(): void {
+  warmUpInferenceEngine().catch((error: unknown) => {
+    console.error("GazeGuard offscreen warmup failed", error);
+  });
 }
+
+startBackgroundWarmup();
