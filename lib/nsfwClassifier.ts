@@ -8,7 +8,7 @@ import type { NsfwScores } from "./types.ts";
 
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_INV_255 = 1 / 255;
-const MULTI_CROP_ASPECT_THRESHOLD = 1.35;
+const MULTI_CROP_ASPECT_THRESHOLD = 1.08;
 const MAX_NSFW_CROPS = 16;
 const nsfwChwBuffer = new Float32Array(3 * NSFW_PLANE);
 

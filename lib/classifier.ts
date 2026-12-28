@@ -18,13 +18,16 @@ export function evaluateNsfw(
 ): { matched: boolean; confidence: number } {
   const explicitScore = scores.porn + scores.hentai;
   const explicitThreshold = Math.max(0.12, 0.55 - strictness * 0.42);
+
+  // Protect drawings before suggestive rules, yielding only to strong explicit evidence
+  if (
+    scores.drawing >= 0.65 &&
+    explicitScore < Math.max(0.55, explicitThreshold * 2)
+  ) {
+    return { matched: false, confidence: 0 };
+  }
   if (explicitScore >= explicitThreshold) {
     return { matched: true, confidence: Math.min(1, explicitScore) };
-  }
-
-  // Pure drawings/diagrams without high hentai/porn probability are safe
-  if (scores.drawing >= 0.65 && explicitScore < explicitThreshold) {
-    return { matched: false, confidence: 0 };
   }
 
   const sexyThreshold = Math.max(0.18, 0.68 - strictness * 0.48);
