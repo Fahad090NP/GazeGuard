@@ -1,3 +1,5 @@
+# Dependencies and generated artifacts are excluded from git tracking.
+
 # Dependencies
 node_modules/
 

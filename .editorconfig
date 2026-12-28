@@ -1,3 +1,5 @@
+# EditorConfig baseline for consistent indentation and line endings.
+
 root = true
 
 [*]

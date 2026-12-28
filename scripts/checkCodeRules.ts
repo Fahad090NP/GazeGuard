@@ -250,6 +250,27 @@ function checkCommentLine(
   return issues;
 }
 
+// Flag catch blocks that contain neither statements nor diagnostics
+function hasEmptyCatch(lines: string[]): boolean {
+  for (const [index, line] of lines.entries()) {
+    const catchPos = line.indexOf("catch");
+    if (catchPos === -1) continue;
+    const bracePos = line.indexOf("{", catchPos);
+    if (bracePos === -1) continue;
+    let body = line.slice(bracePos + 1).trim();
+    for (
+      let cursor = index + 1;
+      cursor < lines.length && body === "";
+      cursor += 1
+    ) {
+      body = (lines.at(cursor) ?? "").trim();
+      if (body.startsWith("//")) body = "";
+    }
+    if (body === "" || body.startsWith("}")) return true;
+  }
+  return false;
+}
+
 // Reject unreviewed suppressions and TODOs across TypeScript and Rust sources
 function checkSharedCodeLine(
   file: string,
@@ -406,11 +427,8 @@ function ruleIssues(file: string, text: string): string[] {
   }
 
   issues.push(...checkBlockCoverage(file, lines.length, comments));
-  if (
-    /catch\s*\([^)]{0,60}\)\s*\{\s*\}/.test(text) ||
-    /catch\s*\{\s*\}/.test(text)
-  ) {
-    issues.push(`${file}: empty catch block`);
+  if (hasEmptyCatch(lines)) {
+    issues.push(`${file}: empty or comment-only catch block`);
   }
   return issues;
 }
@@ -542,18 +560,83 @@ function checkJsonSyntax(file: string, text: string): string[] {
   }
 }
 
-function checkCssHeader(file: string, lines: string[]): string[] {
-  if (!file.endsWith(".css")) return [];
-  if (!lines.at(0)?.trim().startsWith("/*")) {
-    return [`${file}:1: CSS file needs a /* ... */ header comment`];
+function checkLineCommentHeader(
+  file: string,
+  lines: string[],
+  prefix: string,
+  label: string,
+): string[] {
+  const first = lines.at(0)?.trim() ?? "";
+  if (!first.startsWith(prefix)) {
+    return [`${file}:1: ${label} needs a ${prefix} header comment`];
   }
-  if (lines.length < 2 || (lines.at(1)?.trim().length ?? 0) > 0) {
-    return [`${file}:2: CSS file header needs a blank line after it`];
+  if ((lines.at(1)?.trim() ?? "x") !== "") {
+    return [`${file}:2: ${label} header needs a blank line after it`];
   }
   return [];
 }
 
-// Enforce line budget, final newline, clean whitespace, and JSON/CSS syntax
+// Require a doctype, single-line description, and blank line before HTML content
+function checkHtmlHeader(file: string, lines: string[]): string[] {
+  if (
+    lines.at(0)?.trim() !== "<!doctype html>" ||
+    !(lines.at(1)?.trim() ?? "").startsWith("<!--")
+  ) {
+    return [`${file}:1: HTML needs <!doctype html> then a <!-- ... --> header`];
+  }
+  if ((lines.at(2)?.trim() ?? "x") !== "") {
+    return [`${file}:3: HTML header needs a blank line after it`];
+  }
+  return [];
+}
+
+function checkCssRules(file: string, lines: string[]): string[] {
+  const comments = new Set<number>();
+  for (const [index, line] of lines.entries()) {
+    if (line.trim().startsWith("/*")) comments.add(index + 1);
+  }
+  return [
+    ...checkLineCommentHeader(file, lines, "/*", "CSS"),
+    ...checkBlockCoverage(file, lines.length, comments),
+  ];
+}
+
+function isJsoncHeader(file: string, ext: string): boolean {
+  return (
+    ext === ".jsonc" ||
+    file === "tsconfig.json" ||
+    file === ".vscode/settings.json"
+  );
+}
+
+type TextRule = (file: string, lines: string[]) => string[];
+
+// Select the header and density rule for a tracked text file by format
+function resolveTextRule(file: string, ext: string): TextRule | undefined {
+  if (ext === ".html") return checkHtmlHeader;
+  if (ext === ".css") return checkCssRules;
+  if (ext === ".md") {
+    return (target, lines) =>
+      checkLineCommentHeader(target, lines, "# ", "Markdown");
+  }
+  if (CONFIG_FILES.has(path.basename(file))) {
+    return (target, lines) =>
+      checkLineCommentHeader(target, lines, "#", "config");
+  }
+  if (isJsoncHeader(file, ext)) {
+    return (target, lines) =>
+      checkLineCommentHeader(target, lines, "//", "JSONC");
+  }
+  return undefined;
+}
+
+function checkTextRules(file: string, lines: string[]): string[] {
+  return (
+    resolveTextRule(file, path.extname(file).toLowerCase())?.(file, lines) ?? []
+  );
+}
+
+// Enforce line budget, final newline, clean whitespace, and format rules
 function commonTextIssues(file: string, text: string): string[] {
   const lines = text.split(/\r?\n/);
   return [
@@ -563,7 +646,7 @@ function commonTextIssues(file: string, text: string): string[] {
     ...(text.endsWith("\n") ? [] : [`${file}: missing final newline`]),
     ...(file.endsWith(".md") ? [] : checkTrailingWhitespace(file, lines)),
     ...checkJsonSyntax(file, text),
-    ...checkCssHeader(file, lines),
+    ...checkTextRules(file, lines),
     ...checkBlankLines(file, lines),
   ];
 }

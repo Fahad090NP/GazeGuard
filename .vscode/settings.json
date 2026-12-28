@@ -1,3 +1,5 @@
+// VS Code workspace settings for strict linting, formatting, and Rust support.
+
 {
   // Silence TypeScript "project" diagnostics emitted for tsconfig files inside node_modules
   "typescript.tsserver.experimental.enableProjectDiagnostics": false,

@@ -478,8 +478,9 @@ async function fetchMediaBlob(url: string): Promise<Blob> {
       signal: AbortSignal.timeout(8000),
     });
     if (authed.ok) return await authed.blob();
-  } catch {
+  } catch (error: unknown) {
     // Retry without credentials below for strict wildcard CORS origins
+    console.warn("inference: authenticated media fetch failed", error);
   }
   const anon = await fetch(url, {
     credentials: "omit",

@@ -1,3 +1,5 @@
+// TypeScript 6 configuration targeting ES2025 with ESNext standard library.
+
 {
   "extends": "./.wxt/tsconfig.json",
   "compilerOptions": {

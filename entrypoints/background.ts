@@ -70,8 +70,9 @@ async function waitForOffscreenReady(): Promise<void> {
         payload: { type: "pingOffscreen" },
       });
       if (pong?.ok) return;
-    } catch {
+    } catch (error: unknown) {
       // Offscreen script is still parsing; retry briefly
+      console.warn("background: offscreen readiness ping failed", error);
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
@@ -125,8 +126,9 @@ async function sendToOffscreen<T>(
       settings,
     });
     if (response !== undefined) return response;
-  } catch {
+  } catch (error: unknown) {
     // Recreate crashed offscreen document below and retry once
+    console.warn("background: offscreen message failed, recreating", error);
   }
   offscreenReady = undefined;
   offscreenEstablished = false;
