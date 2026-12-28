@@ -4,6 +4,8 @@ export type ProtectionStatus = "active" | "paused";
 
 export type BlurMode = "full" | "region";
 
+export type RequestPriority = "video" | "viewport" | "near";
+
 export type DetectionReason = "nsfw" | "face" | "clean" | "skipped" | "error";
 
 export type DetectionPreset = "balanced" | "strict" | "nsfwOnly" | "custom";
@@ -19,6 +21,7 @@ export type BooleanSettingKey =
   | "blurryStart"
   | "revealOnHover";
 
+// Persistent extension settings synchronized across contexts
 export interface GazeGuardSettings {
   status: ProtectionStatus;
   preset: DetectionPreset;
@@ -91,12 +94,15 @@ export interface AnalyzeMediaRequest {
   mediaKind: "image" | "video" | "background";
   src: string;
   dataUrl?: string;
+  priority?: RequestPriority;
+  videoId?: string;
 }
 
 export interface AnalyzeMediaResponse {
   ok: boolean;
   decision: DetectionDecision;
   raw?: RawPrediction;
+  stagesRun?: number;
   cached: boolean;
   latencyMs: number;
   error?: string;
@@ -105,6 +111,14 @@ export interface AnalyzeMediaResponse {
 export interface AnalyzeBatchRequest {
   type: "analyzeBatch";
   items: readonly AnalyzeMediaRequest[];
+  priority?: RequestPriority;
+}
+
+export interface EngineStatus {
+  status: "loading" | "ready" | "error";
+  backend: "webgpu" | "wasm";
+  cacheSize: number;
+  error?: string;
 }
 
 export interface AnalyzeBatchResponse {

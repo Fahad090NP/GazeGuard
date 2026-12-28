@@ -231,3 +231,26 @@ export function groupAtlasPersonsByCell(
   }
   return personsByCell;
 }
+
+// Convert a cell-normalized bounding box into full-resolution bitmap pixel coordinates
+export function toBitmapBox(
+  normBox: NormalizedBox,
+  bitmap: ImageBitmap,
+): readonly [number, number, number, number] {
+  return [
+    normBox.x * bitmap.width,
+    normBox.y * bitmap.height,
+    normBox.width * bitmap.width,
+    normBox.height * bitmap.height,
+  ];
+}
+
+// Scale cell-normalized facial landmarks into full-resolution bitmap pixel coordinates
+export function scaleKeypoints(
+  normKeypoints: readonly (readonly [number, number])[],
+  bitmap: ImageBitmap,
+): readonly (readonly [number, number])[] {
+  return normKeypoints.map(
+    ([nx, ny]) => [nx * bitmap.width, ny * bitmap.height] as const,
+  );
+}

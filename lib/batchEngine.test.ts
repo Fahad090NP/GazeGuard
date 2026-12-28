@@ -129,7 +129,7 @@ describe("gender probability fusion and gating", () => {
 
     // Borderline genderage predictions trigger head verification while clear extremes skip it
     expect(shouldVerifyFaceWithHead(0.35, DEFAULT_SETTINGS)).toBe(true);
-    expect(shouldVerifyFaceWithHead(0.02, DEFAULT_SETTINGS)).toBe(false);
+    expect(shouldVerifyFaceWithHead(0.004, DEFAULT_SETTINGS)).toBe(false);
     expect(shouldVerifyFaceWithHead(0.85, DEFAULT_SETTINGS)).toBe(false);
 
     // Skip secondary verification when both male and female blurring are enabled

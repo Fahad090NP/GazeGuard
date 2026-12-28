@@ -1,0 +1,175 @@
+// Unit tests for stage-bitmask cache sufficiency, 64-bit dHash, and priority inference scheduling.
+
+import { describe, expect, it } from "bun:test";
+
+import { DEFAULT_SETTINGS, ZERO_NSFW } from "./constants.ts";
+import {
+  PRIORITY_PREFETCH,
+  PRIORITY_VIDEO,
+  PRIORITY_VIEWPORT,
+  scheduleInference,
+} from "./inferenceScheduler.ts";
+import {
+  computeDHashFromRgba,
+  computeRequiredStages,
+  isCachedPredictionSufficient,
+  STAGE_FACES,
+  STAGE_HEAD_FEMALE,
+  STAGE_NSFW,
+  STAGE_YOLO,
+} from "./predictionStore.ts";
+import type { RawPrediction } from "./types.ts";
+
+const CLEAN_RAW: RawPrediction = {
+  nsfw: ZERO_NSFW,
+  faces: [],
+};
+
+const FEMALE_FACE_RAW: RawPrediction = {
+  nsfw: ZERO_NSFW,
+  faces: [
+    {
+      confidence: 0.9,
+      gender: "female",
+      genderScore: 0.8,
+      age: 26,
+      boxAreaRatio: 0.15,
+    },
+  ],
+};
+
+describe("stage-bitmask cache sufficiency", () => {
+  it("reuses full-mode confirmed face hits without NSFW while rejecting clean partial entries on mode switch", () => {
+    const faceOnlyHit = {
+      raw: FEMALE_FACE_RAW,
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE,
+    };
+
+    // Valid in Modest full mode because face already triggers blur
+    expect(isCachedPredictionSufficient(faceOnlyHit, DEFAULT_SETTINGS)).toBe(
+      true,
+    );
+
+    // Invalid when switching to NSFW-only mode because NSFW stage never ran
+    const nsfwOnly = {
+      ...DEFAULT_SETTINGS,
+      blurFemaleFaces: false,
+      blurNsfw: true,
+    };
+    expect(isCachedPredictionSufficient(faceOnlyHit, nsfwOnly)).toBe(false);
+
+    // Clean entry missing YOLO is insufficient for Modest (strictness 0.6)
+    const missingYolo = {
+      raw: CLEAN_RAW,
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE | STAGE_NSFW,
+    };
+    expect(isCachedPredictionSufficient(missingYolo, DEFAULT_SETTINGS)).toBe(
+      false,
+    );
+    expect(
+      isCachedPredictionSufficient(
+        {
+          raw: CLEAN_RAW,
+          stagesRun: computeRequiredStages(DEFAULT_SETTINGS),
+        },
+        DEFAULT_SETTINGS,
+      ),
+    ).toBe(true);
+    expect(computeRequiredStages(nsfwOnly)).toBe(STAGE_NSFW);
+    expect(
+      isCachedPredictionSufficient(
+        { raw: CLEAN_RAW, stagesRun: STAGE_YOLO | STAGE_NSFW },
+        nsfwOnly,
+      ),
+    ).toBe(true);
+  });
+});
+
+// Verify 64-bit dHash distinguishes horizontal gradients and aspect buckets
+describe("computeDHashFromRgba", () => {
+  it("produces deterministic distinct hashes for opposite gradients", () => {
+    const leftBright = new Uint8ClampedArray(9 * 8 * 4);
+    const rightBright = new Uint8ClampedArray(9 * 8 * 4);
+    for (let r = 0; r < 8; r += 1) {
+      for (let c = 0; c < 9; c += 1) {
+        const off = (r * 9 + c) * 4;
+        const vLeft = 255 - c * 28;
+        const vRight = c * 28;
+        leftBright[off + 0] = vLeft;
+        leftBright[off + 1] = vLeft;
+        leftBright[off + 2] = vLeft;
+        rightBright[off + 0] = vRight;
+        rightBright[off + 1] = vRight;
+        rightBright[off + 2] = vRight;
+      }
+    }
+
+    const h1 = computeDHashFromRgba(leftBright, 640, 360);
+    const h2 = computeDHashFromRgba(rightBright, 640, 360);
+    expect(h1).toBe(computeDHashFromRgba(leftBright, 640, 360));
+    expect(h1).not.toBe(h2);
+    expect(h1.endsWith(":18")).toBe(true);
+  });
+});
+
+// Verify priority ordering and latest-frame-wins video coalescing
+describe("scheduleInference", () => {
+  it("runs video and viewport ahead of prefetch and drops superseded queued video frames", async () => {
+    const order: string[] = [];
+    const gate = Promise.withResolvers<boolean>();
+    let droppedCount = 0;
+
+    const blocker = scheduleInference(
+      () => {
+        order.push("blocker");
+        return gate.promise;
+      },
+      { priority: PRIORITY_VIEWPORT },
+    );
+
+    const prefetch = scheduleInference(
+      () => {
+        order.push("prefetch");
+        return Promise.resolve();
+      },
+      { priority: PRIORITY_PREFETCH },
+    );
+    const viewport = scheduleInference(
+      () => {
+        order.push("viewport");
+        return Promise.resolve();
+      },
+      { priority: PRIORITY_VIEWPORT },
+    );
+    const staleVideo = scheduleInference(
+      () => {
+        order.push("stale-video");
+        return Promise.resolve();
+      },
+      {
+        priority: PRIORITY_VIDEO,
+        coalesceKey: "vid-1",
+        onDropped: () => {
+          droppedCount += 1;
+        },
+      },
+    );
+    const freshVideo = scheduleInference(
+      () => {
+        order.push("fresh-video");
+        return Promise.resolve();
+      },
+      { priority: PRIORITY_VIDEO, coalesceKey: "vid-1" },
+    );
+
+    gate.resolve(true);
+    const staleResult = await staleVideo.catch((error: unknown) =>
+      error instanceof Error ? error.message : String(error),
+    );
+    await Promise.all([blocker, prefetch, viewport, freshVideo]);
+
+    expect(droppedCount).toBe(1);
+    expect(staleResult).toContain("Superseded");
+    expect(order).toEqual(["blocker", "fresh-video", "viewport", "prefetch"]);
+  });
+});

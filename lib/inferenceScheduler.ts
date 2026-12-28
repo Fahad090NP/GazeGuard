@@ -1,0 +1,101 @@
+// Three-tier priority inference scheduler with latest-frame-wins video coalescing.
+
+export type InferencePriority = 0 | 1 | 2;
+
+export const PRIORITY_VIDEO: InferencePriority = 0;
+export const PRIORITY_VIEWPORT: InferencePriority = 1;
+export const PRIORITY_PREFETCH: InferencePriority = 2;
+
+interface ScheduledTask<T> {
+  priority: InferencePriority;
+  coalesceKey: string | undefined;
+  run: () => Promise<T>;
+  resolve: (value: T) => void;
+  reject: (error: unknown) => void;
+  onDropped: (() => void) | undefined;
+}
+
+const pendingQueue: ScheduledTask<unknown>[] = [];
+let running = false;
+
+// Evict an older queued task sharing the same coalesceKey so live video always runs newest frame
+function dropStaleCoalesced(coalesceKey: string): void {
+  for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
+    const existing = pendingQueue.at(i);
+    if (existing?.coalesceKey !== coalesceKey) continue;
+    pendingQueue.splice(i, 1);
+    existing.onDropped?.();
+    existing.reject(new Error("Superseded by newer video frame"));
+  }
+}
+
+function dequeueHighestPriority(): ScheduledTask<unknown> | undefined {
+  if (pendingQueue.length === 0) return undefined;
+  let bestIdx = 0;
+  let bestPrio = pendingQueue.at(0)?.priority ?? PRIORITY_PREFETCH;
+
+  for (let i = 1; i < pendingQueue.length; i += 1) {
+    const prio = pendingQueue.at(i)?.priority ?? PRIORITY_PREFETCH;
+    if (prio < bestPrio) {
+      bestPrio = prio;
+      bestIdx = i;
+      if (bestPrio === PRIORITY_VIDEO) break;
+    }
+  }
+  return pendingQueue.splice(bestIdx, 1).at(0);
+}
+
+// Drain tasks strictly one at a time in priority order while isolating errors across callers
+function pumpScheduler(): void {
+  if (running) return;
+  const next = dequeueHighestPriority();
+  if (!next) return;
+
+  running = true;
+  next
+    .run()
+    .then(
+      (value) => {
+        next.resolve(value);
+      },
+      (error: unknown) => {
+        next.reject(error);
+      },
+    )
+    .finally(() => {
+      running = false;
+      pumpScheduler();
+    })
+    .catch((error: unknown) => {
+      console.warn("inferenceScheduler: pump error", error);
+    });
+}
+
+export interface ScheduleOptions {
+  priority?: InferencePriority;
+  coalesceKey?: string;
+  onDropped?: () => void;
+}
+
+// Enqueue serialized GPU/WASM work so live video and viewport batches preempt background prefetch
+export function scheduleInference<T>(
+  task: () => Promise<T>,
+  options: ScheduleOptions = {},
+): Promise<T> {
+  const priority = options.priority ?? PRIORITY_VIEWPORT;
+  if (options.coalesceKey) {
+    dropStaleCoalesced(options.coalesceKey);
+  }
+
+  const deferred = Promise.withResolvers<T>();
+  pendingQueue.push({
+    priority,
+    coalesceKey: options.coalesceKey,
+    run: task,
+    resolve: deferred.resolve as (value: unknown) => void,
+    reject: deferred.reject,
+    onDropped: options.onDropped,
+  });
+  pumpScheduler();
+  return deferred.promise;
+}

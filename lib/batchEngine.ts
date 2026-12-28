@@ -1,4 +1,4 @@
-// High-resolution 640x640 2x2 Spatial Atlas batch inference engine with full deduplication.
+// High-resolution 640x640 guttered Spatial Atlas batch engine with stage-bitmask & dHash caching.
 
 import {
   evaluateFaces,
@@ -20,22 +20,37 @@ import {
 import {
   analyzeMediaPayload,
   classifyNsfwBatch,
-  decodeMediaBitmap,
+  computeFaceStageMask,
   expandFaceToBodyBox,
   findMatchingPersonIndex,
   fuseGenderProbabilities,
-  getCacheGeneration,
   inFlightRequests,
-  markPartialPredictionKey,
+  makeErrorResponse,
   padFaceBox,
-  predictionCache,
   serializeInference,
   shouldVerifyFaceWithHead,
   unionBoxes,
   warmUpInferenceEngine,
   withInferenceTimeout,
 } from "./inferenceEngine.ts";
+import {
+  type InferencePriority,
+  PRIORITY_PREFETCH,
+  PRIORITY_VIEWPORT,
+} from "./inferenceScheduler.ts";
+import { decodeMediaBitmap } from "./mediaDecoder.ts";
 import { detectPersonsYolo, type PersonDetection } from "./personDetector.ts"; // Person detector for atlas coverage
+import {
+  type CachedPrediction,
+  computeBitmapDHash,
+  dHashCache,
+  isCachedPredictionSufficient,
+  lookupPersistentPrediction,
+  STAGE_NSFW,
+  STAGE_REGION_BOXES,
+  STAGE_YOLO,
+  storePrediction,
+} from "./predictionStore.ts";
 import {
   ATLAS_SIZE,
   type AtlasCell,
@@ -43,6 +58,8 @@ import {
   groupAtlasPersonsByCell,
   groupScrfdFacesByCell,
   packAtlas,
+  scaleKeypoints,
+  toBitmapBox,
 } from "./spatialAtlas.ts";
 import type {
   AnalyzeBatchRequest,
@@ -51,35 +68,13 @@ import type {
   AnalyzeMediaResponse,
   DetectedFaceSummary,
   GazeGuardSettings,
-  NormalizedBox,
   RawPrediction,
 } from "./types.ts";
 
-// Thresholds tuned for 320x320 cells inside a 640x640 2x2 Spatial Atlas
+// Thresholds tuned for guttered 640x640 Spatial Atlas cells with fair round-robin caps
 const ATLAS_YOLO_MIN_BOX = 0.015;
 const MAX_BATCH_UPPER_CHECKS = 10;
 const MAX_UPPER_PER_CELL = 3;
-
-function toBitmapBox(
-  normBox: NormalizedBox,
-  bitmap: ImageBitmap,
-): readonly [number, number, number, number] {
-  return [
-    normBox.x * bitmap.width,
-    normBox.y * bitmap.height,
-    normBox.width * bitmap.width,
-    normBox.height * bitmap.height,
-  ];
-}
-
-function scaleKeypoints(
-  normKeypoints: readonly (readonly [number, number])[],
-  bitmap: ImageBitmap,
-): readonly (readonly [number, number])[] {
-  return normKeypoints.map(
-    ([nx, ny]) => [nx * bitmap.width, ny * bitmap.height] as const,
-  );
-}
 
 function collectFlatBatchFaces(
   bitmaps: readonly ImageBitmap[],
@@ -131,13 +126,16 @@ async function runBatchedGenderStage(
     item.entry.probFemale = pred.probFemale;
     item.entry.age = pred.age;
 
+    const pxBox = toBitmapBox(item.entry.normBox, item.bitmap);
+    const faceSize = Math.max(pxBox[2], pxBox[3]);
+
     // Crop from full-resolution bitmap using cell-local normBox so coordinates never drift
-    if (shouldVerifyFaceWithHead(pred.probFemale, settings)) {
+    if (shouldVerifyFaceWithHead(pred.probFemale, settings, faceSize)) {
       headTargets.push(item.entry);
       headCrops.push(
         buildFaceHeadCrop(
           item.bitmap,
-          toBitmapBox(item.entry.normBox, item.bitmap),
+          pxBox,
           scaleKeypoints(item.entry.normKeypoints, item.bitmap),
         ),
       );
@@ -172,15 +170,12 @@ interface UpperCheckItem {
   crop: HeadCropRect;
 }
 
-// Match faces to cell person boxes and collect remaining unclaimed persons for upper-body checks
-function collectCellUpperChecks(input: {
-  cellIdx: number;
+// Match faces to cell person boxes and return unclaimed foreground persons for that cell
+function collectUnclaimedForCell(input: {
   cellPersons: readonly PersonDetection[];
   faceEntries: readonly CellFaceEntry[];
   prediction: RawPrediction;
-  bitmap: ImageBitmap;
-  upperChecks: UpperCheckItem[];
-}): void {
+}): PersonDetection[] {
   const claimed = new Set<number>();
   for (const [fIdx, entry] of input.faceEntries.entries()) {
     const pIdx = findMatchingPersonIndex(entry.normBox, input.cellPersons);
@@ -191,36 +186,47 @@ function collectCellUpperChecks(input: {
       summary.box = unionBoxes(matched.box, padFaceBox(entry.normBox));
     }
   }
+  return input.cellPersons
+    .filter((_, pIdx) => !claimed.has(pIdx))
+    .slice(0, MAX_UPPER_PER_CELL);
+}
 
-  let cellAdded = 0;
-  for (const [pIdx, person] of input.cellPersons.entries()) {
-    if (
-      claimed.has(pIdx) ||
-      cellAdded >= MAX_UPPER_PER_CELL ||
-      input.upperChecks.length >= MAX_BATCH_UPPER_CHECKS
-    ) {
-      continue;
+// Allocate unclaimed person checks round-robin across cells so Cell 0 crowds cannot starve Cells 1-3
+function selectRoundRobinUpperChecks(
+  unclaimedByCell: readonly {
+    cellIdx: number;
+    bitmap: ImageBitmap;
+    persons: readonly PersonDetection[];
+  }[],
+): UpperCheckItem[] {
+  const upperChecks: UpperCheckItem[] = [];
+  for (let round = 0; round < MAX_UPPER_PER_CELL; round += 1) {
+    for (const bucket of unclaimedByCell) {
+      if (upperChecks.length >= MAX_BATCH_UPPER_CHECKS) return upperChecks;
+      const person = bucket.persons.at(round);
+      if (!person) continue;
+      upperChecks.push({
+        cellIndex: bucket.cellIdx,
+        person,
+        crop: buildUpperBodyCrop(bucket.bitmap, person.box),
+      });
     }
-    cellAdded += 1;
-    input.upperChecks.push({
-      cellIndex: input.cellIdx,
-      person,
-      crop: buildUpperBodyCrop(input.bitmap, person.box),
-    });
   }
+  return upperChecks;
 }
 
 // Classify all unclaimed people across the batch in one MobileNetV4 call and attach results
 async function classifyAndAttachUpperChecks(
   upperChecks: readonly UpperCheckItem[],
-  predictions: RawPrediction[],
+  predictions: CachedPrediction[],
 ): Promise<void> {
+  if (upperChecks.length === 0) return;
   const upperResults = await classifyHeadBatchGender(
     upperChecks.map((item) => item.crop),
   );
   for (const [pos, item] of upperChecks.entries()) {
     const upper = upperResults.at(pos);
-    predictions.at(item.cellIndex)?.faces.push({
+    predictions.at(item.cellIndex)?.raw.faces.push({
       confidence: item.person.confidence,
       gender: upper?.gender ?? "unknown",
       genderScore: upper?.genderScore ?? 0.04,
@@ -231,7 +237,7 @@ async function classifyAndAttachUpperChecks(
   }
 }
 
-// Map atlas YOLOv10n detections into cells, tighten face body boxes, and batch-classify unclaimed persons
+// Map atlas YOLOv10n detections into cells, tighten face body boxes, and run fair upper-body checks
 async function applyAtlasYoloStage(input: {
   bitmaps: readonly ImageBitmap[];
   atlasCanvas: HTMLCanvasElement;
@@ -239,7 +245,7 @@ async function applyAtlasYoloStage(input: {
   cells: readonly AtlasCell[];
   groupedFaces: readonly CellFaceEntry[][];
   needYoloIndices: readonly number[];
-  predictions: RawPrediction[];
+  entries: CachedPrediction[];
 }): Promise<void> {
   if (input.needYoloIndices.length === 0) return;
 
@@ -253,23 +259,31 @@ async function applyAtlasYoloStage(input: {
     input.cells,
     new Set(input.needYoloIndices),
   );
-  const upperChecks: UpperCheckItem[] = [];
+  const unclaimedByCell: {
+    cellIdx: number;
+    bitmap: ImageBitmap;
+    persons: PersonDetection[];
+  }[] = [];
 
   for (const cellIdx of input.needYoloIndices) {
-    const cellPersons = personsByCell.at(cellIdx) ?? [];
-    const prediction = input.predictions.at(cellIdx);
+    const entry = input.entries.at(cellIdx);
     const bitmap = input.bitmaps.at(cellIdx);
-    if (!prediction || !bitmap || cellPersons.length === 0) continue;
-    collectCellUpperChecks({
-      cellIdx,
+    if (!entry || !bitmap) continue;
+    entry.stagesRun |= STAGE_YOLO | STAGE_REGION_BOXES;
+
+    const cellPersons = personsByCell.at(cellIdx) ?? [];
+    if (cellPersons.length === 0) continue;
+    const persons = collectUnclaimedForCell({
       cellPersons,
       faceEntries: input.groupedFaces.at(cellIdx) ?? [],
-      prediction,
-      bitmap,
-      upperChecks,
+      prediction: entry.raw,
     });
+    if (persons.length > 0) unclaimedByCell.push({ cellIdx, bitmap, persons });
   }
-  await classifyAndAttachUpperChecks(upperChecks, input.predictions);
+  await classifyAndAttachUpperChecks(
+    selectRoundRobinUpperChecks(unclaimedByCell),
+    input.entries,
+  );
 }
 
 // Decide whether a batch cell still requires a YOLOv10n person-detection pass
@@ -288,30 +302,20 @@ function needsCellYolo(
   return !nsfwMatched && !isFlatDrawing && settings.strictness >= 0.45;
 }
 
-interface BatchCellOutcome {
-  predictions: RawPrediction[];
-  partialFlags: boolean[];
-}
-
-function buildInitialBatchPredictions(input: {
+// Seed each batch slot with face-stage results and collect unconfirmed cells for NSFW/YOLO
+function buildInitialBatchEntries(input: {
   bitmaps: readonly ImageBitmap[];
   groupedFaces: readonly CellFaceEntry[][];
   settings: GazeGuardSettings;
 }): {
-  predictions: RawPrediction[];
-  partialFlags: boolean[];
+  entries: CachedPrediction[];
   uncertainIndices: number[];
   uncertainBitmaps: ImageBitmap[];
 } {
-  const predictions = Array.from<RawPrediction>({
+  const entries = Array.from<CachedPrediction>({
     length: input.bitmaps.length,
   });
-  const basePartial =
-    !input.settings.blurNsfw ||
-    (input.settings.blurFemaleFaces && input.settings.blurMaleFaces);
-  const partialFlags = Array.from<boolean>({
-    length: input.bitmaps.length,
-  }).fill(basePartial);
+  const baseFaceMask = computeFaceStageMask(input.settings);
   const uncertainIndices: number[] = [];
   const uncertainBitmaps: ImageBitmap[] = [];
 
@@ -322,15 +326,16 @@ function buildInitialBatchPredictions(input: {
     const confirmed =
       input.settings.blurMode === "full" &&
       evaluateFaces(summaries, input.settings).matched;
-    predictions.splice(idx, 1, { nsfw: ZERO_NSFW, faces: summaries });
-    if (confirmed) {
-      partialFlags.splice(idx, 1, true);
-    } else {
+    entries.splice(idx, 1, {
+      raw: { nsfw: ZERO_NSFW, faces: summaries },
+      stagesRun: baseFaceMask,
+    });
+    if (!confirmed) {
       uncertainIndices.push(idx);
       uncertainBitmaps.push(bitmap);
     }
   }
-  return { predictions, partialFlags, uncertainIndices, uncertainBitmaps };
+  return { entries, uncertainIndices, uncertainBitmaps };
 }
 
 async function resolveBatchCells(input: {
@@ -340,9 +345,9 @@ async function resolveBatchCells(input: {
   cells: readonly AtlasCell[];
   groupedFaces: CellFaceEntry[][];
   settings: GazeGuardSettings;
-}): Promise<BatchCellOutcome> {
-  const { predictions, partialFlags, uncertainIndices, uncertainBitmaps } =
-    buildInitialBatchPredictions(input);
+}): Promise<CachedPrediction[]> {
+  const { entries, uncertainIndices, uncertainBitmaps } =
+    buildInitialBatchEntries(input);
 
   // Run NSFW only for cells not already confirmed by face policy
   const nsfwResults = input.settings.blurNsfw
@@ -351,13 +356,12 @@ async function resolveBatchCells(input: {
 
   const needYoloIndices: number[] = [];
   for (const [pos, cellIdx] of uncertainIndices.entries()) {
-    const prediction = predictions.at(cellIdx);
-    if (!prediction) continue;
-    prediction.nsfw = nsfwResults.at(pos) ?? ZERO_NSFW;
-    if (needsCellYolo(prediction, input.settings)) {
+    const entry = entries.at(cellIdx);
+    if (!entry) continue;
+    entry.raw.nsfw = nsfwResults.at(pos) ?? ZERO_NSFW;
+    if (input.settings.blurNsfw) entry.stagesRun |= STAGE_NSFW;
+    if (needsCellYolo(entry.raw, input.settings)) {
       needYoloIndices.push(cellIdx);
-    } else {
-      partialFlags.splice(cellIdx, 1, true);
     }
   }
 
@@ -369,20 +373,20 @@ async function resolveBatchCells(input: {
     cells: input.cells,
     groupedFaces: input.groupedFaces,
     needYoloIndices,
-    predictions,
+    entries,
   });
-  return { predictions, partialFlags };
+  return entries;
 }
 
 interface PendingUniqueItem {
   item: AnalyzeMediaRequest;
   slotIndices: number[];
-  resolveFlight: (raw: RawPrediction) => void;
+  resolveFlight: (entry: CachedPrediction) => void;
   rejectFlight: (reason: unknown) => void;
 }
 
 interface PartitionResult {
-  awaiting: { idx: number; promise: Promise<RawPrediction> }[];
+  awaiting: { idx: number; promise: Promise<CachedPrediction> }[];
   uniqueToRun: PendingUniqueItem[];
 }
 
@@ -391,7 +395,7 @@ function createFlightEntry(
   slotIdx: number,
   cacheable: boolean,
 ): PendingUniqueItem {
-  const flight = Promise.withResolvers<RawPrediction>();
+  const flight = Promise.withResolvers<CachedPrediction>();
 
   // Surface unawaited in-flight failures without triggering unhandledRejection
   flight.promise.catch((error: unknown) => {
@@ -406,24 +410,33 @@ function createFlightEntry(
   };
 }
 
-// Resolve cached hits immediately, attach to in-flight deduplication, and coalesce duplicate batch keys
-function partitionBatchItems(
+// Resolve L1/L2 cached hits, attach to in-flight deduplication, and coalesce duplicate batch keys
+async function partitionBatchItems(
   items: readonly AnalyzeMediaRequest[],
   settings: GazeGuardSettings,
   results: AnalyzeMediaResponse[],
-): PartitionResult {
-  const awaiting: { idx: number; promise: Promise<RawPrediction> }[] = [];
+): Promise<PartitionResult> {
+  const awaiting: { idx: number; promise: Promise<CachedPrediction> }[] = [];
   const uniqueToRun: PendingUniqueItem[] = [];
   const batchByKey = new Map<string, PendingUniqueItem>();
 
+  const persistedHits = await Promise.all(
+    items.map(async (item) =>
+      item.mediaKind === "video"
+        ? undefined
+        : lookupPersistentPrediction(item.key, settings),
+    ),
+  );
+
   for (const [idx, item] of items.entries()) {
     const cacheable = item.mediaKind !== "video";
-    const cachedRaw = cacheable ? predictionCache.get(item.key) : undefined;
-    if (cachedRaw) {
+    const cached = persistedHits.at(idx);
+    if (cached) {
       results.splice(idx, 1, {
         ok: true,
-        decision: evaluatePrediction(cachedRaw, settings),
-        raw: cachedRaw,
+        decision: evaluatePrediction(cached.raw, settings),
+        raw: cached.raw,
+        stagesRun: cached.stagesRun,
         cached: true,
         latencyMs: 0,
       });
@@ -452,23 +465,9 @@ function partitionBatchItems(
   return { awaiting, uniqueToRun };
 }
 
-// Construct a safe non-blurring error response for failed decode or inference slots
-function makeErrorResponse(
-  error: string,
-  startedAt: number,
-): AnalyzeMediaResponse {
-  return {
-    ok: false,
-    decision: { shouldBlur: false, reason: "error", confidence: 0 },
-    cached: false,
-    latencyMs: Math.round(performance.now() - startedAt),
-    error,
-  };
-}
-
 // Settle batch slots that attached to an already-running in-flight prediction
 async function resolveAwaitingFlights(
-  awaiting: readonly { idx: number; promise: Promise<RawPrediction> }[],
+  awaiting: readonly { idx: number; promise: Promise<CachedPrediction> }[],
   settings: GazeGuardSettings,
   results: AnalyzeMediaResponse[],
   startedAt: number,
@@ -481,8 +480,9 @@ async function resolveAwaitingFlights(
     if (outcome?.status === "fulfilled") {
       results.splice(entry.idx, 1, {
         ok: true,
-        decision: evaluatePrediction(outcome.value, settings),
-        raw: outcome.value,
+        decision: evaluatePrediction(outcome.value.raw, settings),
+        raw: outcome.value.raw,
+        stagesRun: outcome.value.stagesRun,
         cached: true,
         latencyMs: Math.round(performance.now() - startedAt),
       });
@@ -499,39 +499,92 @@ async function resolveAwaitingFlights(
 interface DecodedUniqueItem {
   pending: PendingUniqueItem;
   bitmap: ImageBitmap;
+  dHash: string | undefined;
 }
 
-function collectDecodedUnique(
-  uniqueToRun: readonly PendingUniqueItem[],
-  decoded: readonly PromiseSettledResult<ImageBitmap>[],
+// Fill every duplicate slot sharing the same deduplicated batch key
+function commitSingleSlot(input: {
+  pending: PendingUniqueItem;
+  entry: CachedPrediction;
+  settings: GazeGuardSettings;
+  results: AnalyzeMediaResponse[];
+  latencyMs: number;
+}): void {
+  const decision = evaluatePrediction(input.entry.raw, input.settings);
+  for (const [dupPos, slotIdx] of input.pending.slotIndices.entries()) {
+    input.results.splice(slotIdx, 1, {
+      ok: true,
+      decision,
+      raw: input.entry.raw,
+      stagesRun: input.entry.stagesRun,
+      cached: input.latencyMs === 0 || dupPos > 0,
+      latencyMs: dupPos > 0 ? 0 : input.latencyMs,
+    });
+  }
+}
+
+function failDecodeSlot(
+  pending: PendingUniqueItem,
   results: AnalyzeMediaResponse[],
   startedAt: number,
-): DecodedUniqueItem[] {
+): void {
+  inFlightRequests.delete(pending.item.key);
+  pending.rejectFlight(new Error("Bitmap decode failed"));
+  for (const slotIdx of pending.slotIndices) {
+    results.splice(
+      slotIdx,
+      1,
+      makeErrorResponse("Bitmap decode failed", startedAt),
+    );
+  }
+}
+
+// Collect decoded bitmaps, instantly resolving any L1.5 dHash hits without touching ONNX
+function collectDecodedUnique(input: {
+  uniqueToRun: readonly PendingUniqueItem[];
+  decoded: readonly PromiseSettledResult<ImageBitmap>[];
+  settings: GazeGuardSettings;
+  results: AnalyzeMediaResponse[];
+  startedAt: number;
+}): DecodedUniqueItem[] {
   const valid: DecodedUniqueItem[] = [];
-  for (const [pos, pending] of uniqueToRun.entries()) {
-    const outcome = decoded.at(pos);
-    if (outcome?.status === "fulfilled") {
-      valid.push({ pending, bitmap: outcome.value });
+  for (const [pos, pending] of input.uniqueToRun.entries()) {
+    const outcome = input.decoded.at(pos);
+    if (outcome?.status !== "fulfilled") {
+      failDecodeSlot(pending, input.results, input.startedAt);
       continue;
     }
-    inFlightRequests.delete(pending.item.key);
-    pending.rejectFlight(new Error("Bitmap decode failed"));
-    for (const slotIdx of pending.slotIndices) {
-      results.splice(
-        slotIdx,
-        1,
-        makeErrorResponse("Bitmap decode failed", startedAt),
-      );
+
+    const bitmap = outcome.value;
+    const cacheable = pending.item.mediaKind !== "video";
+    const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
+    const hashHit = dHash ? dHashCache.get(dHash) : undefined;
+    if (hashHit && isCachedPredictionSufficient(hashHit, input.settings)) {
+      bitmap.close();
+      if (cacheable) {
+        storePrediction(pending.item.key, hashHit, dHash);
+        inFlightRequests.delete(pending.item.key);
+      }
+      pending.resolveFlight(hashHit);
+      commitSingleSlot({
+        pending,
+        entry: hashHit,
+        settings: input.settings,
+        results: input.results,
+        latencyMs: 0,
+      });
+      continue;
     }
+    valid.push({ pending, bitmap, dHash });
   }
   return valid;
 }
 
-// Run either the lightweight NSFW-only batch or the full 640x640 2x2 Spatial Atlas pipeline
+// Run either the lightweight NSFW-only batch or the full 640x640 guttered Spatial Atlas pipeline
 async function runBatchInference(
   valid: readonly DecodedUniqueItem[],
   settings: GazeGuardSettings,
-): Promise<BatchCellOutcome> {
+): Promise<CachedPrediction[]> {
   const bitmaps = valid.map((entry) => entry.bitmap);
   const needsPeople = settings.blurFemaleFaces || settings.blurMaleFaces;
 
@@ -539,10 +592,11 @@ async function runBatchInference(
     const nsfwScores = settings.blurNsfw
       ? await classifyNsfwBatch(bitmaps)
       : bitmaps.map(() => ZERO_NSFW);
-    return {
-      predictions: nsfwScores.map((nsfw) => ({ nsfw, faces: [] })),
-      partialFlags: bitmaps.map(() => true),
-    };
+    const mask = settings.blurNsfw ? STAGE_NSFW : 0;
+    return nsfwScores.map((nsfw) => ({
+      raw: { nsfw, faces: [] },
+      stagesRun: mask,
+    }));
   }
 
   const { canvas: atlas, cells, rgba } = packAtlas(bitmaps);
@@ -559,51 +613,29 @@ async function runBatchInference(
   });
 }
 
-function storeCachedBatchEntry(
-  item: AnalyzeMediaRequest,
-  raw: RawPrediction,
-  isPartial: boolean,
-  canPersist: boolean,
-): void {
-  if (item.mediaKind === "video") return;
-  if (canPersist) {
-    if (isPartial) markPartialPredictionKey(item.key);
-    predictionCache.set(item.key, raw);
-  }
-  inFlightRequests.delete(item.key);
-}
-
-// Store batch predictions in cache when generation still matches, settle flights, and fill slots
+// Store batch predictions in L1/L1.5/L2 caches, settle flights, and fill ordered slots
 function commitBatchPredictions(input: {
   valid: readonly DecodedUniqueItem[];
-  outcome: BatchCellOutcome;
+  entries: readonly CachedPrediction[];
   settings: GazeGuardSettings;
   results: AnalyzeMediaResponse[];
   perItemMs: number;
-  startGen: number;
 }): void {
-  const canPersist = input.startGen === getCacheGeneration();
-  for (const [pos, entry] of input.valid.entries()) {
-    const raw = input.outcome.predictions.at(pos);
-    if (!raw) continue;
-    storeCachedBatchEntry(
-      entry.pending.item,
-      raw,
-      Boolean(input.outcome.partialFlags.at(pos)),
-      canPersist,
-    );
-    entry.pending.resolveFlight(raw);
-
-    const decision = evaluatePrediction(raw, input.settings);
-    for (const [dupPos, slotIdx] of entry.pending.slotIndices.entries()) {
-      input.results.splice(slotIdx, 1, {
-        ok: true,
-        decision,
-        raw,
-        cached: dupPos > 0,
-        latencyMs: dupPos > 0 ? 0 : input.perItemMs,
-      });
+  for (const [pos, item] of input.valid.entries()) {
+    const cached = input.entries.at(pos);
+    if (!cached) continue;
+    if (item.pending.item.mediaKind !== "video") {
+      storePrediction(item.pending.item.key, cached, item.dHash);
+      inFlightRequests.delete(item.pending.item.key);
     }
+    item.pending.resolveFlight(cached);
+    commitSingleSlot({
+      pending: item.pending,
+      entry: cached,
+      settings: input.settings,
+      results: input.results,
+      latencyMs: input.perItemMs,
+    });
   }
 }
 
@@ -626,6 +658,7 @@ function failPendingEntries(
 // Warm ORT sessions and decode bitmaps together while closing fulfilled bitmaps if warmup rejects
 async function warmAndDecodeUnique(
   uniqueToRun: readonly PendingUniqueItem[],
+  settings: GazeGuardSettings,
   results: AnalyzeMediaResponse[],
   startedAt: number,
 ): Promise<DecodedUniqueItem[]> {
@@ -643,35 +676,45 @@ async function warmAndDecodeUnique(
     failPendingEntries(uniqueToRun, warmupOutcome.error, results, startedAt);
     return [];
   }
-  return collectDecodedUnique(uniqueToRun, decoded, results, startedAt);
+  return collectDecodedUnique({
+    uniqueToRun,
+    decoded,
+    settings,
+    results,
+    startedAt,
+  });
 }
 
-// Execute batch inference under timeout while closing bitmaps inside serialized execution
+// Execute batch inference under timeout and priority scheduling while closing bitmaps safely
 async function runSerializedBatchWithTimeout(
   valid: readonly DecodedUniqueItem[],
   settings: GazeGuardSettings,
-): Promise<BatchCellOutcome> {
+  priority: InferencePriority,
+): Promise<CachedPrediction[]> {
   let cancelled = false;
   return withInferenceTimeout(
-    serializeInference(async () => {
-      try {
-        if (cancelled) {
-          throw new Error("Batch inference cancelled after timeout");
+    serializeInference(
+      async () => {
+        try {
+          if (cancelled) {
+            throw new Error("Batch inference cancelled after timeout");
+          }
+          return await runBatchInference(valid, settings);
+        } finally {
+          for (const entry of valid) {
+            entry.bitmap.close();
+          }
         }
-        return await runBatchInference(valid, settings);
-      } finally {
-        for (const entry of valid) {
-          entry.bitmap.close();
-        }
-      }
-    }),
+      },
+      { priority },
+    ),
     () => {
       cancelled = true;
     },
   );
 }
 
-// Analyze up to 4 media requests using a crisp 640x640 2x2 Spatial Atlas with deduplication
+// Analyze up to 4 media requests using a guttered 640x640 Spatial Atlas with L1/L1.5/L2 caching
 export async function analyzeBatchPayload(
   request: AnalyzeBatchRequest,
   settings: GazeGuardSettings,
@@ -689,7 +732,7 @@ export async function analyzeBatchPayload(
   }
 
   const results = Array.from<AnalyzeMediaResponse>({ length: items.length });
-  const { awaiting, uniqueToRun } = partitionBatchItems(
+  const { awaiting, uniqueToRun } = await partitionBatchItems(
     items,
     settings,
     results,
@@ -703,23 +746,26 @@ export async function analyzeBatchPayload(
     };
   }
 
-  // Capture cache generation before decoding so settings changes never poison fresh caches
-  const startGen = getCacheGeneration();
-  const valid = await warmAndDecodeUnique(uniqueToRun, results, startedAt);
+  // Decode and warm up in parallel; dHash hits settle immediately before ONNX scheduling
+  const valid = await warmAndDecodeUnique(
+    uniqueToRun,
+    settings,
+    results,
+    startedAt,
+  );
+  const priority =
+    request.priority === "near" ? PRIORITY_PREFETCH : PRIORITY_VIEWPORT;
 
   if (valid.length > 0) {
     try {
-      const outcome = await runSerializedBatchWithTimeout(valid, settings);
+      const entries = await runSerializedBatchWithTimeout(
+        valid,
+        settings,
+        priority,
+      );
       const elapsed = Math.round(performance.now() - startedAt);
       const perItemMs = Math.max(1, Math.round(elapsed / valid.length));
-      commitBatchPredictions({
-        valid,
-        outcome,
-        settings,
-        results,
-        perItemMs,
-        startGen,
-      });
+      commitBatchPredictions({ valid, entries, settings, results, perItemMs });
     } catch (error) {
       failPendingEntries(
         valid.map((entry) => entry.pending),

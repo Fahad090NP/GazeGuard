@@ -1,4 +1,4 @@
-// Local WebGPU/WASM ORT inference engine combining SCRFD, GenderAge, MobileNetV4, and YOLOv10n.
+// Local WebGPU/WASM ORT inference engine with stage-bitmask caching, dHash, and priority scheduling.
 
 import {
   evaluateFaces,
@@ -6,7 +6,6 @@ import {
   evaluatePrediction,
 } from "./classifier.ts";
 import {
-  INFERENCE_CACHE_LIMIT,
   INFERENCE_TIMEOUT_MS,
   SCRFD_SINGLE_SIZE,
   SCRFD_VIDEO_SIZE,
@@ -29,73 +28,100 @@ import {
   getHeadGenderSession,
   type HeadCropRect,
 } from "./headGenderClassifier.ts";
-import { LruCache } from "./lruCache.ts";
+import {
+  PRIORITY_PREFETCH,
+  PRIORITY_VIDEO,
+  PRIORITY_VIEWPORT,
+  scheduleInference,
+  type ScheduleOptions,
+} from "./inferenceScheduler.ts";
 import { clamp01 } from "./math.ts";
-import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
+import { decodeMediaBitmap } from "./mediaDecoder.ts";
+import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts"; // MobileNetV4 NSFW classifier
 import {
   detectPersonsYolo,
   getPersonDetectorSession,
   type PersonDetection,
 } from "./personDetector.ts";
+import {
+  type CachedPrediction,
+  computeBitmapDHash,
+  dHashCache,
+  hydratePredictionStore,
+  isCachedPredictionSufficient,
+  lookupPersistentPrediction,
+  predictionCache,
+  STAGE_FACES,
+  STAGE_HEAD_FEMALE,
+  STAGE_HEAD_MALE,
+  STAGE_HEAD_STRICT,
+  STAGE_NSFW,
+  STAGE_REGION_BOXES,
+  STAGE_YOLO,
+  storePrediction,
+} from "./predictionStore.ts";
 import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   DetectedFaceSummary,
+  EngineStatus,
   GazeGuardSettings,
   NormalizedBox,
   NsfwScores,
-  RawPrediction,
 } from "./types.ts";
-import { isAllowedMediaUrl } from "./url.ts";
 
-// LRU prediction cache and shared in-flight deduplication map for non-video media keys
-export const predictionCache = new LruCache<string, RawPrediction>(
-  INFERENCE_CACHE_LIMIT,
-);
-export const inFlightRequests = new Map<string, Promise<RawPrediction>>();
-const partialCacheKeys = new Set<string>();
+export const inFlightRequests = new Map<string, Promise<CachedPrediction>>();
 const MAX_UPPER_BODY_CHECKS = 4;
 const CPU_VIDEO_YOLO_INTERVAL = 5;
 
 let warmupPromise: Promise<void> | undefined;
 let cpuVideoYoloCounter = 0;
-let cacheGeneration = 0;
+let engineState: "loading" | "ready" | "error" = "loading";
+let engineBackend: "webgpu" | "wasm" = "wasm";
+let engineError: string | undefined;
 
-export function getCacheGeneration(): number {
-  return cacheGeneration;
-}
-
-export function markPartialPredictionKey(key: string): void {
-  partialCacheKeys.add(key);
-}
-
+// Stage bitmasks supersede legacy partial-key purging; keep export as a safe no-op
 export function purgePartialPredictionKeys(): void {
-  cacheGeneration += 1;
-  for (const key of partialCacheKeys) {
-    predictionCache.delete(key);
-  }
-  partialCacheKeys.clear();
+  // Intentionally empty: cached entries carry exact stagesRun bitmasks
+  engineError = undefined;
 }
 
-// Preload core ORT sessions once and lazy-warm Stage-2 sessions in the background
+export function getEngineStatus(): EngineStatus {
+  return {
+    status: engineState,
+    backend: engineBackend,
+    cacheSize: predictionCache.size,
+    ...(engineError ? { error: engineError } : {}),
+  };
+}
+
+// Preload core ORT sessions and hydrate L2 IndexedDB cache once on offscreen startup
 export function warmUpInferenceEngine(): Promise<void> {
-  warmupPromise ??= Promise.all([
-    getFaceDetectorSession(),
-    getGenderSession(),
-    getNsfwSession(),
-  ])
-    .then(() => {
-      void getHeadGenderSession()
-        .then(() => getPersonDetectorSession())
-        .catch((error: unknown) => {
-          console.warn("inference: secondary model warmup failed", error);
-          return false;
-        });
-    })
-    .catch((error: unknown) => {
-      warmupPromise = undefined;
-      throw error;
-    });
+  warmupPromise ??= (async () => {
+    engineState = "loading";
+    engineError = undefined;
+    engineBackend = (await hasWebGpu()) ? "webgpu" : "wasm";
+
+    await Promise.all([
+      hydratePredictionStore(),
+      getFaceDetectorSession(),
+      getGenderSession(),
+      getNsfwSession(),
+    ]);
+    engineState = "ready";
+
+    // Lazy-warm Stage-2 models in the background after core models are ready
+    getHeadGenderSession()
+      .then(() => getPersonDetectorSession())
+      .catch((error: unknown) => {
+        console.warn("inference: background stage-2 warmup failed", error);
+      });
+  })().catch((error: unknown) => {
+    warmupPromise = undefined;
+    engineState = "error";
+    engineError = error instanceof Error ? error.message : String(error);
+    throw error;
+  });
   return warmupPromise;
 }
 
@@ -169,9 +195,10 @@ export function padFaceBox(face: NormalizedBox): NormalizedBox {
   };
 }
 
-export function findMatchingPersonIndex(
+function matchPersonByVerticalLimit(
   face: NormalizedBox,
   persons: readonly PersonDetection[],
+  heightFraction: number,
 ): number {
   const fcx = face.x + face.width / 2;
   const fcy = face.y + face.height / 2;
@@ -186,10 +213,9 @@ export function findMatchingPersonIndex(
       fcx >= p.x - padX &&
       fcx <= p.x + p.width + padX &&
       fcy >= p.y - padY &&
-      fcy <= p.y + p.height * 0.58;
+      fcy <= p.y + p.height * heightFraction;
     if (!contains) continue;
 
-    // Prefer tightest containing person box near the upper body
     const areaScore = 1 / Math.max(0.01, p.width * p.height);
     if (areaScore > bestScore) {
       bestScore = areaScore;
@@ -197,6 +223,16 @@ export function findMatchingPersonIndex(
     }
   }
   return bestIdx;
+}
+
+// Prefer upper-body containment, falling back to full-box containment for close-ups and seated poses
+export function findMatchingPersonIndex(
+  face: NormalizedBox,
+  persons: readonly PersonDetection[],
+): number {
+  const upperMatch = matchPersonByVerticalLimit(face, persons, 0.58);
+  if (upperMatch >= 0) return upperMatch;
+  return matchPersonByVerticalLimit(face, persons, 1.05);
 }
 
 // Fuse fast InsightFace genderage probability with 92.7%-accurate MobileNetV4 FairFace probability
@@ -211,20 +247,34 @@ export function fuseGenderProbabilities(
   return { gender, genderScore, probFemale };
 }
 
-// Decide whether a fast genderage prediction is uncertain enough to warrant MobileNetV4 verification
+// Verify uncertain, small, or profile faces with MobileNetV4 FairFace while skipping clear extremes
 export function shouldVerifyFaceWithHead(
   probFemale: number,
   settings: GazeGuardSettings,
+  facePixelSize = 64,
 ): boolean {
   if (settings.blurFemaleFaces && settings.blurMaleFaces) return false;
   if (settings.blurFemaleFaces) {
     const upperBound = settings.strictness >= 0.75 ? 0.85 : 0.72;
-    return probFemale > 0.04 && probFemale < upperBound;
+    const lowerBound = facePixelSize < 44 ? 0.005 : 0.012;
+    return probFemale > lowerBound && probFemale < upperBound;
   }
   if (settings.blurMaleFaces) {
     return probFemale > 0.28 && probFemale < 0.96;
   }
   return false;
+}
+
+// Compute the face-stage bitmask produced by running SCRFD + GenderAge + selective Head verification
+export function computeFaceStageMask(settings: GazeGuardSettings): number {
+  let mask = STAGE_FACES;
+  if (settings.blurFemaleFaces && !settings.blurMaleFaces) {
+    mask |= STAGE_HEAD_FEMALE;
+    if (settings.strictness >= 0.75) mask |= STAGE_HEAD_STRICT;
+  } else if (settings.blurMaleFaces && !settings.blurFemaleFaces) {
+    mask |= STAGE_HEAD_MALE;
+  }
+  return mask;
 }
 
 // Classify multiple bitmaps sequentially on the shared MobileNetV4 ONNX session
@@ -319,15 +369,16 @@ async function classifyDetectedFaces(
 
   for (const [idx, ga] of gaPredictions.entries()) {
     const normBox = rawBoxes.at(idx);
-    if (!normBox || !shouldVerifyFaceWithHead(ga.probFemale, settings)) {
-      continue;
-    }
+    if (!normBox) continue;
+    const pxBox = toPixelFaceBox(normBox, bitmap);
+    const faceSize = Math.max(pxBox[2], pxBox[3]);
+    if (!shouldVerifyFaceWithHead(ga.probFemale, settings, faceSize)) continue;
     headIndices.push(idx);
     const face = scrfdFaces.at(idx);
     headCrops.push(
       buildFaceHeadCrop(
         bitmap,
-        toPixelFaceBox(normBox, bitmap),
+        pxBox,
         face ? toBitmapKeypoints(face.keypoints, layout, bitmap) : undefined,
       ),
     );
@@ -406,7 +457,7 @@ function claimMatchedPersons(
   return claimed;
 }
 
-// Match faces to YOLOv10n bodies and batch-classify unclaimed persons via MobileNetV4 upper-body crops
+// Match faces to YOLOv10n bodies and batch-classify prominence-ranked unclaimed persons
 async function enrichWithYoloPersons(input: {
   bitmap: ImageBitmap;
   rawBoxes: readonly NormalizedBox[];
@@ -416,7 +467,13 @@ async function enrichWithYoloPersons(input: {
 }): Promise<void> {
   const persons = await detectPersonsYolo(input.bitmap);
   const claimed = claimMatchedPersons(input.rawBoxes, persons, input.summaries);
-  const unclaimed = persons.filter((_, idx) => !claimed.has(idx));
+  const unclaimed = persons
+    .filter((_, idx) => !claimed.has(idx))
+    .toSorted(
+      (a, b) =>
+        b.confidence * Math.sqrt(b.box.width * b.box.height) -
+        a.confidence * Math.sqrt(a.box.width * a.box.height),
+    );
   if (unclaimed.length === 0) return;
 
   const toCheck = unclaimed.slice(0, MAX_UPPER_BODY_CHECKS);
@@ -440,69 +497,6 @@ async function enrichWithYoloPersons(input: {
     input.settings,
     input.summaries,
   );
-}
-
-interface NativeBase64 {
-  fromBase64?: (value: string) => Uint8Array<ArrayBuffer>;
-}
-
-// Decode base64 payloads using native Uint8Array.fromBase64 when supported
-function decodeBase64(source: string): Uint8Array<ArrayBuffer> {
-  const nativeFromBase64 = (Uint8Array as unknown as NativeBase64).fromBase64;
-  if (nativeFromBase64) {
-    return nativeFromBase64.call(Uint8Array, source);
-  }
-
-  const binary = atob(source);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    const code = binary.codePointAt(i) ?? 0;
-    bytes[i + 0] = code;
-  }
-  return bytes;
-}
-
-// Try authenticated fetch first for cookie-gated feeds, falling back to credential-free fetch
-async function fetchMediaBlob(url: string): Promise<Blob> {
-  try {
-    const authed = await fetch(url, {
-      credentials: "include",
-      signal: AbortSignal.timeout(8000),
-    });
-    if (authed.ok) return await authed.blob();
-  } catch (error: unknown) {
-    // Retry without credentials below for strict wildcard CORS origins
-    console.warn("inference: authenticated media fetch failed", error);
-  }
-  const anon = await fetch(url, {
-    credentials: "omit",
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!anon.ok) {
-    throw new Error(`Media fetch failed with status ${String(anon.status)}`);
-  }
-  return anon.blob();
-}
-
-// Decode data URLs directly via base64+Blob, falling back to authenticated fetch for remote URLs
-export async function decodeMediaBitmap(
-  request: AnalyzeMediaRequest,
-): Promise<ImageBitmap> {
-  const sourceUrl = request.dataUrl ?? request.src;
-  if (!isAllowedMediaUrl(sourceUrl)) {
-    throw new Error("Unsupported media URL scheme");
-  }
-  if (sourceUrl.startsWith("data:")) {
-    const commaIdx = sourceUrl.indexOf(",");
-    if (commaIdx !== -1 && sourceUrl.slice(0, commaIdx).includes(";base64")) {
-      const header = sourceUrl.slice(5, commaIdx);
-      const rawMime = header.split(";")[0];
-      const mimeType = rawMime && rawMime.length > 0 ? rawMime : "image/jpeg";
-      const bytes = decodeBase64(sourceUrl.slice(commaIdx + 1));
-      return createImageBitmap(new Blob([bytes], { type: mimeType }));
-    }
-  }
-  return createImageBitmap(await fetchMediaBlob(sourceUrl));
 }
 
 async function shouldRunYoloStage(input: {
@@ -563,7 +557,7 @@ async function runPersonInference(
   bitmap: ImageBitmap,
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
-): Promise<{ raw: RawPrediction; partial: boolean }> {
+): Promise<CachedPrediction> {
   const isVideo = request.mediaKind === "video";
   const scrfd = await detectFacesScrfd(
     bitmap,
@@ -575,15 +569,17 @@ async function runPersonInference(
     scrfd.layout,
     settings,
   );
+  let stagesRun = computeFaceStageMask(settings);
 
   // Short-circuit NSFW and YOLO immediately in full-blur mode when a target face is already confirmed
   if (isFullModeFaceHit(summaries, settings)) {
-    return { raw: { nsfw: ZERO_NSFW, faces: summaries }, partial: true };
+    return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
   }
 
   const nsfw = settings.blurNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
+  if (settings.blurNsfw) stagesRun |= STAGE_NSFW;
   if (isFullModeNsfwHit(nsfw, settings)) {
-    return { raw: { nsfw, faces: summaries }, partial: true };
+    return { raw: { nsfw, faces: summaries }, stagesRun };
   }
 
   const runYolo = await shouldRunYoloStage({
@@ -600,23 +596,34 @@ async function runPersonInference(
       nsfw,
       settings,
     });
+    stagesRun |= STAGE_YOLO | STAGE_REGION_BOXES;
   }
-  const skippedHead = settings.blurFemaleFaces && settings.blurMaleFaces;
-  const partial = !settings.blurNsfw || !runYolo || skippedHead;
-  return { raw: { nsfw, faces: summaries }, partial };
+  return { raw: { nsfw, faces: summaries }, stagesRun };
 }
 
-interface InferenceRunResult {
-  raw: RawPrediction;
-  partial: boolean;
+function resolveScheduleOptions(
+  request: AnalyzeMediaRequest,
+  onDropped: () => void,
+): ScheduleOptions {
+  if (request.mediaKind === "video" || request.priority === "video") {
+    return {
+      priority: PRIORITY_VIDEO,
+      ...(request.videoId ? { coalesceKey: request.videoId } : {}),
+      onDropped,
+    };
+  }
+  return {
+    priority:
+      request.priority === "near" ? PRIORITY_PREFETCH : PRIORITY_VIEWPORT,
+  };
 }
 
-// Run NSFW-only or full staged person/face/NSFW inference inside the serialized queue
+// Run NSFW-only or full staged inference using dHash lookup and priority scheduling
 async function runInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
   isCancelled: () => boolean,
-): Promise<InferenceRunResult> {
+): Promise<CachedPrediction> {
   const [warmupOutcome, bitmapOutcome] = await Promise.allSettled([
     warmUpInferenceEngine(),
     decodeMediaBitmap(request),
@@ -629,56 +636,67 @@ async function runInference(
     throw bitmapOutcome.reason;
   }
   const bitmap = bitmapOutcome.value;
+  const cacheable = request.mediaKind !== "video";
+  const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
 
-  return serializeInference(async () => {
+  // Check L1.5 perceptual dHash cache to skip all 5 models on rotated CDN URLs
+  if (dHash) {
+    const hashHit = dHashCache.get(dHash);
+    if (hashHit && isCachedPredictionSufficient(hashHit, settings)) {
+      bitmap.close();
+      storePrediction(request.key, hashHit, dHash);
+      return hashHit;
+    }
+  }
+
+  const options = resolveScheduleOptions(request, () => {
+    bitmap.close();
+  });
+
+  return scheduleInference(async () => {
     try {
       if (isCancelled()) {
         throw new Error("Inference cancelled after timeout");
       }
       const needsPeople = settings.blurFemaleFaces || settings.blurMaleFaces;
-      if (!needsPeople) {
-        const nsfw = settings.blurNsfw
-          ? await classifyNsfwOnnx(bitmap)
-          : ZERO_NSFW;
-        return { raw: { nsfw, faces: [] }, partial: true };
-      }
-      return await runPersonInference(bitmap, request, settings);
+      const result = needsPeople
+        ? await runPersonInference(bitmap, request, settings)
+        : {
+            raw: {
+              nsfw: settings.blurNsfw
+                ? await classifyNsfwOnnx(bitmap)
+                : ZERO_NSFW,
+              faces: [],
+            },
+            stagesRun: settings.blurNsfw ? STAGE_NSFW : 0,
+          };
+      if (cacheable) storePrediction(request.key, result, dHash);
+      return result;
     } finally {
       bitmap.close();
     }
-  });
+  }, options);
 }
 
-let inferenceLock: Promise<unknown> = Promise.resolve();
-
-// Serialize ML inference so shared SCRFD/YOLO/gender canvases never overlap across requests
-export function serializeInference<T>(task: () => Promise<T>): Promise<T> {
-  const result = inferenceLock.then(task);
-  inferenceLock = result.catch((error: unknown) => {
-    console.warn("inference: serialized task failed", error);
-    return false;
-  });
-  return result;
+// Forward priority-aware scheduling helper for batchEngine reuse
+export function serializeInference<T>(
+  task: () => Promise<T>,
+  options?: ScheduleOptions,
+): Promise<T> {
+  return scheduleInference(task, options);
 }
 
 function startDeduplicatedInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
   cacheable: boolean,
-): Promise<RawPrediction> {
+): Promise<CachedPrediction> {
   const existing = cacheable ? inFlightRequests.get(request.key) : undefined;
   if (existing) return existing;
 
-  const startGen = cacheGeneration;
   let cancelled = false;
   const pending = withInferenceTimeout(
-    runInference(request, settings, () => cancelled).then((res) => {
-      if (cacheable && startGen === cacheGeneration) {
-        if (res.partial) markPartialPredictionKey(request.key);
-        predictionCache.set(request.key, res.raw);
-      }
-      return res.raw;
-    }),
+    runInference(request, settings, () => cancelled),
     () => {
       cancelled = true;
     },
@@ -689,7 +707,21 @@ function startDeduplicatedInference(
   return pending;
 }
 
-// Analyze a media payload with LRU caching, deduplication, generation checks, and timeout safety
+// Construct a safe non-blurring error response for failed decode or inference slots
+export function makeErrorResponse(
+  error: string,
+  startedAt: number,
+): AnalyzeMediaResponse {
+  return {
+    ok: false,
+    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    cached: false,
+    latencyMs: Math.round(performance.now() - startedAt),
+    error,
+  };
+}
+
+// Analyze a media payload with L1/L1.5/L2 caching, deduplication, and priority scheduling
 export async function analyzeMediaPayload(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
@@ -698,12 +730,13 @@ export async function analyzeMediaPayload(
   const cacheable = request.mediaKind !== "video";
 
   if (cacheable) {
-    const cachedRaw = predictionCache.get(request.key);
-    if (cachedRaw) {
+    const cached = await lookupPersistentPrediction(request.key, settings);
+    if (cached) {
       return {
         ok: true,
-        decision: evaluatePrediction(cachedRaw, settings),
-        raw: cachedRaw,
+        decision: evaluatePrediction(cached.raw, settings),
+        raw: cached.raw,
+        stagesRun: cached.stagesRun,
         cached: true,
         latencyMs: Math.round(performance.now() - startedAt),
       };
@@ -711,24 +744,23 @@ export async function analyzeMediaPayload(
   }
 
   try {
-    const raw = await startDeduplicatedInference(request, settings, cacheable);
+    const entry = await startDeduplicatedInference(
+      request,
+      settings,
+      cacheable,
+    );
     return {
       ok: true,
-      decision: evaluatePrediction(raw, settings),
-      raw,
+      decision: evaluatePrediction(entry.raw, settings),
+      raw: entry.raw,
+      stagesRun: entry.stagesRun,
       cached: false,
       latencyMs: Math.round(performance.now() - startedAt),
     };
   } catch (error) {
-    // Return a safe fallback response on decode, timeout, or network errors
+    // Return a safe fallback response on decode, timeout, superseded frame, or network errors
     const message = error instanceof Error ? error.message : String(error);
     console.warn("GazeGuard inference error:", message);
-    return {
-      ok: false,
-      decision: { shouldBlur: false, reason: "error", confidence: 0 },
-      cached: false,
-      latencyMs: Math.round(performance.now() - startedAt),
-      error: message,
-    };
+    return makeErrorResponse(message, startedAt);
   }
 }
