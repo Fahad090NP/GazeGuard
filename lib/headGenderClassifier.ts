@@ -3,6 +3,7 @@
 import * as ort from "onnxruntime-web/webgpu";
 
 import {
+  computeSafeEyeRollAngle,
   createOrtSession,
   hasWebGpu,
   runOrtSession,
@@ -58,10 +59,10 @@ export function getHeadGenderSession(): Promise<ort.InferenceSession> {
 
 export interface HeadCropRect {
   source: ImageBitmap | HTMLCanvasElement;
-  sx: number;
-  sy: number;
-  sw: number;
-  sh: number;
+  cx: number;
+  cy: number;
+  side: number;
+  angle: number;
 }
 
 export interface UpperBodyGenderResult {
@@ -70,70 +71,57 @@ export interface UpperBodyGenderResult {
   femaleProb: number;
 }
 
-// Build a square FairFace-style 1.6x crop preserving hair, hijab, and jawline aspect ratio
+// Build a centered square FairFace 1.6x crop (de-rotated when eye landmarks are clear)
 export function buildFaceHeadCrop(
   source: ImageBitmap | HTMLCanvasElement,
   faceBox: readonly [number, number, number, number],
+  keypoints?: readonly (readonly [number, number])[],
 ): HeadCropRect {
   const [bx, by, bw, bh] = faceBox;
-  const side = Math.max(bw, bh) * FACE_CROP_SCALE;
+  const side = Math.max(1, Math.max(bw, bh) * FACE_CROP_SCALE);
   const cx = bx + bw / 2;
   const cy = by + bh * 0.48;
-  const sx = Math.max(0, cx - side / 2);
-  const sy = Math.max(0, cy - side / 2);
-  const sw = Math.max(1, Math.min(source.width - sx, side));
-  const sh = Math.max(1, Math.min(source.height - sy, side));
-  return { source, sx, sy, sw, sh };
+  const angle = computeSafeEyeRollAngle(keypoints, bw);
+  return { source, cx, cy, side, angle };
 }
 
-// Build a near-square crop over the upper 45% of a person box to avoid aspect distortion
+// Scale head+shoulders crop by person aspect so standing and seated subjects stay centered
 export function buildUpperBodyCrop(
   source: ImageBitmap | HTMLCanvasElement,
   personBox: NormalizedBox,
 ): HeadCropRect {
-  const srcW = source.width;
-  const srcH = source.height;
-  const boxW = personBox.width * srcW;
-  const boxH = personBox.height * srcH;
-  const upperH = boxH * 0.45;
-  const side = Math.max(boxW * 1.12, upperH);
-  const cx = (personBox.x + personBox.width / 2) * srcW;
-  const sx = Math.max(0, cx - side / 2);
-  const sy = Math.max(0, personBox.y * srcH);
-  const sw = Math.max(1, Math.min(srcW - sx, side));
-  const sh = Math.max(1, Math.min(srcH - sy, side));
-  return { source, sx, sy, sw, sh };
+  const boxW = Math.max(1, personBox.width * source.width);
+  const boxH = Math.max(1, personBox.height * source.height);
+  const isStanding = boxH / boxW >= 1.5;
+  const side = isStanding
+    ? Math.max(1, Math.min(boxW * 1.05, boxH * 0.36))
+    : Math.max(1, Math.min(boxW * 0.95, boxH * 0.58));
+  const cx = (personBox.x + personBox.width / 2) * source.width;
+  const topY = personBox.y * source.height - boxH * 0.03;
+  const cy = topY + side * 0.5;
+  return { source, cx, cy, side, angle: 0 };
 }
 
+// Render a centered crop with neutral gray edge padding so border faces never shift off-center
 function renderCropToChw(
   ctx: CanvasRenderingContext2D,
   crop: HeadCropRect,
   target: Float32Array,
   baseOffset: number,
 ): void {
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
 
-  // Preserve aspect ratio within the 224x224 square to prevent face stretching
-  const scale = Math.min(
-    HEAD_INPUT_SIZE / Math.max(1, crop.sw),
-    HEAD_INPUT_SIZE / Math.max(1, crop.sh),
-  );
-  const dw = Math.max(1, Math.round(crop.sw * scale));
-  const dh = Math.max(1, Math.round(crop.sh * scale));
-  const dx = Math.floor((HEAD_INPUT_SIZE - dw) / 2);
-  const dy = Math.floor((HEAD_INPUT_SIZE - dh) / 2);
-  ctx.drawImage(
-    crop.source,
-    crop.sx,
-    crop.sy,
-    crop.sw,
-    crop.sh,
-    dx,
-    dy,
-    dw,
-    dh,
-  );
+  const scale = HEAD_INPUT_SIZE / Math.max(1, crop.side);
+  ctx.translate(HEAD_INPUT_SIZE / 2, HEAD_INPUT_SIZE / 2);
+  if (Math.abs(crop.angle) > 0.08 && Math.abs(crop.angle) < 0.85) {
+    ctx.rotate(-crop.angle);
+  }
+  ctx.scale(scale, scale);
+  ctx.drawImage(crop.source, -crop.cx, -crop.cy);
+  ctx.restore();
 
   const { data } = ctx.getImageData(0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
   const [meanR, meanG, meanB] = HEAD_MEAN;
@@ -182,16 +170,18 @@ function decodeHeadLogits(
   return { gender: "unknown", genderScore: margin, femaleProb };
 }
 
+function resolveHeadBucket(count: number, useWebGpu: boolean): number {
+  if (!useWebGpu) return count;
+  return [1, 2, 4, 8, 16].find((size) => size >= count) ?? count;
+}
+
 // Run one batched WebGPU/WASM forward pass over multiple face or upper-body crops
 export async function classifyHeadBatchGender(
   crops: readonly HeadCropRect[],
 ): Promise<UpperBodyGenderResult[]> {
   if (crops.length === 0) return [];
   const session = await getHeadGenderSession();
-  const useWebGpu = await hasWebGpu();
-  const bucket = useWebGpu
-    ? ([1, 2, 4, 8, 16].find((size) => size >= crops.length) ?? crops.length)
-    : crops.length;
+  const bucket = resolveHeadBucket(crops.length, await hasWebGpu());
   const batchChw = getHeadBatchBuffer(bucket);
   const ctx = getHeadSurface();
   const stride = 3 * HEAD_PLANE;
@@ -238,15 +228,4 @@ export async function classifyUpperBodyGender(
   return (
     results.at(0) ?? { gender: "unknown", genderScore: 0, femaleProb: 0.5 }
   );
-}
-
-// Verify an ambiguous face detection using the 1.6x FairFace MobileNetV4 classifier
-export async function verifyFemaleWithHeadModel(
-  source: ImageBitmap | HTMLCanvasElement,
-  faceBox: readonly [number, number, number, number],
-): Promise<boolean> {
-  const results = await classifyHeadBatchGender([
-    buildFaceHeadCrop(source, faceBox),
-  ]);
-  return results.at(0)?.gender === "female";
 }

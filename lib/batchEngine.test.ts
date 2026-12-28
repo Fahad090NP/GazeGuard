@@ -1,16 +1,17 @@
-// Unit tests for 2x2 Spatial Atlas coordinate mapping and gender probability fusion.
+// Unit tests for guttered Spatial Atlas layout, multi-crop NSFW, and gender fusion.
 
 import { describe, expect, it } from "bun:test";
 
-import { computeAtlasLayout, mapBoxToCell } from "./spatialAtlas.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";
 import {
   fuseGenderProbabilities,
   shouldVerifyFaceWithHead,
 } from "./inferenceEngine.ts";
+import { computeNsfwCropWindows } from "./nsfwClassifier.ts";
+import { computeAtlasLayout, mapBoxToCell } from "./spatialAtlas.ts";
 
-describe("Spatial Atlas 2x2 layout and coordinate mapping", () => {
-  it("maps bottom-right cell boxes back into exact [0..1] local image coordinates", () => {
+describe("Spatial Atlas layout and coordinate mapping", () => {
+  it("maps guttered 2x2 bottom-right cell boxes back into exact [0..1] coordinates", () => {
     const cells = computeAtlasLayout(
       [
         { width: 640, height: 640 },
@@ -24,23 +25,61 @@ describe("Spatial Atlas 2x2 layout and coordinate mapping", () => {
     expect(cells).toHaveLength(4);
     expect(cells[3]).toEqual({
       index: 3,
-      dx: 320,
-      dy: 320,
-      dw: 320,
-      dh: 320,
+      dx: 324,
+      dy: 324,
+      dw: 316,
+      dh: 316,
     });
 
-    // Box centered inside cell 3 at [400..560, 400..560] maps to [0.25..0.75, 0.25..0.75]
+    // Box covering [0.25..0.75] of cell 3 maps cleanly back to local [0.25..0.75]
     const mapped = mapBoxToCell(
-      { x: 400 / 640, y: 400 / 640, width: 160 / 640, height: 160 / 640 },
+      {
+        x: (324 + 79) / 640,
+        y: (324 + 79) / 640,
+        width: 158 / 640,
+        height: 158 / 640,
+      },
       cells,
       640,
     );
     expect(mapped?.cellIndex).toBe(3);
-    expect(mapped?.localBox.x).toBeCloseTo(0.25, 5);
-    expect(mapped?.localBox.y).toBeCloseTo(0.25, 5);
-    expect(mapped?.localBox.width).toBeCloseTo(0.5, 5);
-    expect(mapped?.localBox.height).toBeCloseTo(0.5, 5);
+    expect(mapped?.localBox.x).toBeCloseTo(0.25, 4);
+    expect(mapped?.localBox.y).toBeCloseTo(0.25, 4);
+    expect(mapped?.localBox.width).toBeCloseTo(0.5, 4);
+    expect(mapped?.localBox.height).toBeCloseTo(0.5, 4);
+  });
+
+  // Stack two 16:9 landscape images 1x2 instead of 2x1 for 3x more pixels per cell
+  it("stacks two landscape images vertically in a 1x2 layout", () => {
+    const cells = computeAtlasLayout(
+      [
+        { width: 1280, height: 720 },
+        { width: 1280, height: 720 },
+      ],
+      640,
+    );
+    expect(cells).toHaveLength(2);
+    expect(cells[0]?.dw).toBeGreaterThan(500);
+    expect(cells[1]?.dy).toBeGreaterThan(316);
+  });
+});
+
+// Verify multi-crop NSFW covers 100% of 16:9 and 9:16 frames without outer-third blindspots
+describe("computeNsfwCropWindows", () => {
+  it("uses 1 crop for near-square media and 2 overlapping crops for wide/tall frames", () => {
+    expect(computeNsfwCropWindows(500, 450)).toHaveLength(1);
+
+    const wide = computeNsfwCropWindows(1280, 720);
+    expect(wide).toEqual([
+      { sx: 0, sy: 0, side: 720 },
+      { sx: 560, sy: 0, side: 720 },
+    ]);
+
+    const tall = computeNsfwCropWindows(720, 1280);
+    expect(tall).toEqual([
+      { sx: 0, sy: 0, side: 720 },
+      { sx: 0, sy: 560, side: 720 },
+    ]);
   });
 });
 
@@ -63,6 +102,8 @@ describe("gender probability fusion and gating", () => {
     expect(shouldVerifyFaceWithHead(0.35, DEFAULT_SETTINGS)).toBe(true);
     expect(shouldVerifyFaceWithHead(0.02, DEFAULT_SETTINGS)).toBe(false);
     expect(shouldVerifyFaceWithHead(0.85, DEFAULT_SETTINGS)).toBe(false);
+
+    // Skip secondary verification when both male and female blurring are enabled
     expect(
       shouldVerifyFaceWithHead(0.35, {
         ...DEFAULT_SETTINGS,

@@ -7,7 +7,6 @@ const GENDER_INPUT_SIZE = 96;
 // Match InsightFace attribute.py 1.5x face scale so forehead, hair, and hijab remain visible
 const CROP_SCALE = 1.5;
 const GENDER_PLANE = GENDER_INPUT_SIZE * GENDER_INPUT_SIZE;
-const singleChwBuffer = new Float32Array(3 * GENDER_PLANE);
 let genderBatchBuffer = new Float32Array(4 * 3 * GENDER_PLANE);
 
 export interface GenderPrediction {
@@ -53,8 +52,8 @@ function stripWindowsWebGpuPowerPreference(): void {
   });
 }
 
-// Configure ONNX Runtime WASM paths and threading once before creating any session
-export function ensureOrtWasmEnv(): void {
+// Configure ONNX Runtime WASM paths, SIMD, and proxy worker isolation once
+export function ensureOrtWasmEnv(useWebGpu = true): void {
   if (ortEnvConfigured) return;
   ortEnvConfigured = true;
   stripWindowsWebGpuPowerPreference();
@@ -62,6 +61,7 @@ export function ensureOrtWasmEnv(): void {
   ort.env.wasm.wasmPaths = modelUrl.replace(/models\/genderage\.onnx$/, "ort/");
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.simd = true;
+  ort.env.wasm.proxy = !useWebGpu && typeof Worker !== "undefined";
   ort.env.logLevel = "error";
 }
 
@@ -106,8 +106,8 @@ export function createOrtSession(
   modelPath: string,
 ): Promise<ort.InferenceSession> {
   const task = ortCreateQueue.then(async () => {
-    ensureOrtWasmEnv();
     const useWebGpu = await hasWebGpu();
+    ensureOrtWasmEnv(useWebGpu);
     const modelUrl = browser.runtime.getURL(
       modelPath as Parameters<typeof browser.runtime.getURL>[0],
     );
@@ -142,61 +142,48 @@ export function getGenderSession(): Promise<ort.InferenceSession> {
   return sessionPromise;
 }
 
+// Compute eye-roll angle only when horizontal inter-ocular spacing is wide enough (avoids profile jitter)
+export function computeSafeEyeRollAngle(
+  keypoints: readonly (readonly [number, number])[] | undefined,
+  boxWidth: number,
+): number {
+  const leftEye = keypoints?.[0];
+  const rightEye = keypoints?.[1];
+  if (!leftEye || !rightEye) return 0;
+  const dx = rightEye[0] - leftEye[0];
+  if (dx <= Math.max(2, boxWidth * 0.18)) return 0;
+  return Math.atan2(rightEye[1] - leftEye[1], dx);
+}
+
 interface FaceRenderInput {
   ctx: CanvasRenderingContext2D;
   source: HTMLCanvasElement | ImageBitmap;
   box: readonly [number, number, number, number];
   keypoints?: readonly (readonly [number, number])[];
-  flipX?: boolean;
   target: Float32Array;
   baseOffset: number;
 }
 
-function computeEyeRollAngle(
-  keypoints: readonly (readonly [number, number])[] | undefined,
-): number {
-  const leftEye = keypoints?.[0];
-  const rightEye = keypoints?.[1];
-  if (!leftEye || !rightEye) return 0;
-  return Math.atan2(rightEye[1] - leftEye[1], rightEye[0] - leftEye[0]);
-}
-
-// Render a 1.5x centered face crop (de-rotated via eye landmarks when tilted) into NCHW floats
+// Render a 1.5x centered face crop (de-rotated when non-profile eyes are tilted) into NCHW floats
 function renderFaceToChw(input: FaceRenderInput): void {
-  const { ctx, source, box, keypoints, flipX, target, baseOffset } = input;
+  const { ctx, source, box, keypoints, target, baseOffset } = input;
   const [bx, by, bw, bh] = box;
   const side = Math.max(bw, bh) * CROP_SCALE;
   const cx = bx + bw / 2;
   const cy = by + bh * 0.5;
-  const angle = computeEyeRollAngle(keypoints);
+  const angle = computeSafeEyeRollAngle(keypoints, bw);
 
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#000000";
   ctx.fillRect(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
-  if (flipX) {
-    ctx.translate(GENDER_INPUT_SIZE, 0);
-    ctx.scale(-1, 1);
-  }
+  const scale = GENDER_INPUT_SIZE / Math.max(1, side);
+  ctx.translate(GENDER_INPUT_SIZE / 2, GENDER_INPUT_SIZE / 2);
   if (Math.abs(angle) > 0.08 && Math.abs(angle) < 0.85) {
-    const scale = GENDER_INPUT_SIZE / Math.max(1, side);
-    ctx.translate(GENDER_INPUT_SIZE / 2, GENDER_INPUT_SIZE / 2);
     ctx.rotate(-angle);
-    ctx.scale(scale, scale);
-    ctx.drawImage(source, -cx, -cy);
-  } else {
-    ctx.drawImage(
-      source,
-      cx - side / 2,
-      cy - side / 2,
-      side,
-      side,
-      0,
-      0,
-      GENDER_INPUT_SIZE,
-      GENDER_INPUT_SIZE,
-    );
   }
+  ctx.scale(scale, scale);
+  ctx.drawImage(source, -cx, -cy);
   ctx.restore();
 
   // Convert RGBA HWC bytes to RGB NCHW float32 [0..255] expected by InsightFace genderage
@@ -232,81 +219,6 @@ function toGenderPrediction(probFemale: number, age: number): GenderPrediction {
   const gender: "male" | "female" = probFemale >= 0.5 ? "female" : "male";
   const genderScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
   return { gender, genderScore, probFemale, age };
-}
-
-interface SinglePassInput {
-  session: ort.InferenceSession;
-  source: HTMLCanvasElement | ImageBitmap;
-  box: readonly [number, number, number, number];
-  keypoints?: readonly (readonly [number, number])[];
-  flipX: boolean;
-}
-
-async function runSingleGenderPass(
-  input: SinglePassInput,
-): Promise<{ probFemale: number; age: number }> {
-  const inputName = input.session.inputNames[0] ?? "data";
-  renderFaceToChw({
-    ctx: getCropSurface(),
-    source: input.source,
-    box: input.box,
-    ...(input.keypoints ? { keypoints: input.keypoints } : {}),
-    flipX: input.flipX,
-    target: singleChwBuffer,
-    baseOffset: 0,
-  });
-  const inputTensor = new ort.Tensor("float32", singleChwBuffer, [
-    1,
-    3,
-    GENDER_INPUT_SIZE,
-    GENDER_INPUT_SIZE,
-  ]);
-  let outputTensor: ort.Tensor | undefined;
-
-  try {
-    // Execute gender-age inference and dispose temporary input/output tensors
-    const outputs = await runOrtSession(input.session, {
-      [inputName]: inputTensor,
-    });
-    outputTensor = Object.values(outputs)[0];
-    const logits = outputTensor?.data as Float32Array | undefined;
-    return decodeGenderAgeRaw(logits ?? new Float32Array(3));
-  } finally {
-    outputTensor?.dispose();
-    inputTensor.dispose();
-  }
-}
-
-// Classify gender and age with horizontal-flip TTA on borderline predictions
-export async function classifyFaceGenderAge(
-  source: HTMLCanvasElement | ImageBitmap,
-  box: readonly [number, number, number, number],
-  keypoints?: readonly (readonly [number, number])[],
-): Promise<GenderPrediction> {
-  const session = await getGenderSession();
-  const primary = await runSingleGenderPass({
-    session,
-    source,
-    box,
-    ...(keypoints ? { keypoints } : {}),
-    flipX: false,
-  });
-  const primaryScore = Math.abs(primary.probFemale - 0.5) * 2;
-  if (primaryScore >= 0.5) {
-    return toGenderPrediction(primary.probFemale, primary.age);
-  }
-
-  const flipped = await runSingleGenderPass({
-    session,
-    source,
-    box,
-    ...(keypoints ? { keypoints } : {}),
-    flipX: true,
-  });
-  return toGenderPrediction(
-    (primary.probFemale + flipped.probFemale) / 2,
-    Math.round((primary.age + flipped.age) / 2),
-  );
 }
 
 export interface BatchGenderItem {

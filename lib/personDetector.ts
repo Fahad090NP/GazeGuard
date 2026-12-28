@@ -1,4 +1,4 @@
-// YOLOv10n ONNX NMS-free person detector returning normalized full-body bounding boxes.
+// YOLOv10n ONNX NMS-free person detector with shared 640x640 ImageData fast path.
 
 import * as ort from "onnxruntime-web/webgpu";
 
@@ -8,7 +8,7 @@ import type { NormalizedBox } from "./types.ts";
 const YOLO_INPUT_SIZE = 640;
 const YOLO_PERSON_THRESHOLD = 0.28;
 const YOLO_MAX_DETECTIONS = 300;
-const YOLO_MAX_PERSONS = 16;
+const YOLO_MAX_PERSONS = 32;
 const YOLO_PERSON_CLASS_ID = 0;
 const YOLO_INV_255 = 1 / 255;
 const yoloChwBuffer = new Float32Array(3 * YOLO_INPUT_SIZE * YOLO_INPUT_SIZE);
@@ -51,13 +51,49 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-function buildYoloTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
+function normalizeRgbaToYoloChw(rgba: Uint8ClampedArray): void {
+  const pixelCount = YOLO_INPUT_SIZE * YOLO_INPUT_SIZE;
+  const chw = yoloChwBuffer;
+  let offset = 0;
+  for (let i = 0; i < pixelCount; i += 1) {
+    chw[i + 0] = (rgba[offset + 0] ?? 0) * YOLO_INV_255;
+    chw[pixelCount + i] = (rgba[offset + 1] ?? 0) * YOLO_INV_255;
+    chw[2 * pixelCount + i] = (rgba[offset + 2] ?? 0) * YOLO_INV_255;
+    offset += 4;
+  }
+}
+
+function buildYoloTensor(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+  preReadRgba?: Uint8ClampedArray,
+): {
   tensor: ort.Tensor;
   offsetX: number;
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
 } {
+  // Reuse pre-read 640x640 atlas pixels directly to avoid a second 1.6MB canvas readback
+  if (
+    preReadRgba &&
+    bitmap.width === YOLO_INPUT_SIZE &&
+    bitmap.height === YOLO_INPUT_SIZE
+  ) {
+    normalizeRgbaToYoloChw(preReadRgba);
+    return {
+      tensor: new ort.Tensor("float32", yoloChwBuffer, [
+        1,
+        3,
+        YOLO_INPUT_SIZE,
+        YOLO_INPUT_SIZE,
+      ]),
+      offsetX: 0,
+      offsetY: 0,
+      targetWidth: YOLO_INPUT_SIZE,
+      targetHeight: YOLO_INPUT_SIZE,
+    };
+  }
+
   const ctx = getYoloContext();
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE);
@@ -73,20 +109,9 @@ function buildYoloTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
 
   const { data } = ctx.getImageData(0, 0, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE);
-  const pixelCount = YOLO_INPUT_SIZE * YOLO_INPUT_SIZE;
-  const chw = yoloChwBuffer;
-
-  // Normalize RGB channels to [0, 1] NCHW layout expected by YOLOv10n
-  let offset = 0;
-  for (let i = 0; i < pixelCount; i += 1) {
-    chw[i + 0] = (data[offset + 0] ?? 0) * YOLO_INV_255;
-    chw[pixelCount + i] = (data[offset + 1] ?? 0) * YOLO_INV_255;
-    chw[2 * pixelCount + i] = (data[offset + 2] ?? 0) * YOLO_INV_255;
-    offset += 4;
-  }
-
+  normalizeRgbaToYoloChw(data);
   return {
-    tensor: new ort.Tensor("float32", chw, [
+    tensor: new ort.Tensor("float32", yoloChwBuffer, [
       1,
       3,
       YOLO_INPUT_SIZE,
@@ -108,6 +133,7 @@ interface YoloLayout {
   minHeight: number;
 }
 
+// Normalize YOLO letterbox coordinates back into [0..1] image space
 function normCoord(
   output: Float32Array,
   idx: number,
@@ -161,10 +187,11 @@ function decodePersonBoxes(
 export async function detectPersonsYolo(
   bitmap: ImageBitmap | HTMLCanvasElement,
   minBoxRatio = 0.03,
+  preReadRgba?: Uint8ClampedArray,
 ): Promise<PersonDetection[]> {
   const session = await getPersonDetectorSession();
   const inputName = session.inputNames[0] ?? "images";
-  const prepared = buildYoloTensor(bitmap);
+  const prepared = buildYoloTensor(bitmap, preReadRgba);
   let outputTensor: ort.Tensor | undefined;
 
   try {
@@ -172,7 +199,7 @@ export async function detectPersonsYolo(
       [inputName]: prepared.tensor,
     });
 
-    // Release output tensor immediately after extracting normalized boxes
+    // Release output tensor and decode normalized boxes with caller-specified size floor
     outputTensor = Object.values(outputs)[0];
     const data = outputTensor?.data as Float32Array | undefined;
     const layout: YoloLayout = {
@@ -180,6 +207,8 @@ export async function detectPersonsYolo(
       minWidth: minBoxRatio,
       minHeight: minBoxRatio * 1.33,
     };
+
+    // Return filtered detections and always dispose native ORT tensors in finally
     return data ? decodePersonBoxes(data, layout) : [];
   } finally {
     outputTensor?.dispose();

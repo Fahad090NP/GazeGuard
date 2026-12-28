@@ -1,4 +1,4 @@
-// Spatial Atlas 640x640 2x2 grid packing and coordinate mapping for batched inference.
+// Spatial Atlas 640x640 guttered grid packing, prominence ranking, and coordinate mapping.
 
 import { SCRFD_ATLAS_SIZE } from "./constants.ts";
 import type { ScrfdFaceDetection } from "./faceDetector.ts";
@@ -6,6 +6,7 @@ import type { PersonDetection } from "./personDetector.ts";
 import type { NormalizedBox } from "./types.ts";
 
 export const ATLAS_SIZE = SCRFD_ATLAS_SIZE;
+export const ATLAS_GUTTER_PX = 8;
 
 export interface AtlasCell {
   index: number;
@@ -50,16 +51,33 @@ function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
 }
 
-// Compute square grid cell placements inside an ATLAS_SIZE x ATLAS_SIZE canvas
+function resolveGridShape(
+  sizes: readonly { width: number; height: number }[],
+): { cols: number; rows: number } {
+  if (sizes.length <= 1) return { cols: 1, rows: 1 };
+  if (sizes.length === 2) {
+    const avgAspect =
+      sizes.reduce(
+        (sum, s) => sum + Math.max(1, s.width) / Math.max(1, s.height),
+        0,
+      ) / 2;
+
+    // Stack two landscape images 1x2 (640x316 each) for 3.1x more pixels than 2x1
+    return avgAspect > 1.15 ? { cols: 1, rows: 2 } : { cols: 2, rows: 1 };
+  }
+  const cols = sizes.length <= 4 ? 2 : 3;
+  return { cols, rows: Math.ceil(sizes.length / cols) };
+}
+
+// Compute guttered grid cell placements inside an ATLAS_SIZE x ATLAS_SIZE canvas
 export function computeAtlasLayout(
   sizes: readonly { width: number; height: number }[],
   atlasSize = ATLAS_SIZE,
 ): AtlasCell[] {
-  const count = Math.max(1, sizes.length);
-  const cols = count <= 4 ? 2 : 3;
-  const rows = Math.ceil(count / cols);
-  const cellW = Math.floor(atlasSize / cols);
-  const cellH = Math.floor(atlasSize / rows);
+  const { cols, rows } = resolveGridShape(sizes);
+  const gutter = cols > 1 || rows > 1 ? ATLAS_GUTTER_PX : 0;
+  const cellW = Math.floor((atlasSize - gutter * (cols - 1)) / cols);
+  const cellH = Math.floor((atlasSize - gutter * (rows - 1)) / rows);
   const cells: AtlasCell[] = [];
 
   for (const [index, size] of sizes.entries()) {
@@ -71,17 +89,20 @@ export function computeAtlasLayout(
     );
     const dw = Math.max(1, Math.round(size.width * scale));
     const dh = Math.max(1, Math.round(size.height * scale));
-    const dx = col * cellW + Math.floor((cellW - dw) / 2);
-    const dy = row * cellH + Math.floor((cellH - dh) / 2);
+    const originX = col * (cellW + gutter);
+    const originY = row * (cellH + gutter);
+    const dx = originX + Math.floor((cellW - dw) / 2);
+    const dy = originY + Math.floor((cellH - dh) / 2);
     cells.push({ index, dx, dy, dw, dh });
   }
   return cells;
 }
 
-// Pack up to 4 decoded bitmaps into a crisp 640x640 2x2 Spatial Atlas canvas
+// Pack bitmaps into the 640x640 atlas and read RGBA once for zero-copy reuse by SCRFD & YOLO
 export function packAtlas(bitmaps: readonly ImageBitmap[]): {
   canvas: HTMLCanvasElement;
   cells: AtlasCell[];
+  rgba: Uint8ClampedArray;
 } {
   const { canvas, ctx } = getAtlasSurface();
   ctx.fillStyle = "#808080";
@@ -94,7 +115,8 @@ export function packAtlas(bitmaps: readonly ImageBitmap[]): {
       ctx.drawImage(bitmap, cell.dx, cell.dy, cell.dw, cell.dh);
     }
   }
-  return { canvas, cells };
+  const { data } = ctx.getImageData(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+  return { canvas, cells, rgba: data };
 }
 
 // Map an atlas-normalized bounding box back into its owning cell's [0..1] local coordinates
@@ -135,7 +157,11 @@ export function mapBoxToCell(
   return undefined;
 }
 
-// Group SCRFD face detections into per-cell buckets capped at 6 faces
+function prominenceScore(confidence: number, box: NormalizedBox): number {
+  return confidence * Math.sqrt(Math.max(0.0001, box.width * box.height));
+}
+
+// Group SCRFD faces by cell and keep top 6 foreground faces ranked by confidence * sqrt(area)
 export function groupScrfdFacesByCell(
   faces: readonly ScrfdFaceDetection[],
   cells: readonly AtlasCell[],
@@ -155,7 +181,7 @@ export function groupScrfdFacesByCell(
     if (!mapped) continue;
     const cell = cells.at(mapped.cellIndex);
     const bucket = grouped.at(mapped.cellIndex);
-    if (bucket && cell && bucket.length < 6) {
+    if (bucket && cell) {
       bucket.push({
         face,
         normBox: mapped.localBox,
@@ -170,10 +196,20 @@ export function groupScrfdFacesByCell(
       });
     }
   }
+
+  for (const bucket of grouped) {
+    if (bucket.length <= 6) continue;
+    bucket.sort(
+      (a, b) =>
+        prominenceScore(b.face.confidence, b.normBox) -
+        prominenceScore(a.face.confidence, a.normBox),
+    );
+    bucket.length = 6;
+  }
   return grouped;
 }
 
-// Partition atlas-level YOLOv10n person detections back into their owning cells
+// Partition atlas-level YOLOv10n person detections back into owning cells ranked by prominence
 export function groupAtlasPersonsByCell(
   atlasPersons: readonly PersonDetection[],
   cells: readonly AtlasCell[],
@@ -187,6 +223,14 @@ export function groupAtlasPersonsByCell(
       confidence: person.confidence,
       box: mapped.localBox,
     });
+  }
+  for (const bucket of personsByCell) {
+    if (bucket.length <= 1) continue;
+    bucket.sort(
+      (a, b) =>
+        prominenceScore(b.confidence, b.box) -
+        prominenceScore(a.confidence, a.box),
+    );
   }
   return personsByCell;
 }

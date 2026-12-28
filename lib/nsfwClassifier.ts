@@ -1,4 +1,4 @@
-// MobileNetV4 ONNX NSFW classifier using the shared WebGPU/WASM ORT runtime.
+// MobileNetV4 ONNX NSFW classifier with aspect-aware multi-crop coverage on wide/tall media.
 
 import * as ort from "onnxruntime-web/webgpu";
 
@@ -8,6 +8,7 @@ import type { NsfwScores } from "./types.ts";
 
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_INV_255 = 1 / 255;
+const MULTI_CROP_ASPECT_THRESHOLD = 1.35;
 const nsfwChwBuffer = new Float32Array(3 * NSFW_PLANE);
 
 let nsfwSessionPromise: Promise<ort.InferenceSession> | undefined;
@@ -39,33 +40,54 @@ export function getNsfwSession(): Promise<ort.InferenceSession> {
   return nsfwSessionPromise;
 }
 
-// Center-crop to match timm preprocessing and avoid neutral gray letterbox bars
-function drawCenterCropped(
-  ctx: CanvasRenderingContext2D,
-  bitmap: ImageBitmap | HTMLCanvasElement,
-): void {
-  const srcW = Math.max(1, bitmap.width);
-  const srcH = Math.max(1, bitmap.height);
+export interface NsfwCropWindow {
+  sx: number;
+  sy: number;
+  side: number;
+}
+
+// Compute 1 center crop for near-square media or 2 overlapping crops covering 100% of 16:9 / 9:16 frames
+export function computeNsfwCropWindows(
+  width: number,
+  height: number,
+): NsfwCropWindow[] {
+  const srcW = Math.max(1, width);
+  const srcH = Math.max(1, height);
   const side = Math.min(srcW, srcH);
-  const sx = (srcW - side) / 2;
-  const sy = (srcH - side) / 2;
+  const aspect = Math.max(srcW, srcH) / side;
+
+  if (aspect <= MULTI_CROP_ASPECT_THRESHOLD) {
+    return [{ sx: (srcW - side) / 2, sy: (srcH - side) / 2, side }];
+  }
+  if (srcW > srcH) {
+    return [
+      { sx: 0, sy: 0, side },
+      { sx: srcW - side, sy: 0, side },
+    ];
+  }
+  return [
+    { sx: 0, sy: 0, side },
+    { sx: 0, sy: srcH - side, side },
+  ];
+}
+
+// Build a [3, 224, 224] RGB tensor in [0, 1] because the ONNX graph embeds ImageNet normalization
+function buildNsfwCropTensor(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+  crop: NsfwCropWindow,
+): ort.Tensor {
+  const ctx = getNsfwSurface();
   ctx.drawImage(
     bitmap,
-    sx,
-    sy,
-    side,
-    side,
+    crop.sx,
+    crop.sy,
+    crop.side,
+    crop.side,
     0,
     0,
     MODEL_INPUT_SIZE,
     MODEL_INPUT_SIZE,
   );
-}
-
-// Build a [3, 224, 224] RGB tensor in [0, 1] because the ONNX graph embeds ImageNet normalization
-function buildNsfwTensor(bitmap: ImageBitmap | HTMLCanvasElement): ort.Tensor {
-  const ctx = getNsfwSurface();
-  drawCenterCropped(ctx, bitmap);
 
   const { data } = ctx.getImageData(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   const chw = nsfwChwBuffer;
@@ -110,13 +132,17 @@ function softmaxNsfwLogits(logits: Float32Array): NsfwScores {
   };
 }
 
-// Classify a single bitmap into 5 NSFW categories while disposing temporary tensors
-export async function classifyNsfwOnnx(
+function nsfwRiskScore(scores: NsfwScores): number {
+  return scores.porn * 1.4 + scores.hentai * 1.4 + scores.sexy;
+}
+
+async function runSingleNsfwCrop(
+  session: ort.InferenceSession,
   bitmap: ImageBitmap | HTMLCanvasElement,
+  crop: NsfwCropWindow,
 ): Promise<NsfwScores> {
-  const session = await getNsfwSession();
   const inputName = session.inputNames[0] ?? "input";
-  const tensor = buildNsfwTensor(bitmap);
+  const tensor = buildNsfwCropTensor(bitmap, crop);
   let outputTensor: ort.Tensor | undefined;
 
   try {
@@ -130,4 +156,25 @@ export async function classifyNsfwOnnx(
     outputTensor?.dispose();
     tensor.dispose();
   }
+}
+
+// Classify a bitmap using worst-case risk across aspect-covering crops so outer thirds never leak
+export async function classifyNsfwOnnx(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+): Promise<NsfwScores> {
+  const session = await getNsfwSession();
+  const crops = computeNsfwCropWindows(bitmap.width, bitmap.height);
+  let worst: NsfwScores | undefined;
+
+  for (const crop of crops) {
+    const scores = await runSingleNsfwCrop(session, bitmap, crop);
+    if (!worst || nsfwRiskScore(scores) > nsfwRiskScore(worst)) {
+      worst = scores;
+    }
+
+    // Early-exit second crop when the first crop already shows high explicit probability
+    if (scores.porn + scores.hentai >= 0.45) break;
+  }
+
+  return worst ?? { drawing: 0, hentai: 0, neutral: 1, porn: 0, sexy: 0 };
 }

@@ -330,7 +330,14 @@ async function classifyDetectedFaces(
       continue;
     }
     headIndices.push(idx);
-    headCrops.push(buildFaceHeadCrop(bitmap, toPixelFaceBox(normBox, bitmap)));
+    const face = scrfdFaces.at(idx);
+    headCrops.push(
+      buildFaceHeadCrop(
+        bitmap,
+        toPixelFaceBox(normBox, bitmap),
+        face ? toBitmapKeypoints(face.keypoints, layout, bitmap) : undefined,
+      ),
+    );
   }
 
   // Batch all borderline faces into one WebGPU/WASM MobileNetV4 FairFace call

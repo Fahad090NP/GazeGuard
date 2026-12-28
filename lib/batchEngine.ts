@@ -140,6 +140,7 @@ async function runBatchedGenderStage(
         buildFaceHeadCrop(
           item.bitmap,
           toBitmapBox(item.entry.normBox, item.bitmap),
+          scaleKeypoints(item.entry.normKeypoints, item.bitmap),
         ),
       );
     }
@@ -236,6 +237,7 @@ async function classifyAndAttachUpperChecks(
 async function applyAtlasYoloStage(input: {
   bitmaps: readonly ImageBitmap[];
   atlasCanvas: HTMLCanvasElement;
+  atlasRgba: Uint8ClampedArray;
   cells: readonly AtlasCell[];
   groupedFaces: readonly CellFaceEntry[][];
   needYoloIndices: readonly number[];
@@ -246,6 +248,7 @@ async function applyAtlasYoloStage(input: {
   const atlasPersons = await detectPersonsYolo(
     input.atlasCanvas,
     ATLAS_YOLO_MIN_BOX,
+    input.atlasRgba,
   );
   const personsByCell = groupAtlasPersonsByCell(
     atlasPersons,
@@ -335,6 +338,7 @@ function buildInitialBatchPredictions(input: {
 async function resolveBatchCells(input: {
   bitmaps: readonly ImageBitmap[];
   atlasCanvas: HTMLCanvasElement;
+  atlasRgba: Uint8ClampedArray;
   cells: readonly AtlasCell[];
   groupedFaces: CellFaceEntry[][];
   settings: GazeGuardSettings;
@@ -359,9 +363,11 @@ async function resolveBatchCells(input: {
     }
   }
 
+  // Run one shared YOLOv10n pass over the guttered 640x640 atlas for remaining cells
   await applyAtlasYoloStage({
     bitmaps: input.bitmaps,
     atlasCanvas: input.atlasCanvas,
+    atlasRgba: input.atlasRgba,
     cells: input.cells,
     groupedFaces: input.groupedFaces,
     needYoloIndices,
@@ -548,13 +554,14 @@ async function runBatchInference(
     };
   }
 
-  const { canvas: atlas, cells } = packAtlas(bitmaps);
-  const scrfdResult = await detectFacesScrfd(atlas, ATLAS_SIZE);
+  const { canvas: atlas, cells, rgba } = packAtlas(bitmaps);
+  const scrfdResult = await detectFacesScrfd(atlas, ATLAS_SIZE, rgba);
   const groupedFaces = groupScrfdFacesByCell(scrfdResult.faces, cells);
   await runBatchedGenderStage(bitmaps, groupedFaces, settings);
   return resolveBatchCells({
     bitmaps,
     atlasCanvas: atlas,
+    atlasRgba: rgba,
     cells,
     groupedFaces,
     settings,

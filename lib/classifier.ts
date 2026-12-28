@@ -48,11 +48,12 @@ function isAmbiguousFemaleFallback(
   face: DetectedFaceSummary,
   settings: GazeGuardSettings,
 ): boolean {
+  const minConf = settings.strictness >= 0.75 ? 0.32 : 0.45;
   if (
     settings.strictness < 0.5 ||
     !settings.blurFemaleFaces ||
     settings.blurMaleFaces ||
-    face.confidence < 0.5
+    face.confidence < minConf
   ) {
     return false;
   }

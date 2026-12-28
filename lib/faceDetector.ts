@@ -1,13 +1,14 @@
-// InsightFace SCRFD-500M ONNX face detector supporting dynamic input resolutions.
+// InsightFace SCRFD-500M ONNX face detector supporting dynamic resolutions and raw ImageData fast path.
 
 import * as ort from "onnxruntime-web/webgpu";
 
 import { SCRFD_SINGLE_SIZE } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 
-const SCRFD_SCORE_THRESHOLD = 0.28;
+// Match classifier strictness 1.0 floor (0.22) and high crowd cap for 2x2 atlases
+const SCRFD_SCORE_THRESHOLD = 0.22;
 const SCRFD_NMS_IOU_THRESHOLD = 0.4;
-const SCRFD_MAX_FACES = 24;
+const SCRFD_MAX_FACES = 64;
 const STRIDES = [8, 16, 32] as const;
 const SCRFD_INV_128 = 1 / 128;
 
@@ -67,19 +68,50 @@ export function getFaceDetectorSession(): Promise<ort.InferenceSession> {
   return scrfdSessionPromise;
 }
 
+function normalizeRgbaToScrfdChw(
+  rgba: Uint8ClampedArray,
+  chw: Float32Array,
+  pixelCount: number,
+): void {
+  let offset = 0;
+  for (let i = 0; i < pixelCount; i += 1) {
+    chw[i + 0] = ((rgba[offset + 0] ?? 0) - 127.5) * SCRFD_INV_128;
+    chw[pixelCount + i] = ((rgba[offset + 1] ?? 0) - 127.5) * SCRFD_INV_128;
+    chw[2 * pixelCount + i] = ((rgba[offset + 2] ?? 0) - 127.5) * SCRFD_INV_128;
+    offset += 4;
+  }
+}
+
 function buildScrfdTensor(
   bitmap: ImageBitmap | HTMLCanvasElement,
   inputSize: number,
+  preReadRgba?: Uint8ClampedArray,
 ): {
   tensor: ort.Tensor;
-  scale: number;
   offsetX: number;
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
-  canvas: HTMLCanvasElement;
 } {
-  const { canvas, ctx, chw } = getScrfdSurface(inputSize);
+  const { ctx, chw } = getScrfdSurface(inputSize);
+  const pixelCount = inputSize * inputSize;
+
+  // Reuse pre-read 640x640 atlas pixels directly to avoid redundant canvas blit and readback
+  if (
+    preReadRgba &&
+    bitmap.width === inputSize &&
+    bitmap.height === inputSize
+  ) {
+    normalizeRgbaToScrfdChw(preReadRgba, chw, pixelCount);
+    return {
+      tensor: new ort.Tensor("float32", chw, [1, 3, inputSize, inputSize]),
+      offsetX: 0,
+      offsetY: 0,
+      targetWidth: inputSize,
+      targetHeight: inputSize,
+    };
+  }
+
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, inputSize, inputSize);
 
@@ -94,25 +126,13 @@ function buildScrfdTensor(
   ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
 
   const { data } = ctx.getImageData(0, 0, inputSize, inputSize);
-  const pixelCount = inputSize * inputSize;
-
-  // Normalize RGB channels with SCRFD mean 127.5 and scale 128.0
-  let offset = 0;
-  for (let i = 0; i < pixelCount; i += 1) {
-    chw[i + 0] = ((data[offset + 0] ?? 0) - 127.5) * SCRFD_INV_128;
-    chw[pixelCount + i] = ((data[offset + 1] ?? 0) - 127.5) * SCRFD_INV_128;
-    chw[2 * pixelCount + i] = ((data[offset + 2] ?? 0) - 127.5) * SCRFD_INV_128;
-    offset += 4;
-  }
-
+  normalizeRgbaToScrfdChw(data, chw, pixelCount);
   return {
     tensor: new ort.Tensor("float32", chw, [1, 3, inputSize, inputSize]),
-    scale,
     offsetX,
     offsetY,
     targetWidth,
     targetHeight,
-    canvas,
   };
 }
 
@@ -265,9 +285,9 @@ function collectCandidates(
 export async function detectFacesScrfd(
   bitmap: ImageBitmap | HTMLCanvasElement,
   inputSize = SCRFD_SINGLE_SIZE,
+  preReadRgba?: Uint8ClampedArray,
 ): Promise<{
   faces: ScrfdFaceDetection[];
-  canvas: HTMLCanvasElement;
   inputSize: number;
   layout: {
     offsetX: number;
@@ -278,7 +298,7 @@ export async function detectFacesScrfd(
 }> {
   const session = await getFaceDetectorSession();
   const inputName = session.inputNames[0] ?? "input.1";
-  const prepared = buildScrfdTensor(bitmap, inputSize);
+  const prepared = buildScrfdTensor(bitmap, inputSize, preReadRgba);
 
   try {
     const outputs = await runOrtSession(session, {
@@ -304,7 +324,6 @@ export async function detectFacesScrfd(
     // Return detections in letterboxed canvas coordinates alongside layout metrics
     return {
       faces,
-      canvas: prepared.canvas,
       inputSize,
       layout: {
         offsetX: prepared.offsetX,
