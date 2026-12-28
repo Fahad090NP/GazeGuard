@@ -105,7 +105,7 @@ Trace the real flow end-to-end first. Do not ignore standards or edge cases.
 - **Commands:** `bun lint` runs every linter, code rule, Rust check, and format check with zero-warning tolerance and labeled terminal output;
   `bun lint:fix` fixes all supported files; `bun format` formats all files; `bun run check:all` runs lint, typecheck, and tests; `bun run build` builds the MV3 extension;
   `bun run check:rules` and `bun run check:rust` enforce source and Rust rules.
-- **Commit gate:** `bun fmt --staged` formats staged files; Husky then scans added lines for secrets and runs changed-file ESLint (including reverse dependencies),
+- **Commit gate:** `bun ./scripts/format.ts --staged` formats staged files; Husky then scans added lines for secrets and runs changed-file ESLint (including reverse dependencies),
   Stylelint, Markdownlint, code rules, Rust checks, format check, typecheck, and tests. Any error, warning, or info blocks the commit.
 - **Push gate:** Husky runs the full codebase suite — `bun lint`, `bun check`, `bun test`, and `bun run build` — plus secret scans. Any diagnostic blocks the push.
 - **Never bypass:** `--no-verify` is forbidden. Fix root causes; never silence or suppress diagnostics.

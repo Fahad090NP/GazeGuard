@@ -16,7 +16,7 @@ const mdArgs = [
 // Checks run in parallel; fixers run sequentially because they share files
 const tasks: TaskSpec[] = fixing
   ? [
-      { label: "format", args: ["fmt", "--no-script"] },
+      { label: "format", args: ["./scripts/format.ts"] },
       {
         label: "eslint:fix",
         args: ["x", "eslint", ".", "--fix", "--max-warnings", "0"],
@@ -36,7 +36,7 @@ const tasks: TaskSpec[] = fixing
       { label: "markdownlint", args: mdArgs },
       { label: "code:rules", args: ["./scripts/checkCodeRules.ts"] },
       { label: "rust", args: ["./scripts/rustCheck.ts"] },
-      { label: "format:check", args: ["fmt", "--check", "--no-script"] },
+      { label: "format:check", args: ["./scripts/format.ts", "--check"] },
     ];
 
 console.warn(

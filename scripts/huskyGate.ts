@@ -115,7 +115,7 @@ if (mode === "push") {
     ],
     { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
   );
-  if (tracked.exitCode > 1) {
+  if (tracked.exitCode === null || tracked.exitCode > 1) {
     throw new Error(`git grep failed: ${tracked.stderr.toString().trim()}`);
   }
   if (tracked.exitCode === 0 && tracked.stdout.toString().trim()) {
@@ -204,7 +204,7 @@ async function commitTasks(): Promise<TaskSpec[]> {
   if (formattable.length > 0) {
     tasks.push({
       label: `format:check (${String(formattable.length)} changed)`,
-      args: ["fmt", "--check", "--no-script", ...formattable],
+      args: ["./scripts/format.ts", "--check", ...formattable],
     });
   }
   return [...tasks, ...changedDocTasks()];
