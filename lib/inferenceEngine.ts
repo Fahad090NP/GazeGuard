@@ -173,19 +173,28 @@ export function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
 
 // Merge two normalized boxes so hair and head never peek above a person box
 export function unionBoxes(a: NormalizedBox, b: NormalizedBox): NormalizedBox {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  const right = Math.max(a.x + a.width, b.x + b.width);
-  const bottom = Math.max(a.y + a.height, b.y + b.height);
-  return { x, y, width: right - x, height: bottom - y };
+  const x = clamp01(Math.min(a.x, b.x));
+  const y = clamp01(Math.min(a.y, b.y));
+  const right = clamp01(Math.max(a.x + a.width, b.x + b.width));
+  const bottom = clamp01(Math.max(a.y + a.height, b.y + b.height));
+  return {
+    x,
+    y,
+    width: Math.max(0.01, right - x),
+    height: Math.max(0.01, bottom - y),
+  };
 }
 
 export function padFaceBox(face: NormalizedBox): NormalizedBox {
+  const x = clamp01(face.x - face.width * 0.25);
+  const y = clamp01(face.y - face.height * 0.55);
+  const right = clamp01(face.x + face.width * 1.25);
+  const bottom = clamp01(face.y + face.height * 1.25);
   return {
-    x: clamp01(face.x - face.width * 0.25),
-    y: clamp01(face.y - face.height * 0.55),
-    width: Math.min(1, face.width * 1.5),
-    height: Math.min(1, face.height * 1.8),
+    x,
+    y,
+    width: Math.max(0.01, right - x),
+    height: Math.max(0.01, bottom - y),
   };
 }
 
@@ -193,6 +202,7 @@ function matchPersonByVerticalLimit(
   face: NormalizedBox,
   persons: readonly PersonDetection[],
   heightFraction: number,
+  claimed: ReadonlySet<number>,
 ): number {
   const fcx = face.x + face.width / 2;
   const fcy = face.y + face.height / 2;
@@ -200,6 +210,7 @@ function matchPersonByVerticalLimit(
   let bestScore = 0;
 
   for (const [idx, person] of persons.entries()) {
+    if (claimed.has(idx)) continue;
     const p = person.box;
     const padX = p.width * 0.08;
     const padY = p.height * 0.08;
@@ -223,10 +234,11 @@ function matchPersonByVerticalLimit(
 export function findMatchingPersonIndex(
   face: NormalizedBox,
   persons: readonly PersonDetection[],
+  claimed: ReadonlySet<number> = new Set(),
 ): number {
-  const upperMatch = matchPersonByVerticalLimit(face, persons, 0.58);
+  const upperMatch = matchPersonByVerticalLimit(face, persons, 0.58, claimed);
   if (upperMatch >= 0) return upperMatch;
-  return matchPersonByVerticalLimit(face, persons, 1.05);
+  return matchPersonByVerticalLimit(face, persons, 1.05, claimed);
 }
 
 // Fuse fast InsightFace genderage probability with 92.7%-accurate MobileNetV4 FairFace probability
@@ -441,7 +453,7 @@ function claimMatchedPersons(
 ): Set<number> {
   const claimed = new Set<number>();
   for (const [idx, rawBox] of rawBoxes.entries()) {
-    const personIdx = findMatchingPersonIndex(rawBox, persons);
+    const personIdx = findMatchingPersonIndex(rawBox, persons, claimed);
     const matched = personIdx >= 0 ? persons.at(personIdx) : undefined;
     const summary = summaries.at(idx);
     if (personIdx >= 0 && matched && summary) {

@@ -169,12 +169,29 @@ function decodeAnchor(
   const cy = input.cy;
   const bOff = anchorIndex * 4;
   const kOff = anchorIndex * 10;
+  const x1 = cx - sampleFloat(bboxes, bOff + 0) * stride;
+  const y1 = cy - sampleFloat(bboxes, bOff + 1) * stride;
+  const x2 = cx + sampleFloat(bboxes, bOff + 2) * stride;
+  const y2 = cy + sampleFloat(bboxes, bOff + 3) * stride;
+
+  // Reject inverted or off-canvas anchors before NMS so garbage never becomes a face crop
+  if (
+    x2 <= x1 ||
+    y2 <= y1 ||
+    x1 < -stride ||
+    y1 < -stride ||
+    x2 > input.inputSize + stride ||
+    y2 > input.inputSize + stride
+  ) {
+    return;
+  }
+
   out.push({
     confidence: score,
-    x1: cx - sampleFloat(bboxes, bOff + 0) * stride,
-    y1: cy - sampleFloat(bboxes, bOff + 1) * stride,
-    x2: cx + sampleFloat(bboxes, bOff + 2) * stride,
-    y2: cy + sampleFloat(bboxes, bOff + 3) * stride,
+    x1,
+    y1,
+    x2,
+    y2,
     keypoints: [
       [
         cx + sampleFloat(kps, kOff + 0) * stride,

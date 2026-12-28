@@ -407,6 +407,13 @@ function handleCaptureFailure(
   }
 }
 
+// Motion blur lowers model confidence, so live and cached video frames share relaxed strictness
+function videoEvaluationSettings(
+  settings: GazeGuardSettings,
+): GazeGuardSettings {
+  return { ...settings, strictness: settings.strictness * 0.85 };
+}
+
 function applySampleResult(
   state: VideoState,
   response: AnalyzeMediaResponse,
@@ -416,15 +423,13 @@ function applySampleResult(
   state.initialSampled = true;
   state.lastAnalyzedMs = now;
 
-  // Motion blur lowers model confidence, so video frames use slightly relaxed strictness
-  const settings = state.options.getSettings();
   const effective = response.raw
     ? {
         ...response,
-        decision: evaluatePrediction(response.raw, {
-          ...settings,
-          strictness: settings.strictness * 0.85,
-        }),
+        decision: evaluatePrediction(
+          response.raw,
+          videoEvaluationSettings(state.options.getSettings()),
+        ),
       }
     : response;
   state.lastResponse = effective;
@@ -449,7 +454,7 @@ function tryApplyLoopCacheHit(
 ): boolean {
   if (!loopKey) return false;
   const cached = state.loopCache.get(loopKey);
-  const settings = state.options.getSettings();
+  const settings = videoEvaluationSettings(state.options.getSettings());
   if (!cached || !isCachedPredictionSufficient(cached, settings)) return false;
 
   state.lastSampleMs = now;
