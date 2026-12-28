@@ -1,4 +1,5 @@
-# GUI and non-login shells miss Bun on PATH, add the default install location
+# Format and gate staged files after adding Bun to PATH in GUI shells
+
 export PATH="$HOME/.bun/bin:$PATH"
 bun ./scripts/format.ts --staged
 bun ./scripts/checkCodeRules.ts --staged

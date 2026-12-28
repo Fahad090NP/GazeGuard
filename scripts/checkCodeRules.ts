@@ -1,18 +1,46 @@
 // Enforces repository comment, size, header, filename, and source rules.
 
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
 import ts from "typescript";
 
-import { isIgnoredPath, ROOT } from "./ignore.ts";
+import {
+  isIgnoredPath,
+  ROOT,
+  trackedFiles as gitTrackedFiles,
+} from "./ignore.ts";
 
 const MAX_LINES = 800;
 const MAX_COMMENT = 200;
 const COMMENT_BLOCK = 50;
-const SOURCE_DIRS = ["entrypoints", "lib", "scripts", "tests", "rust"] as const;
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".rs"]);
-const STRUCTURED_EXTENSIONS = new Set([".css", ".html", ".jsonc", ".md"]);
+const JSON_EXTENSIONS = new Set([".json", ".jsonc"]);
+const TEXT_EXTENSIONS = new Set([
+  ".css",
+  ".html",
+  ".md",
+  ".toml",
+  ".svg",
+  ".json",
+  ".jsonc",
+  ".yml",
+  ".yaml",
+]);
+
+// Recognize tracked dotfile configs that carry no file extension
+const CONFIG_FILES = new Set([".editorconfig", ".gitignore", ".gitattributes"]);
+const BINARY_EXTENSIONS = new Set([
+  ".png",
+  ".wasm",
+  ".onnx",
+  ".ico",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+]);
 const BANNED_EXTENSIONS = new Set([
   ".mjs",
   ".cjs",
@@ -46,35 +74,23 @@ function gitList(args: string[]): string[] {
     .filter(Boolean);
 }
 
-function walk(dir: string, out: string[]): void {
-  if (!existsSync(dir)) return;
-  for (const entry of new Bun.Glob("**/*").scanSync(dir)) {
-    const fullPath = path.join(dir, entry);
-    const parts = fullPath.split(path.sep);
-    if (
-      parts.some(
-        (part) =>
-          part.startsWith(".") || part === "node_modules" || part === "target",
-      )
-    ) {
-      continue;
-    }
-    const ext = path.extname(fullPath);
-    if (SOURCE_EXTENSIONS.has(ext) || STRUCTURED_EXTENSIONS.has(ext)) {
-      out.push(path.relative(ROOT, fullPath).replaceAll("\\", "/"));
-    }
+// Resolve Git's bundled sh for syntax-checking tracked Husky and shell hooks
+function findShell(): string {
+  const onPath = Bun.which("sh");
+  if (onPath) return onPath;
+  const execPath = gitList(["--exec-path"])[0];
+  if (!execPath) throw new Error("Cannot locate sh for shell hook validation");
+  const candidate = path.resolve(
+    execPath,
+    "..",
+    "..",
+    "..",
+    process.platform === "win32" ? "bin/sh.exe" : "bin/sh",
+  );
+  if (!existsSync(candidate)) {
+    throw new Error(`Cannot locate sh at ${candidate}`);
   }
-}
-
-function allSourceFiles(): string[] {
-  const files: string[] = [];
-  for (const dir of SOURCE_DIRS) {
-    walk(path.join(ROOT, dir), files);
-  }
-  for (const entry of new Bun.Glob("*").scanSync(ROOT)) {
-    if (SOURCE_EXTENSIONS.has(path.extname(entry))) files.push(entry);
-  }
-  return [...new Set(files)];
+  return candidate;
 }
 
 // Rescan template continuations when an interpolation brace closes
@@ -207,6 +223,7 @@ function rustBlockCommentIssues(file: string, text: string): string[] {
   return issues;
 }
 
+// Enforce single-line comment length and blank-line spacing
 function checkCommentLine(
   file: string,
   line: string,
@@ -233,7 +250,7 @@ function checkCommentLine(
   return issues;
 }
 
-// Rules shared by TypeScript and Rust sources
+// Reject unreviewed suppressions and TODOs across TypeScript and Rust sources
 function checkSharedCodeLine(
   file: string,
   line: string,
@@ -480,22 +497,115 @@ function structuralIssues(file: string, text: string): string[] {
   ];
 }
 
-function styleOrDocIssues(file: string, ext: string, text: string): string[] {
-  const lines = text.split(/\r?\n/);
+// Classify every git-tracked file so no file can silently escape validation
+type FileKind =
+  "ignored" | "banned" | "binary" | "source" | "shell" | "text" | "unknown";
+
+// Husky hook files have no extension and live directly under .husky
+function isShellFile(file: string, ext: string): boolean {
+  return ext === ".sh" || (ext === "" && file.startsWith(".husky/"));
+}
+
+function classifyFile(file: string): FileKind {
+  if (isIgnoredPath(file)) return "ignored";
+  const ext = path.extname(file).toLowerCase();
+  const base = path.basename(file);
+  if (BANNED_EXTENSIONS.has(ext)) return "banned";
+  if (BINARY_EXTENSIONS.has(ext)) return "binary";
+  if (SOURCE_EXTENSIONS.has(ext)) return "source";
+  if (isShellFile(file, ext)) return "shell";
+  const isText =
+    JSON_EXTENSIONS.has(ext) ||
+    TEXT_EXTENSIONS.has(ext) ||
+    CONFIG_FILES.has(base);
+  return isText ? "text" : "unknown";
+}
+
+function checkTrailingWhitespace(file: string, lines: string[]): string[] {
   const issues: string[] = [];
-  if (lines.length > MAX_LINES) {
-    issues.push(
-      `${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`,
-    );
-  }
-  if (ext === ".css") {
-    if (!lines.at(0)?.trim().startsWith("/*")) {
-      issues.push(`${file}:1: CSS file needs a /* ... */ header comment`);
-    } else if (lines.length < 2 || (lines.at(1)?.trim().length ?? 0) > 0) {
-      issues.push(`${file}:2: CSS file header needs a blank line after it`);
+  for (const [index, line] of lines.entries()) {
+    if (line.endsWith(" ") || line.endsWith("\t")) {
+      issues.push(`${file}:${String(index + 1)}: trailing whitespace`);
     }
   }
   return issues;
+}
+
+function checkJsonSyntax(file: string, text: string): string[] {
+  if (!JSON_EXTENSIONS.has(path.extname(file).toLowerCase())) return [];
+  try {
+    Bun.JSONC.parse(text);
+    return [];
+  } catch (error: unknown) {
+    const detail = error instanceof Error ? error.message : String(error);
+    return [`${file}: invalid JSON: ${detail}`];
+  }
+}
+
+function checkCssHeader(file: string, lines: string[]): string[] {
+  if (!file.endsWith(".css")) return [];
+  if (!lines.at(0)?.trim().startsWith("/*")) {
+    return [`${file}:1: CSS file needs a /* ... */ header comment`];
+  }
+  if (lines.length < 2 || (lines.at(1)?.trim().length ?? 0) > 0) {
+    return [`${file}:2: CSS file header needs a blank line after it`];
+  }
+  return [];
+}
+
+// Enforce line budget, final newline, clean whitespace, and JSON/CSS syntax
+function commonTextIssues(file: string, text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  return [
+    ...(lines.length > MAX_LINES
+      ? [`${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`]
+      : []),
+    ...(text.endsWith("\n") ? [] : [`${file}: missing final newline`]),
+    ...(file.endsWith(".md") ? [] : checkTrailingWhitespace(file, lines)),
+    ...checkJsonSyntax(file, text),
+    ...checkCssHeader(file, lines),
+    ...checkBlankLines(file, lines),
+  ];
+}
+
+function checkShellCommands(file: string, lines: string[]): string[] {
+  const issues: string[] = [];
+  for (const [index, line] of lines.entries()) {
+    if (
+      /\b(?:npm|npx|yarn|pnpm)\b/.test(line) &&
+      !line.trim().startsWith("#")
+    ) {
+      issues.push(
+        `${file}:${String(index + 1)}: use Bun instead of Node package managers`,
+      );
+    }
+  }
+  return issues;
+}
+
+// Validate tracked shell hooks for Bun-only commands and POSIX syntax
+function shellIssues(file: string, text: string, shell: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const issues: string[] = [];
+  if (!lines.at(0)?.trim().startsWith("#")) {
+    issues.push(`${file}:1: shell hook needs a # header comment`);
+  }
+  if ((lines.at(1)?.trim().length ?? 1) > 0) {
+    issues.push(`${file}:2: shell hook header needs a blank line after it`);
+  }
+  const result = spawnSync(shell, ["-n", path.join(ROOT, file)], {
+    encoding: "utf8",
+  });
+  if (result.status !== 0) {
+    issues.push(
+      `${file}: shell syntax error: ${result.stderr.trim() || "sh -n failed"}`,
+    );
+  }
+  return [
+    ...issues,
+    ...checkShellCommands(file, lines),
+    ...checkBlankLines(file, lines),
+  ];
 }
 
 function resolveTargets(staged: boolean, explicit: string[]): string[] {
@@ -503,7 +613,7 @@ function resolveTargets(staged: boolean, explicit: string[]): string[] {
   if (staged) {
     return gitList(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]);
   }
-  return allSourceFiles();
+  return gitTrackedFiles();
 }
 
 const staged = Bun.argv.includes("--staged");
@@ -511,27 +621,44 @@ const explicit = Bun.argv
   .slice(2)
   .filter((arg) => !arg.startsWith("--"))
   .map((arg) => arg.replaceAll("\\", "/"));
-const trackedFiles = resolveTargets(staged, explicit);
-const sourceFiles = trackedFiles.filter((file) =>
-  SOURCE_EXTENSIONS.has(path.extname(file)),
+const targets = resolveTargets(staged, explicit);
+const shell = findShell();
+const classified = targets.map((file) => [file, classifyFile(file)] as const);
+
+// Read every text target in parallel so large tracked trees stay fast
+const entries = await Promise.all(
+  classified.map(
+    async ([file, kind]) =>
+      [
+        file,
+        kind,
+        kind === "source" || kind === "shell" || kind === "text"
+          ? await Bun.file(path.join(ROOT, file)).text()
+          : "",
+      ] as const,
+  ),
 );
 
-// Vendored and git-ignored files are excluded through the central ignore list
-const texts = await Promise.all(
-  trackedFiles
-    .filter((file) => !isIgnoredPath(file))
-    .map(
-      async (file) =>
-        [file, await Bun.file(path.join(ROOT, file)).text()] as const,
-    ),
-);
-const issues = texts.flatMap(([file, text]) => {
-  const ext = path.extname(file);
-  if (BANNED_EXTENSIONS.has(ext)) {
-    return [`${file}: banned ${ext} extension; use .ts, .tsx, or .rs`];
+// Every tracked file must belong to a known category or be centrally ignored
+const issues = entries.flatMap(([file, kind, text]) => {
+  if (kind === "ignored") return [];
+  if (kind === "unknown") {
+    return [
+      `${file}: uncategorized tracked file; add its rule in checkCodeRules.ts`,
+    ];
   }
-  if (STRUCTURED_EXTENSIONS.has(ext)) return styleOrDocIssues(file, ext, text);
-  if (!SOURCE_EXTENSIONS.has(ext)) return [];
+  if (kind === "banned") {
+    return [
+      `${file}: banned ${path.extname(file)} extension; use .ts, .tsx, or .rs`,
+    ];
+  }
+  if (kind === "binary") {
+    return Bun.file(path.join(ROOT, file)).size === 0
+      ? [`${file}: empty binary asset`]
+      : [];
+  }
+  if (kind === "shell") return shellIssues(file, text, shell);
+  if (kind === "text") return commonTextIssues(file, text);
   return [
     ...structuralIssues(file, text),
     ...(file.endsWith(".rs")
@@ -548,5 +675,5 @@ if (issues.length > 0) {
 }
 
 console.warn(
-  `check:rules passed for ${String(sourceFiles.length)} source file(s).`,
+  `check:rules passed for ${String(classified.length)} git-tracked file(s).`,
 );

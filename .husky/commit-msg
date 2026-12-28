@@ -1,3 +1,4 @@
-# GUI and non-login shells miss Bun on PATH, add the default install location
+# Validate commit titles after adding Bun to PATH in GUI shells
+
 export PATH="$HOME/.bun/bin:$PATH"
 bun ./scripts/checkCommitMessage.ts "$1"
