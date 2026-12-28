@@ -20,6 +20,7 @@ import {
   extractStaticPayload,
   getElementSize,
   getImageCacheKey,
+  getQuickElementSignature,
   isGazeGuardOverlayNode,
   readUnderlyingBackgroundImage,
   requiresVisibleRescan,
@@ -177,6 +178,10 @@ function analyzeStaticElement(
   probes: VisibilityProbes,
   cachedRect?: DOMRectReadOnly,
 ): void {
+  // Fast-path exit when this exact element + media URL was already scanned or queued
+  const quickSig = getQuickElementSignature(element);
+  if (quickSig && scannedSignatures.get(element) === quickSig) return;
+
   const { width, height } = getElementSize(element, cachedRect);
   if (isUnloadedZeroImage(element, width, height)) return;
   if (
@@ -223,11 +228,20 @@ const MUTATION_OPTIONS: MutationObserverInit = {
   ],
 };
 
+function isUnchangedScannedImage(target: HTMLImageElement): boolean {
+  const currentSrc = target.currentSrc || target.src;
+  if (!currentSrc || !target.complete) return false;
+  return (
+    scannedSignatures.get(target) === `image:${getImageCacheKey(currentSrc)}`
+  );
+}
+
 function invalidateSrcsetMutation(
   target: HTMLImageElement,
   settings: GazeGuardSettings,
   active: boolean,
 ): void {
+  if (isUnchangedScannedImage(target)) return;
   scannedSignatures.delete(target);
   if (!active || !settings.blurImages) return;
   if (target.complete && tryApplyCachedImage(target, settings)) return;
@@ -235,7 +249,18 @@ function invalidateSrcsetMutation(
   markPendingBlur(target, settings);
 }
 
-// Re-arm pending blur immediately on src/srcset swaps without trusting lagging currentSrc
+function rearmMutatedImage(
+  target: HTMLImageElement,
+  cacheKey: string,
+  nextSig: string,
+  settings: GazeGuardSettings,
+): void {
+  if (tryApplyCachedPrediction(target, cacheKey, nextSig, settings)) return;
+  resetElementBlurState(target);
+  markPendingBlur(target, settings);
+}
+
+// Re-arm pending blur immediately on src/srcset swaps without re-scanning unchanged images
 function invalidateMutatedImage(
   target: HTMLImageElement,
   attributeName: string | null,
@@ -246,6 +271,7 @@ function invalidateMutatedImage(
     invalidateSrcsetMutation(target, settings, active);
     return;
   }
+  if (target.srcset && isUnchangedScannedImage(target)) return;
 
   const nextSrc = target.src || target.currentSrc;
   if (!nextSrc || isSkippableUrl(nextSrc)) return;
@@ -254,10 +280,9 @@ function invalidateMutatedImage(
   if (scannedSignatures.get(target) === nextSig) return;
 
   scannedSignatures.delete(target);
-  if (!active || !settings.blurImages) return;
-  if (tryApplyCachedPrediction(target, cacheKey, nextSig, settings)) return;
-  resetElementBlurState(target);
-  markPendingBlur(target, settings);
+  if (active && settings.blurImages) {
+    rearmMutatedImage(target, cacheKey, nextSig, settings);
+  }
 }
 
 function getAncestorOriginList(): string[] {
@@ -300,6 +325,7 @@ export default defineContentScript({
     const inViewportElements = new WeakSet<MediaElement>();
     const observedElements = new WeakSet<MediaElement>();
     const observedShadows = new WeakSet<ShadowRoot>();
+    const knownCustomElements = new Set<HTMLElement>();
     const pendingClassChecks = new Set<HTMLElement>();
     let classCheckRaf = 0;
     let visibleAddsSincePrune = 0;
@@ -453,7 +479,7 @@ export default defineContentScript({
       for (const element of collectMediaElements(root)) {
         observeElement(element);
       }
-      for (const shadow of collectShadowRoots(root)) {
+      for (const shadow of collectShadowRoots(root, knownCustomElements)) {
         if (observedShadows.has(shadow)) continue;
         observedShadows.add(shadow);
         registerShadowRoot(shadow);
@@ -593,10 +619,14 @@ export default defineContentScript({
       }
     };
 
-    // Rescan custom elements after hydration to attach observers to dynamically created Shadow DOMs
+    // Check only tracked custom elements after hydration instead of sweeping the full DOM twice
     const rescanCustomElementShadows = (): void => {
-      for (const el of document.querySelectorAll("*")) {
-        if (el.tagName.includes("-")) observeNode(el);
+      for (const el of knownCustomElements) {
+        if (!el.isConnected) {
+          knownCustomElements.delete(el);
+          continue;
+        }
+        observeNode(el);
       }
     };
 

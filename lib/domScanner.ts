@@ -394,17 +394,36 @@ function collectFromRoot(root: ParentNode, out: MediaElement[]): void {
   }
 }
 
-// Collect open and closed Shadow DOM roots within a subtree for MutationObserver and CSS injection
-export function collectShadowRoots(root: ParentNode): ShadowRoot[] {
+function recordCustomElement(
+  node: Element,
+  out: Set<HTMLElement> | undefined,
+): void {
+  if (out && node instanceof HTMLElement && node.tagName.includes("-")) {
+    out.add(node);
+  }
+}
+
+// Collect open and closed Shadow DOM roots and track custom elements for post-hydration checks
+export function collectShadowRoots(
+  root: ParentNode,
+  customElementsOut?: Set<HTMLElement>,
+): ShadowRoot[] {
   const shadows: ShadowRoot[] = [];
   if (root instanceof Element) {
+    recordCustomElement(root, customElementsOut);
     const ownShadow = getShadowRoot(root);
-    if (ownShadow) shadows.push(ownShadow, ...collectShadowRoots(ownShadow));
+    if (ownShadow) {
+      shadows.push(
+        ownShadow,
+        ...collectShadowRoots(ownShadow, customElementsOut),
+      );
+    }
   }
   for (const el of root.querySelectorAll("*")) {
+    recordCustomElement(el, customElementsOut);
     const shadow = getShadowRoot(el);
     if (shadow) {
-      shadows.push(shadow, ...collectShadowRoots(shadow));
+      shadows.push(shadow, ...collectShadowRoots(shadow, customElementsOut));
     }
   }
   return shadows;

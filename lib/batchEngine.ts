@@ -44,8 +44,7 @@ import {
   buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
-  dHashCache,
-  isCachedPredictionSufficient,
+  lookupPersistentDHash,
   lookupPersistentPrediction,
   STAGE_NSFW,
   STAGE_REGION_BOXES,
@@ -544,14 +543,14 @@ function failDecodeSlot(
   }
 }
 
-// Collect decoded bitmaps, instantly resolving any L1.5 dHash hits without touching ONNX
-function collectDecodedUnique(input: {
+// Collect decoded bitmaps, instantly resolving persistent L1.5/L2 dHash hits without touching ONNX
+async function collectDecodedUnique(input: {
   uniqueToRun: readonly PendingUniqueItem[];
   decoded: readonly PromiseSettledResult<ImageBitmap>[];
   settings: GazeGuardSettings;
   results: AnalyzeMediaResponse[];
   startedAt: number;
-}): DecodedUniqueItem[] {
+}): Promise<DecodedUniqueItem[]> {
   const valid: DecodedUniqueItem[] = [];
   for (const [pos, pending] of input.uniqueToRun.entries()) {
     const outcome = input.decoded.at(pos);
@@ -563,8 +562,10 @@ function collectDecodedUnique(input: {
     const bitmap = outcome.value;
     const cacheable = pending.item.mediaKind !== "video";
     const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
-    const hashHit = dHash ? dHashCache.get(dHash) : undefined;
-    if (hashHit && isCachedPredictionSufficient(hashHit, input.settings)) {
+    const hashHit = dHash
+      ? await lookupPersistentDHash(dHash, input.settings)
+      : undefined;
+    if (hashHit) {
       bitmap.close();
       if (cacheable) {
         storePrediction(pending.item.key, hashHit, dHash);

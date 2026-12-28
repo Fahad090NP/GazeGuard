@@ -82,8 +82,10 @@ async function waitForOffscreenReady(): Promise<void> {
       });
       if (pong?.ok) return;
     } catch (error: unknown) {
-      // Offscreen script is still parsing; retry briefly
-      console.warn("background: offscreen readiness ping failed", error);
+      // Offscreen script may still be parsing on early pings; warn only if delayed
+      if (attempt >= 8) {
+        console.warn("background: offscreen readiness ping delayed", error);
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 40));
   }
@@ -452,7 +454,8 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
     case "resetStats": {
       return handleStatsReadOrReset(true);
     }
-    case "pingOffscreen": {
+    case "pingOffscreen":
+    case "lookupCacheBatch": {
       return undefined;
     }
   }

@@ -1,4 +1,4 @@
-// Offscreen document entrypoint handling WebGPU/WASM inference and buffered stats reporting.
+// Offscreen document entrypoint handling WebGPU/WASM inference, bulk cache probes, and stats.
 
 import { analyzeBatchPayload } from "@/lib/batchEngine.ts";
 import { DEFAULT_SETTINGS } from "@/lib/constants.ts";
@@ -7,12 +7,18 @@ import {
   getEngineStatus,
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
+import {
+  flushPredictionStoreNow,
+  lookupPersistentBatch,
+} from "@/lib/predictionStore.ts";
 import type {
   AnalyzeBatchRequest,
   AnalyzeBatchResponse,
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   GazeGuardSettings,
+  LookupCacheBatchRequest,
+  LookupCacheBatchResponse,
 } from "@/lib/types.ts";
 
 interface OffscreenEnvelope {
@@ -20,6 +26,7 @@ interface OffscreenEnvelope {
   payload?:
     | AnalyzeMediaRequest
     | AnalyzeBatchRequest
+    | LookupCacheBatchRequest
     | { type: "pingOffscreen" }
     | { type: "getEngineStatus" };
   settings?: GazeGuardSettings;
@@ -84,11 +91,17 @@ function bufferResponseStats(responses: readonly AnalyzeMediaResponse[]): void {
   }
 }
 
-async function handleAnalyze(
-  request: AnalyzeMediaRequest | AnalyzeBatchRequest,
+async function handlePayload(
+  request: AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest,
   settings?: GazeGuardSettings,
-): Promise<AnalyzeMediaResponse | AnalyzeBatchResponse> {
+): Promise<
+  AnalyzeMediaResponse | AnalyzeBatchResponse | LookupCacheBatchResponse
+> {
   const effective = settings ?? DEFAULT_SETTINGS;
+  if (request.type === "lookupCacheBatch") {
+    const hits = await lookupPersistentBatch(request.keys, effective);
+    return { ok: true, hits };
+  }
   if (request.type === "analyzeBatch") {
     const response = await analyzeBatchPayload(request, effective);
     if (response.ok) bufferResponseStats(response.results);
@@ -99,7 +112,39 @@ async function handleAnalyze(
   return response;
 }
 
-// Register listener immediately so early messages queue cleanly during warmup
+function makePayloadError(
+  payload: AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest,
+  errorText: string,
+): unknown {
+  if (payload.type === "lookupCacheBatch") {
+    return { ok: false, hits: {} };
+  }
+  if (payload.type === "analyzeBatch") {
+    return { ok: false, results: [], batchLatencyMs: 0, error: errorText };
+  }
+  return {
+    ok: false,
+    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    cached: false,
+    latencyMs: 0,
+    error: errorText,
+  };
+}
+
+// Flush pending IndexedDB cache writes and metrics before Chrome unloads an idle offscreen document
+function flushOnUnload(): void {
+  flushStatsDelta();
+  flushPredictionStoreNow().catch((error: unknown) => {
+    console.warn("offscreen: unload IDB flush failed", error);
+  });
+}
+
+globalThis.addEventListener("pagehide", flushOnUnload);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) flushOnUnload();
+});
+
+// Register listener immediately so early cache probes and media batches resolve cleanly during warmup
 browser.runtime.onMessage.addListener(
   (
     message: unknown,
@@ -124,32 +169,17 @@ browser.runtime.onMessage.addListener(
     }
 
     const payload = envelope.payload;
-    handleAnalyze(payload, envelope.settings)
+    handlePayload(payload, envelope.settings)
       .then((result) => {
         sendResponse(result);
       })
       .catch((error: unknown) => {
         const errorText =
           error instanceof Error ? error.message : String(error);
-        if (payload.type === "analyzeBatch") {
-          sendResponse({
-            ok: false,
-            results: [],
-            batchLatencyMs: 0,
-            error: errorText,
-          });
-          return;
-        }
-        sendResponse({
-          ok: false,
-          decision: { shouldBlur: false, reason: "error", confidence: 0 },
-          cached: false,
-          latencyMs: 0,
-          error: errorText,
-        });
+        sendResponse(makePayloadError(payload, errorText));
       });
 
-    // Keep the message channel open until async inference resolves
+    // Keep the message channel open until async lookup or inference resolves
     return true;
   },
 );

@@ -139,23 +139,42 @@ function buildInlineDataImagePayload(
     : { mediaKind: "image", src, keySrc };
 }
 
+function isReadyRasterImage(element: HTMLImageElement, src: string): boolean {
+  if (!src || !element.complete) return false;
+  if (element.naturalWidth < 16 || element.naturalHeight < 16) return false;
+  return !isSkippableUrl(src);
+}
+
 function extractImagePayload(
   element: HTMLImageElement,
 ): StaticPayload | undefined {
   const src = element.currentSrc || element.src;
-  if (!src || !element.complete) return undefined;
-  if (element.naturalWidth < 16 || element.naturalHeight < 16) return undefined;
-  if (isSkippableUrl(src)) return undefined;
+  if (!isReadyRasterImage(element, src)) return undefined;
   if (src.startsWith("data:image/")) {
     return buildInlineDataImagePayload(element, src);
+  }
+  const keySrc = getImageCacheKey(src);
+
+  // Skip main-thread canvas JPEG capture on http(s) URLs; offscreen fetches from HTTP cache directly
+  if (src.startsWith("http:") || src.startsWith("https:")) {
+    return { mediaKind: "image", src, keySrc };
   }
   const dataUrl = captureImageDataUrlSmart(element, src);
   return {
     mediaKind: "image",
     src,
-    keySrc: getImageCacheKey(src),
+    keySrc,
     ...(dataUrl ? { dataUrl } : {}),
   };
+}
+
+// One-shot fallback capture when offscreen remote fetch fails on hotlink-protected or no-store images
+export function captureImageFallbackDataUrl(
+  element: HTMLImageElement,
+): string | undefined {
+  const src = element.currentSrc || element.src;
+  if (!src || !element.complete || element.naturalWidth < 16) return undefined;
+  return captureImageDataUrlSmart(element, src);
 }
 
 function resolveSvgHref(rawSrc: string, element: SVGImageElement): string {
@@ -222,6 +241,34 @@ function extractBackgroundPayload(
     : undefined;
 }
 
+function readSvgRawHref(element: SVGImageElement): string {
+  const attrHref =
+    element.getAttribute("href") ?? element.getAttribute("xlink:href") ?? "";
+  return element.href.baseVal || attrHref;
+}
+
+// Compute an element's current media signature without touching layout or canvas encoding
+export function getQuickElementSignature(
+  element: MediaElement,
+): string | undefined {
+  if (element instanceof HTMLImageElement) {
+    const src = element.currentSrc || element.src;
+    return src ? `image:${getImageCacheKey(src)}` : undefined;
+  }
+  if (isSvgImageElement(element)) {
+    const rawSrc = readSvgRawHref(element);
+    return rawSrc
+      ? `image:${getImageCacheKey(resolveSvgHref(rawSrc, element))}`
+      : undefined;
+  }
+  if (element instanceof HTMLVideoElement) {
+    return element.poster
+      ? `image:${getImageCacheKey(element.poster)}`
+      : undefined;
+  }
+  return undefined;
+}
+
 // Extract normalized media metadata and optional same-origin pixel capture
 export function extractStaticPayload(
   element: MediaElement,
@@ -283,6 +330,7 @@ const RESCAN_BOOLEAN_KEYS: readonly BooleanSettingKey[] = [
   "blurNsfw",
 ];
 
+// Detect newly crossed strictness or min-size thresholds requiring fresh model passes
 function crossedGateThreshold(
   prev: GazeGuardSettings,
   next: GazeGuardSettings,

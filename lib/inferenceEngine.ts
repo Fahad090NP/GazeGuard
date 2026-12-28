@@ -47,9 +47,8 @@ import {
   buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
-  dHashCache,
   hydratePredictionStore,
-  isCachedPredictionSufficient,
+  lookupPersistentDHash,
   lookupPersistentPrediction,
   predictionCache,
   STAGE_FACES,
@@ -635,10 +634,10 @@ async function runInference(
   const cacheable = request.mediaKind !== "video";
   const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
 
-  // Check L1.5 perceptual dHash cache to skip all 5 models on rotated CDN URLs
+  // Check persistent L1.5/L2 perceptual dHash cache to skip all 5 models on rotated CDN URLs
   if (dHash) {
-    const hashHit = dHashCache.get(dHash);
-    if (hashHit && isCachedPredictionSufficient(hashHit, settings)) {
+    const hashHit = await lookupPersistentDHash(dHash, settings);
+    if (hashHit) {
       bitmap.close();
       storePrediction(request.key, hashHit, dHash);
       return hashHit;

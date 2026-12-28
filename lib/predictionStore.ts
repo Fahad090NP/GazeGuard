@@ -1,4 +1,4 @@
-// Stage-bitmask prediction store with L1 LRU, L1.5 64-bit dHash, and L2 IndexedDB persistence.
+// Stage-bitmask prediction store with L1 LRU, persistent L1.5 dHash, and batched L2 IndexedDB.
 
 import { evaluatePrediction } from "./classifier.ts";
 import { INFERENCE_CACHE_LIMIT } from "./constants.ts";
@@ -25,8 +25,9 @@ const MODEL_VERSION = "mv4-v2";
 const IDB_MAX_ENTRIES = 10_000;
 const IDB_HYDRATE_LIMIT = 1500;
 const IDB_TTL_MS = 10 * 24 * 60 * 60 * 1000;
-const IDB_FLUSH_DELAY_MS = 2500;
+const IDB_FLUSH_DELAY_MS = 500;
 const DHASH_CACHE_LIMIT = 1000;
+const DHASH_KEY_PREFIX = "dhash:";
 
 interface StoredPredictionRecord {
   key: string;
@@ -149,7 +150,7 @@ export function computeDHashFromRgba(
   return `${hi.toString(16).padStart(8, "0")}${lo.toString(16).padStart(8, "0")}:${String(aspectBucket)}`;
 }
 
-// Compute a fast <0.05ms perceptual hash for an ImageBitmap to catch rotated CDN tokens
+// Compute a fast <0.05ms perceptual hash on a neutral alpha-cleared canvas for rotated CDN URLs
 export function computeBitmapDHash(bitmap: ImageBitmap): string | undefined {
   const ctx = getDHashContext();
   if (!ctx) return undefined;
@@ -212,8 +213,12 @@ function pruneOverflowIdb(store: IDBObjectStore): void {
   });
 }
 
-// Flush buffered L2 IndexedDB writes in one readwrite transaction
-async function flushPendingIdbWrites(): Promise<void> {
+// Flush buffered L2 IndexedDB writes immediately (used on timer and offscreen pagehide)
+export async function flushPredictionStoreNow(): Promise<void> {
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
   if (pendingIdbWrites.size === 0) return;
   const batch = [...pendingIdbWrites.values()];
   pendingIdbWrites.clear();
@@ -235,13 +240,28 @@ async function flushPendingIdbWrites(): Promise<void> {
 function scheduleIdbFlush(): void {
   flushTimer ??= setTimeout(() => {
     flushTimer = undefined;
-    flushPendingIdbWrites().catch((error: unknown) => {
+    flushPredictionStoreNow().catch((error: unknown) => {
       console.warn("predictionStore: scheduled flush failed", error);
     });
   }, IDB_FLUSH_DELAY_MS);
 }
 
-// Store a prediction into L1 memory, optional L1.5 dHash cache, and buffered L2 IndexedDB
+function queueIdbRecord(
+  key: string,
+  entry: CachedPrediction,
+  now: number,
+): void {
+  pendingIdbWrites.set(key, {
+    key,
+    raw: entry.raw,
+    stagesRun: entry.stagesRun,
+    version: MODEL_VERSION,
+    touchedAt: now,
+    expiresAt: now + IDB_TTL_MS,
+  });
+}
+
+// Store a prediction into L1 memory, persistent L1.5 dHash cache, and buffered L2 IndexedDB
 export function storePrediction(
   key: string,
   entry: CachedPrediction,
@@ -252,15 +272,19 @@ export function storePrediction(
 
   if (typeof indexedDB === "undefined" || key.startsWith("canvas:")) return;
   const now = Date.now();
-  pendingIdbWrites.set(key, {
-    key,
-    raw: entry.raw,
-    stagesRun: entry.stagesRun,
-    version: MODEL_VERSION,
-    touchedAt: now,
-    expiresAt: now + IDB_TTL_MS,
-  });
+  queueIdbRecord(key, entry, now);
+  if (dHash) queueIdbRecord(`${DHASH_KEY_PREFIX}${dHash}`, entry, now);
   scheduleIdbFlush();
+}
+
+function toFreshEntry(
+  record: StoredPredictionRecord | undefined,
+  now: number,
+): CachedPrediction | undefined {
+  if (record?.version !== MODEL_VERSION || record.expiresAt <= now) {
+    return undefined;
+  }
+  return { raw: record.raw, stagesRun: record.stagesRun };
 }
 
 async function readIdbRecord(
@@ -299,19 +323,102 @@ export async function lookupPersistentPrediction(
   const db = await openPredictionDb();
   if (!db) return undefined;
 
-  const record = await readIdbRecord(db, key);
-  if (record?.version !== MODEL_VERSION) return undefined;
-  if (record.expiresAt <= Date.now()) return undefined;
-
-  const entry: CachedPrediction = {
-    raw: record.raw,
-    stagesRun: record.stagesRun,
-  };
+  const entry = toFreshEntry(await readIdbRecord(db, key), Date.now());
+  if (!entry) return undefined;
   predictionCache.set(key, entry);
   return isCachedPredictionSufficient(entry, settings) ? entry : undefined;
 }
 
-// Pre-hydrate the newest L2 entries into L1 on offscreen startup for instant reload cache hits
+// Check L1.5 memory and L2 IndexedDB for a perceptual dHash match across restarts
+export async function lookupPersistentDHash(
+  dHash: string,
+  settings: GazeGuardSettings,
+): Promise<CachedPrediction | undefined> {
+  const mem = dHashCache.get(dHash);
+  if (mem && isCachedPredictionSufficient(mem, settings)) return mem;
+
+  const db = await openPredictionDb();
+  if (!db) return undefined;
+
+  const entry = toFreshEntry(
+    await readIdbRecord(db, `${DHASH_KEY_PREFIX}${dHash}`),
+    Date.now(),
+  );
+  if (!entry) return undefined;
+  dHashCache.set(dHash, entry);
+  return isCachedPredictionSufficient(entry, settings) ? entry : undefined;
+}
+
+// Read multiple missed keys in one shared readonly IndexedDB transaction
+function readIdbBatch(
+  db: IDBDatabase,
+  keys: readonly string[],
+): Promise<(StoredPredictionRecord | undefined)[]> {
+  const { promise, resolve } =
+    Promise.withResolvers<(StoredPredictionRecord | undefined)[]>();
+  const records = Array.from<StoredPredictionRecord | undefined>({
+    length: keys.length,
+  });
+  let remaining = keys.length;
+  try {
+    const store = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE);
+    for (const [idx, key] of keys.entries()) {
+      const req = store.get(key);
+      req.addEventListener("success", () => {
+        records.splice(
+          idx,
+          1,
+          req.result as StoredPredictionRecord | undefined,
+        );
+        remaining -= 1;
+        if (remaining === 0) resolve(records);
+      });
+      req.addEventListener("error", () => {
+        remaining -= 1;
+        if (remaining === 0) resolve(records);
+      });
+    }
+  } catch (error: unknown) {
+    console.warn("predictionStore: indexedDB batch read failed", error);
+    resolve(records);
+  }
+  return promise;
+}
+
+// Resolve a batch of cache keys from L1 + one L2 transaction without waking ONNX warmup
+export async function lookupPersistentBatch(
+  keys: readonly string[],
+  settings: GazeGuardSettings,
+): Promise<Record<string, CachedPrediction>> {
+  const hits: Record<string, CachedPrediction> = {};
+  const misses: string[] = [];
+
+  for (const key of keys) {
+    const l1 = predictionCache.get(key);
+    if (l1 && isCachedPredictionSufficient(l1, settings)) {
+      Reflect.set(hits, key, l1);
+    } else if (!key.startsWith("canvas:")) {
+      misses.push(key);
+    }
+  }
+  if (misses.length === 0) return hits;
+
+  const db = await openPredictionDb();
+  if (!db) return hits;
+  const now = Date.now();
+  const records = await readIdbBatch(db, misses);
+  for (const [idx, key] of misses.entries()) {
+    const entry = toFreshEntry(records.at(idx), now);
+    if (!entry) continue;
+    predictionCache.set(key, entry);
+    if (isCachedPredictionSufficient(entry, settings)) {
+      Reflect.set(hits, key, entry);
+    }
+  }
+  return hits;
+}
+
+// Pre-hydrate newest L2 URL and dHash entries into L1 on offscreen startup for instant reload hits
 export async function hydratePredictionStore(): Promise<void> {
   const db = await openPredictionDb();
   if (!db) return;
@@ -333,11 +440,13 @@ export async function hydratePredictionStore(): Promise<void> {
         return;
       }
       const record = cursor.value as StoredPredictionRecord;
-      if (record.version === MODEL_VERSION && record.expiresAt > now) {
-        predictionCache.set(record.key, {
-          raw: record.raw,
-          stagesRun: record.stagesRun,
-        });
+      const entry = toFreshEntry(record, now);
+      if (entry) {
+        if (record.key.startsWith(DHASH_KEY_PREFIX)) {
+          dHashCache.set(record.key.slice(DHASH_KEY_PREFIX.length), entry);
+        } else {
+          predictionCache.set(record.key, entry);
+        }
         loaded += 1;
       }
       cursor.continue();

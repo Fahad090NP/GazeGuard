@@ -1,8 +1,9 @@
-// Viewport-prioritized content batch queue, direct offscreen IPC, coalescing, and page cache.
+// Viewport-prioritized content batch queue, bulk L1/L2 cache probe, direct IPC, and fallback retry.
 
 import { applyDecision, clearBlur } from "./blurController.ts";
 import { evaluatePrediction } from "./classifier.ts";
 import { MAX_BATCH_SIZE } from "./constants.ts";
+import { captureImageFallbackDataUrl } from "./contentMedia.ts";
 import type { MediaElement } from "./domScanner.ts";
 import { LruCache } from "./lruCache.ts";
 import {
@@ -15,12 +16,17 @@ import type {
   AnalyzeMediaRequest,
   AnalyzeMediaResponse,
   GazeGuardSettings,
+  LookupCacheBatchRequest,
+  LookupCacheBatchResponse,
 } from "./types.ts";
 
 const MAX_CONCURRENT_ANALYSES = 2;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
+const MAX_CACHE_PROBE_KEYS = 64;
 
+// Bounded in-memory caches and per-element scan tracking across the active document
 export const scannedSignatures = new WeakMap<MediaElement, string>();
+const retriedFetchFallback = new WeakSet<MediaElement>();
 const pagePredictionCache = new LruCache<string, CachedPrediction>(
   PAGE_RESPONSE_CACHE_LIMIT,
 );
@@ -35,11 +41,13 @@ export interface QueuedAnalysis {
   isVisible: () => boolean;
 }
 
+const pendingCacheProbe: QueuedAnalysis[] = [];
 const analysisQueue: QueuedAnalysis[] = [];
 const coalescedWaiters = new Map<string, QueuedAnalysis[]>();
 let activeAnalyses = 0;
 let settingsGeneration = 0;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
+let probeScheduled = false;
 let siteActiveCheck: () => boolean = () => true;
 let activeSettings: GazeGuardSettings | undefined;
 let ensuringOffscreen: Promise<void> | undefined;
@@ -71,23 +79,25 @@ async function ensureOffscreenAlive(): Promise<void> {
   await ensuringOffscreen;
 }
 
-// Send analysis envelopes directly to offscreen to skip the service-worker IPC hop
+async function tryDirectSend<T>(envelope: unknown): Promise<T | undefined> {
+  try {
+    return await browser.runtime.sendMessage<unknown, T | undefined>(envelope);
+  } catch {
+    return undefined;
+  }
+}
+
+// Send envelopes directly to offscreen to skip the SW hop, waking silently if offscreen was idle
 async function sendDirectToOffscreen<T>(
-  payload: AnalyzeMediaRequest | AnalyzeBatchRequest,
+  payload: AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest,
 ): Promise<T | undefined> {
   const envelope = {
     target: "offscreen",
     payload,
     ...(activeSettings ? { settings: activeSettings } : {}),
   };
-  try {
-    const direct = await browser.runtime.sendMessage<unknown, T | undefined>(
-      envelope,
-    );
-    if (direct !== undefined) return direct;
-  } catch (error: unknown) {
-    console.warn("contentQueue: direct offscreen IPC missed, waking", error);
-  }
+  const direct = await tryDirectSend<T>(envelope);
+  if (direct !== undefined) return direct;
   await ensureOffscreenAlive();
   return browser.runtime.sendMessage<unknown, T | undefined>(envelope);
 }
@@ -208,6 +218,40 @@ function applyPredictionToTargets(
   }
 }
 
+function scheduleAnalysisQueue(item: QueuedAnalysis): void {
+  analysisQueue.push(item);
+  if (analysisQueue.length >= MAX_BATCH_SIZE) {
+    queueMicrotask(pumpAnalysisQueue);
+    return;
+  }
+  flushTimer ??= setTimeout(pumpAnalysisQueue, 12);
+}
+
+// Retry once with same-origin canvas pixel capture if offscreen remote fetch fails
+function tryFallbackCaptureRetry(
+  entry: QueuedAnalysis,
+  waiters: QueuedAnalysis[],
+): boolean {
+  if (
+    !(entry.element instanceof HTMLImageElement) ||
+    entry.request.dataUrl ||
+    retriedFetchFallback.has(entry.element)
+  ) {
+    return false;
+  }
+  retriedFetchFallback.add(entry.element);
+  const dataUrl = captureImageFallbackDataUrl(entry.element);
+  if (!dataUrl) return false;
+
+  const key = waiterKey(entry);
+  coalescedWaiters.set(key, waiters);
+  scheduleAnalysisQueue({
+    ...entry,
+    request: { ...entry.request, dataUrl },
+  });
+  return true;
+}
+
 // Store stage-bitmask predictions in page cache and fan out results to coalesced duplicate nodes
 function applySingleBatchEntry(
   entry: QueuedAnalysis,
@@ -223,6 +267,15 @@ function applySingleBatchEntry(
       raw: result.raw,
       stagesRun: result.stagesRun ?? 0,
     });
+    applyPredictionToTargets([entry, ...waiters], result, active);
+    return;
+  }
+  if (
+    active &&
+    isQueuedEntryCurrent(entry) &&
+    tryFallbackCaptureRetry(entry, waiters)
+  ) {
+    return;
   }
   applyPredictionToTargets([entry, ...waiters], result, active);
 }
@@ -290,7 +343,67 @@ function pumpAnalysisQueue(): void {
   }
 }
 
-// Coalesce identical in-flight signatures per generation and pack unique items into 2x2 atlases
+// Apply L1/L2 bulk cache hits immediately on frame 1 and forward only uncached misses to ONNX
+function settleProbeBatch(
+  batch: readonly QueuedAnalysis[],
+  hits: Record<string, CachedPrediction>,
+): void {
+  const active = siteActiveCheck();
+  for (const entry of batch) {
+    const current = resolveCurrentLeader(entry);
+    if (!current) continue;
+    const hit = Object.hasOwn(hits, current.request.key)
+      ? (Reflect.get(hits, current.request.key) as CachedPrediction | undefined)
+      : undefined;
+    if (hit && activeSettings) {
+      applySingleBatchEntry(
+        current,
+        {
+          ok: true,
+          decision: evaluatePrediction(hit.raw, activeSettings),
+          raw: hit.raw,
+          stagesRun: hit.stagesRun,
+          cached: true,
+          latencyMs: 0,
+        },
+        active,
+      );
+      continue;
+    }
+    scheduleAnalysisQueue(current);
+  }
+}
+
+// Probe offscreen's L1/L2 persistent cache in bulk so reloads never re-run ML or wait on warmup
+async function runCacheProbeBatch(batch: QueuedAnalysis[]): Promise<void> {
+  const keys = batch.map((entry) => entry.request.key);
+  try {
+    const response = await sendDirectToOffscreen<LookupCacheBatchResponse>({
+      type: "lookupCacheBatch",
+      keys,
+    });
+    settleProbeBatch(batch, response?.ok ? response.hits : {});
+  } catch (error: unknown) {
+    console.warn("contentQueue: bulk cache probe failed", error);
+    settleProbeBatch(batch, {});
+  }
+}
+
+function flushCacheProbe(): void {
+  probeScheduled = false;
+  while (pendingCacheProbe.length > 0) {
+    const slice = pendingCacheProbe.splice(0, MAX_CACHE_PROBE_KEYS);
+    const current = slice
+      .map((entry) => resolveCurrentLeader(entry))
+      .filter((entry): entry is QueuedAnalysis => entry !== undefined);
+    if (current.length === 0) continue;
+    runCacheProbeBatch(current).catch((error: unknown) => {
+      console.warn("contentQueue: cache probe dispatch failed", error);
+    });
+  }
+}
+
+// Coalesce identical signatures per generation, probe offscreen cache in bulk, then queue misses
 export function enqueueElementAnalysis(item: QueuedAnalysis): void {
   const key = waiterKey(item);
   const existing = coalescedWaiters.get(key);
@@ -299,12 +412,19 @@ export function enqueueElementAnalysis(item: QueuedAnalysis): void {
     return;
   }
   coalescedWaiters.set(key, []);
-  analysisQueue.push(item);
-  if (analysisQueue.length >= MAX_BATCH_SIZE) {
-    queueMicrotask(pumpAnalysisQueue);
+
+  if (
+    item.request.mediaKind === "video" ||
+    item.request.key.startsWith("canvas:")
+  ) {
+    scheduleAnalysisQueue(item);
     return;
   }
-  flushTimer ??= setTimeout(pumpAnalysisQueue, 12);
+  pendingCacheProbe.push(item);
+  if (!probeScheduled) {
+    probeScheduled = true;
+    queueMicrotask(flushCacheProbe);
+  }
 }
 
 // Reuse stage-sufficient page-local predictions immediately without waking offscreen

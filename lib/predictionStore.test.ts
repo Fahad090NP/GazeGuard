@@ -13,10 +13,12 @@ import {
   computeDHashFromRgba,
   computeRequiredStages,
   isCachedPredictionSufficient,
+  lookupPersistentBatch,
   STAGE_FACES,
   STAGE_HEAD_FEMALE,
   STAGE_NSFW,
   STAGE_YOLO,
+  storePrediction,
 } from "./predictionStore.ts";
 import type { RawPrediction } from "./types.ts";
 
@@ -101,6 +103,19 @@ describe("stage-bitmask cache sufficiency", () => {
       }),
     ).toBe(false);
   });
+
+  // Confirm bulk cache probes return stage-sufficient L1 hits and omit misses cleanly
+  it("resolves bulk cache probes for sufficient keys without touching missing entries", async () => {
+    storePrediction("https://cdn.test/bulk-hit.jpg", {
+      raw: FEMALE_FACE_RAW,
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE,
+    });
+    const hits = await lookupPersistentBatch(
+      ["https://cdn.test/bulk-hit.jpg", "https://cdn.test/bulk-miss.jpg"],
+      DEFAULT_SETTINGS,
+    );
+    expect(Object.keys(hits)).toEqual(["https://cdn.test/bulk-hit.jpg"]);
+  });
 });
 
 // Verify 64-bit dHash distinguishes horizontal gradients and aspect buckets
@@ -180,6 +195,7 @@ describe("scheduleInference", () => {
       { priority: PRIORITY_VIDEO, coalesceKey: "vid-1" },
     );
 
+    // Release blocker and confirm fresh video runs ahead of viewport and prefetch
     gate.resolve(true);
     const staleResult = await staleVideo.catch((error: unknown) =>
       error instanceof Error ? error.message : String(error),

@@ -131,10 +131,21 @@ export interface AnalyzeBatchResponse {
   error?: string;
 }
 
+export interface LookupCacheBatchRequest {
+  type: "lookupCacheBatch";
+  keys: readonly string[];
+}
+
+export interface LookupCacheBatchResponse {
+  ok: boolean;
+  hits: Record<string, { raw: RawPrediction; stagesRun: number }>;
+}
+
 // Union of all runtime messages exchanged between content, background, and offscreen
 export type RuntimeMessage =
   | AnalyzeMediaRequest
   | AnalyzeBatchRequest
+  | LookupCacheBatchRequest
   | { type: "ensureOffscreen" }
   | { type: "getEngineStatus" }
   | {
