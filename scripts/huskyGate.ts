@@ -109,6 +109,7 @@ if (mode === "push") {
       "-I",
       "-l",
       "-E",
+      "-e",
       '-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"[[:space:]]*:|"client_secret"[[:space:]]*:|AKIA[0-9A-Z]{16}',
       "HEAD",
     ],
