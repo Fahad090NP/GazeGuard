@@ -1,0 +1,65 @@
+{
+  // Silence TypeScript "project" diagnostics emitted for tsconfig files inside node_modules
+  "typescript.tsserver.experimental.enableProjectDiagnostics": false,
+  "typescript.tsdk": "node_modules/typescript/lib",
+  "typescript.enablePromptUseWorkspaceTsdk": true,
+  // No Python runtime in this extension: avoids unwanted venv activation in new terminals
+  "python.terminal.activateEnvironment": false,
+  // Treat license and config files as their exact syntax to avoid Markdown lint noise
+  "files.associations": {
+    "*.license": "plaintext",
+    "*.jsonc": "jsonc",
+    "*.md": "markdown",
+    "*.toml": "toml"
+  },
+  "files.eol": "\n",
+  "files.insertFinalNewline": true,
+  "files.trimTrailingWhitespace": true,
+  "editor.rulers": [80, 200],
+  // Hide generated output, large vendored assets, and scratch folders from the explorer
+  "files.exclude": {
+    "**/.output": true,
+    "**/.wxt": true,
+    "**/.git": true,
+    "tmp": true,
+    "stats.html": true,
+    "stats-*.json": true
+  },
+  "search.exclude": {
+    "**/node_modules": true,
+    "**/bun.lock": true,
+    "**/.output": true,
+    "**/.wxt": true,
+    "public/models": true,
+    "public/ort": true,
+    "tmp": true
+  },
+  "files.watcherExclude": {
+    "**/node_modules/**": true,
+    "**/.git/objects/**": true,
+    "**/.output/**": true,
+    "**/.wxt/**": true,
+    "tmp/**": true
+  },
+  "editor.formatOnSave": true,
+  "editor.codeActionsOnSave": {
+    "source.fixAll.eslint": "explicit",
+    "source.fixAll.stylelint": "explicit"
+  },
+  "eslint.workingDirectories": ["."],
+  "eslint.validate": [
+    "typescript",
+    "typescriptreact",
+    "html",
+    "json",
+    "jsonc",
+    "yaml"
+  ],
+  "stylelint.validate": ["css"],
+  // Rust uses clippy with warnings denied and edition 2024 rustfmt for strictness
+  "rust-analyzer.check.command": "clippy",
+  "rust-analyzer.check.allTargets": true,
+  "rust-analyzer.check.extraArgs": ["--", "-D", "warnings"],
+  "rust-analyzer.rustfmt.extraArgs": ["--edition", "2024"],
+  "rust-analyzer.files.excludeDirs": ["target", "tmp"]
+}
