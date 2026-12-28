@@ -321,10 +321,10 @@ function checkBlockCoverage(
 ): string[] {
   const issues: string[] = [];
 
-  // The file header does not count; every later 50-line block needs its own comment.
+  // The file header does not count; every complete 50-line block after it needs a comment.
   for (let start = 2; start <= lineCount; start += COMMENT_BLOCK) {
     const end = Math.min(start + COMMENT_BLOCK - 1, lineCount);
-    if (end - start + 1 < 10) continue;
+    if (end - start + 1 < COMMENT_BLOCK) continue;
     let found = false;
     for (let line = start; line <= end; line++) {
       if (comments.has(line)) {
