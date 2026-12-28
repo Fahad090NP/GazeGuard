@@ -1,4 +1,4 @@
-// Unit tests for settings sanitization, presets, and hostname whitelisting.
+// Unit tests for settings sanitization, blurMode validation, presets, and whitelisting.
 
 import { describe, expect, it } from "bun:test";
 
@@ -11,6 +11,7 @@ import {
   toggleWhitelistHost,
 } from "./storage.ts";
 
+// Verify hostname normalization and wildcard subdomain whitelist matching
 describe("normalizeHostname", () => {
   it("strips www prefix, trailing dots, and whitespace", () => {
     expect(normalizeHostname("  WWW.Example.COM. ")).toBe("example.com");
@@ -30,18 +31,23 @@ describe("isHostnameWhitelisted", () => {
 });
 
 describe("sanitizeSettings", () => {
-  it("clamps numeric bounds and deduplicates whitelist entries", () => {
+  it("clamps numeric bounds, validates blurMode, and deduplicates whitelist entries", () => {
     const result = sanitizeSettings({
+      blurMode: "region",
       strictness: 5,
       blurRadiusPx: 2,
       maxVideoFps: 99,
       whitelist: ["WWW.Example.com", "example.com", 123],
     });
 
+    expect(result.blurMode).toBe("region");
     expect(result.strictness).toBe(1);
     expect(result.blurRadiusPx).toBe(6);
     expect(result.maxVideoFps).toBe(24);
     expect(result.whitelist).toEqual(["example.com"]);
+
+    const invalidMode = sanitizeSettings({ blurMode: "unknown" });
+    expect(invalidMode.blurMode).toBe("full");
   });
 
   // Ensure invalid payloads fall back safely to default

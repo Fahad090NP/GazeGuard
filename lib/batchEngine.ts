@@ -1,26 +1,50 @@
-// Batched Spatial Atlas inference engine processing up to 10 images per GPU pass.
+// High-resolution 640x640 2x2 Spatial Atlas batch inference engine with full deduplication.
 
-import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
-import { detectFacesScrfd, type ScrfdFaceDetection } from "./faceDetector.ts";
+import {
+  evaluateFaces,
+  evaluateNsfw,
+  evaluatePrediction,
+} from "./classifier.ts";
+import { detectFacesScrfd } from "./faceDetector.ts";
 import {
   type BatchGenderItem,
   classifyFaceBatchGenderAge,
 } from "./genderClassifier.ts";
 import {
-  classifyUpperBodyGender,
-  verifyFemaleWithHeadModel,
+  buildFaceHeadCrop,
+  buildUpperBodyCrop,
+  classifyHeadBatchGender,
+  type HeadCropRect,
 } from "./headGenderClassifier.ts";
 import {
   analyzeMediaPayload,
   classifyNsfwBatch,
   decodeMediaBitmap,
   expandFaceToBodyBox,
+  findMatchingPersonIndex,
+  fuseGenderProbabilities,
+  inFlightRequests,
   markPartialPredictionKey,
+  padFaceBox,
   predictionCache,
   serializeInference,
+  shouldVerifyFaceWithHead,
+  unionBoxes,
   warmUpInferenceEngine,
+  withInferenceTimeout,
+  ZERO_NSFW,
 } from "./inferenceEngine.ts";
-import { detectPersonsYolo } from "./personDetector.ts";
+import { detectPersonsYolo, type PersonDetection } from "./personDetector.ts";
+import {
+  ATLAS_SIZE,
+  type AtlasCell,
+  type CellFaceEntry,
+  groupAtlasPersonsByCell,
+  groupScrfdFacesByCell,
+  packAtlas,
+} from "./spatialAtlas.ts";
+
+// Batch engine domain types and settings contracts
 import type {
   AnalyzeBatchRequest,
   AnalyzeBatchResponse,
@@ -29,175 +53,25 @@ import type {
   DetectedFaceSummary,
   GazeGuardSettings,
   NormalizedBox,
-  NsfwScores,
   RawPrediction,
 } from "./types.ts";
 
-// Match SCRFD input size 1:1 to avoid extra GPU/canvas resampling
-const ATLAS_SIZE = 384;
-const ZERO_NSFW: NsfwScores = {
-  drawing: 0,
-  hentai: 0,
-  neutral: 1,
-  porn: 0,
-  sexy: 0,
-};
+// Thresholds tuned for 320x320 cells inside a 640x640 2x2 Spatial Atlas
+const ATLAS_YOLO_MIN_BOX = 0.015;
+const MAX_BATCH_UPPER_CHECKS = 8;
 
-interface AtlasCell {
-  index: number;
-  dx: number;
-  dy: number;
-  dw: number;
-  dh: number;
+function toBitmapBox(
+  normBox: NormalizedBox,
+  bitmap: ImageBitmap,
+): readonly [number, number, number, number] {
+  return [
+    normBox.x * bitmap.width,
+    normBox.y * bitmap.height,
+    normBox.width * bitmap.width,
+    normBox.height * bitmap.height,
+  ];
 }
 
-interface CellFaceEntry {
-  face: ScrfdFaceDetection;
-  normBox: NormalizedBox;
-  normKeypoints: readonly (readonly [number, number])[];
-  gender: "male" | "female" | "unknown";
-  genderScore: number;
-  age: number;
-}
-
-let atlasCanvas: HTMLCanvasElement | undefined;
-let atlasCtx: CanvasRenderingContext2D | undefined;
-
-function getAtlasSurface(): {
-  canvas: HTMLCanvasElement;
-  ctx: CanvasRenderingContext2D;
-} {
-  if (!atlasCanvas || !atlasCtx) {
-    atlasCanvas = document.createElement("canvas");
-    atlasCanvas.width = ATLAS_SIZE;
-    atlasCanvas.height = ATLAS_SIZE;
-    const ctx = atlasCanvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) {
-      throw new Error("Failed to acquire 2D context for atlas canvas");
-    }
-    atlasCtx = ctx;
-  }
-  return { canvas: atlasCanvas, ctx: atlasCtx };
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
-}
-
-function getGridCols(count: number): number {
-  if (count <= 4) return 2;
-  return count <= 9 ? 3 : 4;
-}
-
-// Pack multiple decoded bitmaps into a single square Spatial Atlas canvas
-function packAtlas(bitmaps: readonly ImageBitmap[]): {
-  canvas: HTMLCanvasElement;
-  cells: AtlasCell[];
-} {
-  const { canvas, ctx } = getAtlasSurface();
-  ctx.fillStyle = "#808080";
-  ctx.fillRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
-
-  const count = Math.max(1, bitmaps.length);
-  const cols = getGridCols(count);
-  const rows = Math.ceil(count / cols);
-  const cellW = Math.floor(ATLAS_SIZE / cols);
-  const cellH = Math.floor(ATLAS_SIZE / rows);
-  const cells: AtlasCell[] = [];
-
-  for (const [index, bitmap] of bitmaps.entries()) {
-    const col = index % cols;
-    const row = Math.floor(index / cols);
-    const scale = Math.min(
-      cellW / Math.max(1, bitmap.width),
-      cellH / Math.max(1, bitmap.height),
-    );
-    const dw = Math.max(1, Math.round(bitmap.width * scale));
-    const dh = Math.max(1, Math.round(bitmap.height * scale));
-    const dx = col * cellW + Math.floor((cellW - dw) / 2);
-    const dy = row * cellH + Math.floor((cellH - dh) / 2);
-    ctx.drawImage(bitmap, dx, dy, dw, dh);
-    cells.push({ index, dx, dy, dw, dh });
-  }
-
-  return { canvas, cells };
-}
-
-// Map an atlas-normalized bounding box back into its owning cell's local coordinates
-function mapBoxToCell(
-  box: NormalizedBox,
-  cells: readonly AtlasCell[],
-): { cellIndex: number; localBox: NormalizedBox } | undefined {
-  const cx = (box.x + box.width / 2) * ATLAS_SIZE;
-  const cy = (box.y + box.height / 2) * ATLAS_SIZE;
-
-  for (const cell of cells) {
-    const inside =
-      cx >= cell.dx &&
-      cx <= cell.dx + cell.dw &&
-      cy >= cell.dy &&
-      cy <= cell.dy + cell.dh;
-    if (!inside) continue;
-
-    const x = clamp01((box.x * ATLAS_SIZE - cell.dx) / cell.dw);
-    const y = clamp01((box.y * ATLAS_SIZE - cell.dy) / cell.dh);
-    const right = clamp01(
-      ((box.x + box.width) * ATLAS_SIZE - cell.dx) / cell.dw,
-    );
-    const bottom = clamp01(
-      ((box.y + box.height) * ATLAS_SIZE - cell.dy) / cell.dh,
-    );
-    return {
-      cellIndex: cell.index,
-      localBox: {
-        x,
-        y,
-        width: Math.max(0.02, right - x),
-        height: Math.max(0.02, bottom - y),
-      },
-    };
-  }
-  return undefined;
-}
-
-// Group SCRFD face detections into per-cell buckets capped at 6 faces
-function groupScrfdFacesByCell(
-  faces: readonly ScrfdFaceDetection[],
-  cells: readonly AtlasCell[],
-): CellFaceEntry[][] {
-  const grouped: CellFaceEntry[][] = cells.map(() => []);
-
-  for (const face of faces) {
-    const mapped = mapBoxToCell(
-      {
-        x: face.box[0] / ATLAS_SIZE,
-        y: face.box[1] / ATLAS_SIZE,
-        width: face.box[2] / ATLAS_SIZE,
-        height: face.box[3] / ATLAS_SIZE,
-      },
-      cells,
-    );
-    if (!mapped) continue;
-    const cell = cells.at(mapped.cellIndex);
-    const bucket = grouped.at(mapped.cellIndex);
-    if (bucket && cell && bucket.length < 6) {
-      bucket.push({
-        face,
-        normBox: mapped.localBox,
-        normKeypoints: face.keypoints.map(
-          ([kx, ky]) =>
-            [(kx - cell.dx) / cell.dw, (ky - cell.dy) / cell.dh] as const,
-        ),
-        gender: "unknown",
-        genderScore: 0,
-        age: 0,
-      });
-    }
-  }
-  return grouped;
-}
-
-// Scale normalized cell keypoints back to full-resolution bitmap coordinates
 function scaleKeypoints(
   normKeypoints: readonly (readonly [number, number])[],
   bitmap: ImageBitmap,
@@ -207,31 +81,14 @@ function scaleKeypoints(
   );
 }
 
-function isTargetCellGender(
-  entry: CellFaceEntry,
-  settings: GazeGuardSettings,
-): boolean {
-  if (settings.blurFemaleFaces && entry.gender === "female") return true;
-  return settings.blurMaleFaces && entry.gender === "male";
-}
-
-// Confirm when at least one detected face matches target gender at high confidence
-function hasConfirmedTarget(
-  entries: readonly CellFaceEntry[],
-  settings: GazeGuardSettings,
-): boolean {
-  return entries.some(
-    (entry) =>
-      isTargetCellGender(entry, settings) &&
-      entry.genderScore >= Math.max(0.25, 0.7 - settings.strictness * 0.4),
-  );
-}
-
-async function runBatchedGenderStage(
+function collectFlatBatchFaces(
   bitmaps: readonly ImageBitmap[],
-  groupedFaces: CellFaceEntry[][],
-): Promise<void> {
-  const flatEntries: CellFaceEntry[] = [];
+  groupedFaces: readonly CellFaceEntry[][],
+): {
+  flatEntries: { entry: CellFaceEntry; bitmap: ImageBitmap }[];
+  batchItems: BatchGenderItem[];
+} {
+  const flatEntries: { entry: CellFaceEntry; bitmap: ImageBitmap }[] = [];
   const batchItems: BatchGenderItem[] = [];
 
   for (const [cellIdx, bucket] of groupedFaces.entries()) {
@@ -239,164 +96,62 @@ async function runBatchedGenderStage(
     if (!bitmap) continue;
     for (const entry of bucket) {
       if (flatEntries.length >= 24) break;
-      flatEntries.push(entry);
+      flatEntries.push({ entry, bitmap });
       batchItems.push({
         source: bitmap,
-        box: [
-          entry.normBox.x * bitmap.width,
-          entry.normBox.y * bitmap.height,
-          entry.normBox.width * bitmap.width,
-          entry.normBox.height * bitmap.height,
-        ],
+        box: toBitmapBox(entry.normBox, bitmap),
         keypoints: scaleKeypoints(entry.normKeypoints, bitmap),
       });
     }
   }
+  return { flatEntries, batchItems };
+}
+
+// Run batched InsightFace genderage and batched MobileNetV4 FairFace verification on full-res bitmaps
+async function runBatchedGenderStage(
+  bitmaps: readonly ImageBitmap[],
+  groupedFaces: CellFaceEntry[][],
+  settings: GazeGuardSettings,
+): Promise<void> {
+  const { flatEntries, batchItems } = collectFlatBatchFaces(
+    bitmaps,
+    groupedFaces,
+  );
   if (batchItems.length === 0) return;
 
-  // Crop from full-resolution bitmaps using 5-point alignment for sharp gender classification
   const predictions = await classifyFaceBatchGenderAge(batchItems);
-  for (const [idx, entry] of flatEntries.entries()) {
+  const headTargets: CellFaceEntry[] = [];
+  const headCrops: HeadCropRect[] = [];
+
+  for (const [idx, item] of flatEntries.entries()) {
     const pred = predictions.at(idx);
     if (!pred) continue;
-    entry.gender = pred.gender;
-    entry.genderScore = pred.genderScore;
-    entry.age = pred.age;
-  }
-}
+    item.entry.gender = pred.gender;
+    item.entry.genderScore = pred.genderScore;
+    item.entry.probFemale = pred.probFemale;
+    item.entry.age = pred.age;
 
-async function checkFairFaceIfNeeded(
-  bitmap: ImageBitmap | undefined,
-  settings: GazeGuardSettings,
-  entries: readonly CellFaceEntry[],
-): Promise<void> {
-  if (!bitmap || !settings.blurFemaleFaces || settings.blurMaleFaces) return;
-  for (const entry of entries) {
-    if (entry.gender === "female" || entry.genderScore >= 0.85) continue;
-    const [bx, by, bw, bh] = entry.face.box;
-    const scaleX = bitmap.width / ATLAS_SIZE;
-    const scaleY = bitmap.height / ATLAS_SIZE;
-    const isFemale = await verifyFemaleWithHeadModel(bitmap, [
-      bx * scaleX,
-      by * scaleY,
-      bw * scaleX,
-      bh * scaleY,
-    ]);
-    if (isFemale) {
-      entry.gender = "female";
-      entry.genderScore = 0.78;
-      return;
-    }
-  }
-}
-
-// Resolve uncertain cells via NSFW thresholds, FairFace fallback, or YOLO flag
-async function resolveUncertainCell(
-  bitmap: ImageBitmap | undefined,
-  settings: GazeGuardSettings,
-  nsfw: NsfwScores,
-  entries: readonly CellFaceEntry[],
-): Promise<{ prediction: RawPrediction; needsYolo: boolean }> {
-  const nsfwMatched =
-    settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
-  const isFlatDrawing =
-    entries.length === 0 && nsfw.drawing >= 0.75 && !nsfwMatched;
-  if (isFlatDrawing) {
-    return { prediction: { nsfw, faces: [] }, needsYolo: false };
-  }
-
-  await checkFairFaceIfNeeded(bitmap, settings, entries);
-
-  return {
-    prediction: { nsfw, faces: entries.map((e) => toFaceSummary(e)) },
-    needsYolo:
-      !nsfwMatched && entries.length === 0 && settings.strictness >= 0.45,
-  };
-}
-
-// Fallback to YOLOv10n full-body + upper-body gender when no faces were detected in a cell
-async function applyAtlasYoloFallback(input: {
-  bitmaps: readonly ImageBitmap[];
-  atlasCanvas: HTMLCanvasElement;
-  cells: readonly AtlasCell[];
-  needYoloIndices: readonly number[];
-  predictions: RawPrediction[];
-}): Promise<void> {
-  if (input.needYoloIndices.length === 0) return;
-
-  const persons = await detectPersonsYolo(input.atlasCanvas);
-  const needSet = new Set(input.needYoloIndices);
-  for (const person of persons) {
-    const mapped = mapBoxToCell(person.box, input.cells);
-    if (!mapped || !needSet.has(mapped.cellIndex)) continue;
-    const cellBitmap = input.bitmaps.at(mapped.cellIndex);
-    const upper = cellBitmap
-      ? await classifyUpperBodyGender(cellBitmap, mapped.localBox)
-      : { gender: "unknown" as const, genderScore: 0.04 };
-    const target = input.predictions.at(mapped.cellIndex);
-    target?.faces.push({
-      confidence: person.confidence,
-      gender: upper.gender,
-      genderScore: upper.genderScore,
-      age: 25,
-      boxAreaRatio: mapped.localBox.width * mapped.localBox.height,
-      box: mapped.localBox,
-    });
-  }
-}
-
-async function verifyUncertainCells(input: {
-  bitmaps: readonly ImageBitmap[];
-  atlasCanvas: HTMLCanvasElement;
-  cells: readonly AtlasCell[];
-  groupedFaces: CellFaceEntry[][];
-  settings: GazeGuardSettings;
-}): Promise<RawPrediction[]> {
-  const predictions = Array.from<RawPrediction>({
-    length: input.bitmaps.length,
-  });
-  const uncertainIndices: number[] = [];
-  const uncertainBitmaps: ImageBitmap[] = [];
-
-  for (const [idx, bitmap] of input.bitmaps.entries()) {
-    const entries = input.groupedFaces.at(idx) ?? [];
-    if (hasConfirmedTarget(entries, input.settings)) {
-      predictions.splice(idx, 1, {
-        nsfw: ZERO_NSFW,
-        faces: entries.map((e) => toFaceSummary(e)),
-      });
-    } else {
-      uncertainIndices.push(idx);
-      uncertainBitmaps.push(bitmap);
+    // Crop from full-resolution bitmap using cell-local normBox so coordinates never drift
+    if (shouldVerifyFaceWithHead(pred.probFemale, settings)) {
+      headTargets.push(item.entry);
+      headCrops.push(
+        buildFaceHeadCrop(
+          item.bitmap,
+          toBitmapBox(item.entry.normBox, item.bitmap),
+        ),
+      );
     }
   }
 
-  // Batch NSFW classification once across all cells not yet confirmed by face+gender
-  const nsfwResults = await classifyNsfwBatch(uncertainBitmaps);
-  const needYoloIndices: number[] = [];
-
-  for (const [pos, cellIdx] of uncertainIndices.entries()) {
-    const nsfw = nsfwResults.at(pos) ?? ZERO_NSFW;
-    const entries = input.groupedFaces.at(cellIdx) ?? [];
-    const checked = await resolveUncertainCell(
-      input.bitmaps.at(cellIdx),
-      input.settings,
-      nsfw,
-      entries,
-    );
-    predictions.splice(cellIdx, 1, checked.prediction);
-    if (checked.needsYolo) needYoloIndices.push(cellIdx);
+  const headResults = await classifyHeadBatchGender(headCrops);
+  for (const [pos, entry] of headTargets.entries()) {
+    const head = headResults.at(pos);
+    if (!head) continue;
+    const fused = fuseGenderProbabilities(entry.probFemale, head.femaleProb);
+    entry.gender = fused.gender;
+    entry.genderScore = fused.genderScore;
+    entry.probFemale = fused.probFemale;
   }
-
-  // Run one single YOLO pass across the atlas if any 0-face cell remains unflagged
-  await applyAtlasYoloFallback({
-    bitmaps: input.bitmaps,
-    atlasCanvas: input.atlasCanvas,
-    cells: input.cells,
-    needYoloIndices,
-    predictions,
-  });
-  return predictions;
 }
 
 function toFaceSummary(entry: CellFaceEntry): DetectedFaceSummary {
@@ -410,22 +165,228 @@ function toFaceSummary(entry: CellFaceEntry): DetectedFaceSummary {
   };
 }
 
-interface DecodedBatchItem {
-  idx: number;
-  item: AnalyzeMediaRequest;
-  bitmap: ImageBitmap;
+interface UpperCheckItem {
+  cellIndex: number;
+  person: PersonDetection;
+  crop: HeadCropRect;
 }
 
-// Partition batch items into cached hits and uncached requests needing inference
-function collectCachedAndPending(
+// Match faces to cell person boxes and collect remaining unclaimed persons for upper-body checks
+function collectCellUpperChecks(input: {
+  cellIdx: number;
+  cellPersons: readonly PersonDetection[];
+  faceEntries: readonly CellFaceEntry[];
+  prediction: RawPrediction;
+  bitmap: ImageBitmap;
+  upperChecks: UpperCheckItem[];
+}): void {
+  const claimed = new Set<number>();
+  for (const [fIdx, entry] of input.faceEntries.entries()) {
+    const pIdx = findMatchingPersonIndex(entry.normBox, input.cellPersons);
+    const matched = pIdx >= 0 ? input.cellPersons.at(pIdx) : undefined;
+    const summary = input.prediction.faces.at(fIdx);
+    if (pIdx >= 0 && matched && summary) {
+      claimed.add(pIdx);
+      summary.box = unionBoxes(matched.box, padFaceBox(entry.normBox));
+    }
+  }
+
+  for (const [pIdx, person] of input.cellPersons.entries()) {
+    if (
+      claimed.has(pIdx) ||
+      input.upperChecks.length >= MAX_BATCH_UPPER_CHECKS
+    ) {
+      continue;
+    }
+    input.upperChecks.push({
+      cellIndex: input.cellIdx,
+      person,
+      crop: buildUpperBodyCrop(input.bitmap, person.box),
+    });
+  }
+}
+
+// Classify all unclaimed people across the batch in one MobileNetV4 call and attach results
+async function classifyAndAttachUpperChecks(
+  upperChecks: readonly UpperCheckItem[],
+  predictions: RawPrediction[],
+): Promise<void> {
+  const upperResults = await classifyHeadBatchGender(
+    upperChecks.map((item) => item.crop),
+  );
+  for (const [pos, item] of upperChecks.entries()) {
+    const upper = upperResults.at(pos);
+    predictions.at(item.cellIndex)?.faces.push({
+      confidence: item.person.confidence,
+      gender: upper?.gender ?? "unknown",
+      genderScore: upper?.genderScore ?? 0.04,
+      age: 25,
+      boxAreaRatio: item.person.box.width * item.person.box.height,
+      box: item.person.box,
+    });
+  }
+}
+
+// Map atlas YOLOv10n detections into cells, tighten face body boxes, and batch-classify unclaimed persons
+async function applyAtlasYoloStage(input: {
+  bitmaps: readonly ImageBitmap[];
+  atlasCanvas: HTMLCanvasElement;
+  cells: readonly AtlasCell[];
+  groupedFaces: readonly CellFaceEntry[][];
+  needYoloIndices: readonly number[];
+  predictions: RawPrediction[];
+}): Promise<void> {
+  if (input.needYoloIndices.length === 0) return;
+
+  const atlasPersons = await detectPersonsYolo(
+    input.atlasCanvas,
+    ATLAS_YOLO_MIN_BOX,
+  );
+  const personsByCell = groupAtlasPersonsByCell(
+    atlasPersons,
+    input.cells,
+    new Set(input.needYoloIndices),
+  );
+  const upperChecks: UpperCheckItem[] = [];
+
+  for (const cellIdx of input.needYoloIndices) {
+    const cellPersons = personsByCell.at(cellIdx) ?? [];
+    const prediction = input.predictions.at(cellIdx);
+    const bitmap = input.bitmaps.at(cellIdx);
+    if (!prediction || !bitmap || cellPersons.length === 0) continue;
+    collectCellUpperChecks({
+      cellIdx,
+      cellPersons,
+      faceEntries: input.groupedFaces.at(cellIdx) ?? [],
+      prediction,
+      bitmap,
+      upperChecks,
+    });
+  }
+  await classifyAndAttachUpperChecks(upperChecks, input.predictions);
+}
+
+// Decide whether a batch cell still requires a YOLOv10n person-detection pass
+function needsCellYolo(
+  prediction: RawPrediction,
+  settings: GazeGuardSettings,
+): boolean {
+  if (settings.blurMode === "region") return true;
+  const nsfwMatched =
+    settings.blurNsfw &&
+    evaluateNsfw(prediction.nsfw, settings.strictness).matched;
+  const isFlatDrawing =
+    prediction.faces.length === 0 &&
+    prediction.nsfw.drawing >= 0.72 &&
+    !nsfwMatched;
+  return !nsfwMatched && !isFlatDrawing && settings.strictness >= 0.45;
+}
+
+async function resolveBatchCells(input: {
+  bitmaps: readonly ImageBitmap[];
+  atlasCanvas: HTMLCanvasElement;
+  cells: readonly AtlasCell[];
+  groupedFaces: CellFaceEntry[][];
+  settings: GazeGuardSettings;
+}): Promise<RawPrediction[]> {
+  const predictions = Array.from<RawPrediction>({
+    length: input.bitmaps.length,
+  });
+  const uncertainIndices: number[] = [];
+  const uncertainBitmaps: ImageBitmap[] = [];
+
+  for (const [idx, bitmap] of input.bitmaps.entries()) {
+    const summaries = (input.groupedFaces.at(idx) ?? []).map((entry) =>
+      toFaceSummary(entry),
+    );
+    const confirmed =
+      input.settings.blurMode === "full" &&
+      evaluateFaces(summaries, input.settings).matched;
+    predictions.splice(idx, 1, { nsfw: ZERO_NSFW, faces: summaries });
+    if (!confirmed) {
+      uncertainIndices.push(idx);
+      uncertainBitmaps.push(bitmap);
+    }
+  }
+
+  // Run NSFW only for cells not already confirmed by face policy
+  const nsfwResults = input.settings.blurNsfw
+    ? await classifyNsfwBatch(uncertainBitmaps)
+    : uncertainBitmaps.map(() => ZERO_NSFW);
+
+  const needYoloIndices: number[] = [];
+  for (const [pos, cellIdx] of uncertainIndices.entries()) {
+    const prediction = predictions.at(cellIdx);
+    if (!prediction) continue;
+    prediction.nsfw = nsfwResults.at(pos) ?? ZERO_NSFW;
+    if (needsCellYolo(prediction, input.settings)) {
+      needYoloIndices.push(cellIdx);
+    }
+  }
+
+  await applyAtlasYoloStage({
+    bitmaps: input.bitmaps,
+    atlasCanvas: input.atlasCanvas,
+    cells: input.cells,
+    groupedFaces: input.groupedFaces,
+    needYoloIndices,
+    predictions,
+  });
+  return predictions;
+}
+
+interface PendingUniqueItem {
+  item: AnalyzeMediaRequest;
+  slotIndices: number[];
+  resolveFlight: (raw: RawPrediction) => void;
+  rejectFlight: (reason: unknown) => void;
+}
+
+interface PartitionResult {
+  awaiting: { idx: number; promise: Promise<RawPrediction> }[];
+  uniqueToRun: PendingUniqueItem[];
+}
+
+function createFlightEntry(
+  item: AnalyzeMediaRequest,
+  slotIdx: number,
+  cacheable: boolean,
+): PendingUniqueItem {
+  let callbacks:
+    | { resolve: (raw: RawPrediction) => void; reject: (err: unknown) => void }
+    | undefined;
+  const flightPromise = new Promise<RawPrediction>((resolve, reject) => {
+    callbacks = { resolve, reject };
+  });
+
+  // Attach a noop rejection handler so unawaited in-flight errors never fire unhandledRejection
+  flightPromise.catch(() => false);
+  if (cacheable) inFlightRequests.set(item.key, flightPromise);
+  return {
+    item,
+    slotIndices: [slotIdx],
+    resolveFlight: (raw) => {
+      callbacks?.resolve(raw);
+    },
+    rejectFlight: (reason) => {
+      callbacks?.reject(reason);
+    },
+  };
+}
+
+// Resolve cached hits immediately, attach to in-flight deduplication, and coalesce duplicate batch keys
+function partitionBatchItems(
   items: readonly AnalyzeMediaRequest[],
   settings: GazeGuardSettings,
   results: AnalyzeMediaResponse[],
-): { idx: number; item: AnalyzeMediaRequest }[] {
-  const uncached: { idx: number; item: AnalyzeMediaRequest }[] = [];
+): PartitionResult {
+  const awaiting: { idx: number; promise: Promise<RawPrediction> }[] = [];
+  const uniqueToRun: PendingUniqueItem[] = [];
+  const batchByKey = new Map<string, PendingUniqueItem>();
+
   for (const [idx, item] of items.entries()) {
-    const cachedRaw =
-      item.mediaKind === "video" ? undefined : predictionCache.get(item.key);
+    const cacheable = item.mediaKind !== "video";
+    const cachedRaw = cacheable ? predictionCache.get(item.key) : undefined;
     if (cachedRaw) {
       results.splice(idx, 1, {
         ok: true,
@@ -434,65 +395,186 @@ function collectCachedAndPending(
         cached: true,
         latencyMs: 0,
       });
-    } else {
-      uncached.push({ idx, item });
+      continue;
     }
+
+    const existingFlight = cacheable
+      ? inFlightRequests.get(item.key)
+      : undefined;
+    if (existingFlight) {
+      awaiting.push({ idx, promise: existingFlight });
+      continue;
+    }
+
+    const sameBatch = cacheable ? batchByKey.get(item.key) : undefined;
+    if (sameBatch) {
+      sameBatch.slotIndices.push(idx);
+      continue;
+    }
+
+    const entry = createFlightEntry(item, idx, cacheable);
+    uniqueToRun.push(entry);
+    if (cacheable) batchByKey.set(item.key, entry);
   }
-  return uncached;
+
+  return { awaiting, uniqueToRun };
 }
 
-function collectDecodedBitmaps(
-  uncached: readonly { idx: number; item: AnalyzeMediaRequest }[],
+function makeErrorResponse(
+  error: string,
+  startedAt: number,
+): AnalyzeMediaResponse {
+  return {
+    ok: false,
+    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    cached: false,
+    latencyMs: Math.round(performance.now() - startedAt),
+    error,
+  };
+}
+
+// Settle batch slots that attached to an already-running in-flight prediction
+async function resolveAwaitingFlights(
+  awaiting: readonly { idx: number; promise: Promise<RawPrediction> }[],
+  settings: GazeGuardSettings,
+  results: AnalyzeMediaResponse[],
+  startedAt: number,
+): Promise<void> {
+  const settled = await Promise.allSettled(
+    awaiting.map((entry) => entry.promise),
+  );
+  for (const [pos, entry] of awaiting.entries()) {
+    const outcome = settled.at(pos);
+    if (outcome?.status === "fulfilled") {
+      results.splice(entry.idx, 1, {
+        ok: true,
+        decision: evaluatePrediction(outcome.value, settings),
+        raw: outcome.value,
+        cached: true,
+        latencyMs: Math.round(performance.now() - startedAt),
+      });
+    } else {
+      results.splice(
+        entry.idx,
+        1,
+        makeErrorResponse("In-flight inference failed", startedAt),
+      );
+    }
+  }
+}
+
+interface DecodedUniqueItem {
+  pending: PendingUniqueItem;
+  bitmap: ImageBitmap;
+}
+
+function collectDecodedUnique(
+  uniqueToRun: readonly PendingUniqueItem[],
   decoded: readonly PromiseSettledResult<ImageBitmap>[],
   results: AnalyzeMediaResponse[],
   startedAt: number,
-): DecodedBatchItem[] {
-  const validItems: DecodedBatchItem[] = [];
-  for (const [pos, entry] of uncached.entries()) {
+): DecodedUniqueItem[] {
+  const valid: DecodedUniqueItem[] = [];
+  for (const [pos, pending] of uniqueToRun.entries()) {
     const outcome = decoded.at(pos);
     if (outcome?.status === "fulfilled") {
-      validItems.push({ ...entry, bitmap: outcome.value });
-    } else {
-      results.splice(entry.idx, 1, {
-        ok: false,
-        decision: { shouldBlur: false, reason: "error", confidence: 0 },
-        cached: false,
-        latencyMs: Math.round(performance.now() - startedAt),
-        error: "Bitmap decode failed",
-      });
+      valid.push({ pending, bitmap: outcome.value });
+      continue;
+    }
+    inFlightRequests.delete(pending.item.key);
+    pending.rejectFlight(new Error("Bitmap decode failed"));
+    for (const slotIdx of pending.slotIndices) {
+      results.splice(
+        slotIdx,
+        1,
+        makeErrorResponse("Bitmap decode failed", startedAt),
+      );
     }
   }
-  return validItems;
+  return valid;
 }
 
-interface StoreBatchInput {
-  validItems: readonly DecodedBatchItem[];
+// Run either the lightweight NSFW-only batch or the full 640x640 2x2 Spatial Atlas pipeline
+async function runBatchInference(
+  valid: readonly DecodedUniqueItem[],
+  settings: GazeGuardSettings,
+): Promise<RawPrediction[]> {
+  const bitmaps = valid.map((entry) => entry.bitmap);
+  const needsPeople = settings.blurFemaleFaces || settings.blurMaleFaces;
+
+  if (!needsPeople) {
+    const nsfwScores = settings.blurNsfw
+      ? await classifyNsfwBatch(bitmaps)
+      : bitmaps.map(() => ZERO_NSFW);
+    return nsfwScores.map((nsfw) => ({ nsfw, faces: [] }));
+  }
+
+  const { canvas: atlas, cells } = packAtlas(bitmaps);
+  const scrfdResult = await detectFacesScrfd(atlas, ATLAS_SIZE);
+  const groupedFaces = groupScrfdFacesByCell(scrfdResult.faces, cells);
+  await runBatchedGenderStage(bitmaps, groupedFaces, settings);
+  return resolveBatchCells({
+    bitmaps,
+    atlasCanvas: atlas,
+    cells,
+    groupedFaces,
+    settings,
+  });
+}
+
+// Store batch predictions in cache, settle deduplicated flights, and fill ordered slots
+function commitBatchPredictions(input: {
+  valid: readonly DecodedUniqueItem[];
   rawList: readonly RawPrediction[];
   settings: GazeGuardSettings;
   results: AnalyzeMediaResponse[];
-  elapsed: number;
-}
-
-// Persist computed batch predictions in cache and populate ordered response slots
-function storeBatchResults(input: StoreBatchInput): void {
-  for (const [pos, entry] of input.validItems.entries()) {
+  perItemMs: number;
+}): void {
+  const needsPeople =
+    input.settings.blurFemaleFaces || input.settings.blurMaleFaces;
+  for (const [pos, entry] of input.valid.entries()) {
     const raw = input.rawList.at(pos);
     if (!raw) continue;
-    if (entry.item.mediaKind !== "video") {
-      if (raw.nsfw === ZERO_NSFW) markPartialPredictionKey(entry.item.key);
-      predictionCache.set(entry.item.key, raw);
+    const key = entry.pending.item.key;
+    if (entry.pending.item.mediaKind !== "video") {
+      if (!needsPeople || raw.nsfw === ZERO_NSFW) {
+        markPartialPredictionKey(key);
+      }
+      predictionCache.set(key, raw);
+      inFlightRequests.delete(key);
     }
-    input.results.splice(entry.idx, 1, {
-      ok: true,
-      decision: evaluatePrediction(raw, input.settings),
-      raw,
-      cached: false,
-      latencyMs: input.elapsed,
-    });
+    entry.pending.resolveFlight(raw);
+
+    const decision = evaluatePrediction(raw, input.settings);
+    for (const [dupPos, slotIdx] of entry.pending.slotIndices.entries()) {
+      input.results.splice(slotIdx, 1, {
+        ok: true,
+        decision,
+        raw,
+        cached: dupPos > 0,
+        latencyMs: dupPos > 0 ? 0 : input.perItemMs,
+      });
+    }
   }
 }
 
-// Analyze up to 10 media requests using Spatial Atlas batching on GPU/WASM
+function failBatchEntries(
+  valid: readonly DecodedUniqueItem[],
+  error: unknown,
+  results: AnalyzeMediaResponse[],
+  startedAt: number,
+): void {
+  const message = error instanceof Error ? error.message : String(error);
+  for (const entry of valid) {
+    inFlightRequests.delete(entry.pending.item.key);
+    entry.pending.rejectFlight(error);
+    for (const slotIdx of entry.pending.slotIndices) {
+      results.splice(slotIdx, 1, makeErrorResponse(message, startedAt));
+    }
+  }
+}
+
+// Analyze up to 4 media requests using a crisp 640x640 2x2 Spatial Atlas with deduplication
 export async function analyzeBatchPayload(
   request: AnalyzeBatchRequest,
   settings: GazeGuardSettings,
@@ -510,8 +592,13 @@ export async function analyzeBatchPayload(
   }
 
   const results = Array.from<AnalyzeMediaResponse>({ length: items.length });
-  const uncached = collectCachedAndPending(items, settings, results);
-  if (uncached.length === 0) {
+  const { awaiting, uniqueToRun } = partitionBatchItems(
+    items,
+    settings,
+    results,
+  );
+  if (uniqueToRun.length === 0) {
+    await resolveAwaitingFlights(awaiting, settings, results, startedAt);
     return {
       ok: true,
       results,
@@ -521,46 +608,34 @@ export async function analyzeBatchPayload(
 
   const [, decoded] = await Promise.all([
     warmUpInferenceEngine(),
-    Promise.allSettled(uncached.map(({ item }) => decodeMediaBitmap(item))),
+    Promise.allSettled(uniqueToRun.map(({ item }) => decodeMediaBitmap(item))),
   ]);
-  const validItems = collectDecodedBitmaps(
-    uncached,
-    decoded,
-    results,
-    startedAt,
-  );
-  if (validItems.length === 0) {
-    return {
-      ok: true,
-      results,
-      batchLatencyMs: Math.round(performance.now() - startedAt),
-    };
-  }
+  const valid = collectDecodedUnique(uniqueToRun, decoded, results, startedAt);
 
   try {
-    // Pack decoded bitmaps into one Spatial Atlas and run batched SCRFD + GenderAge
-    const rawList = await serializeInference(async () => {
-      const bitmaps = validItems.map((v) => v.bitmap);
-      const { canvas: atlas, cells } = packAtlas(bitmaps);
-      const scrfdResult = await detectFacesScrfd(atlas);
-      const groupedFaces = groupScrfdFacesByCell(scrfdResult.faces, cells);
-      await runBatchedGenderStage(bitmaps, groupedFaces);
-      return verifyUncertainCells({
-        bitmaps,
-        atlasCanvas: atlas,
-        cells,
-        groupedFaces,
-        settings,
-      });
-    });
-
-    const elapsed = Math.round(performance.now() - startedAt);
-    storeBatchResults({ validItems, rawList, settings, results, elapsed });
-    return { ok: true, results, batchLatencyMs: elapsed };
+    if (valid.length > 0) {
+      const rawList = await withInferenceTimeout(
+        serializeInference(() => runBatchInference(valid, settings)),
+      );
+      const elapsed = Math.round(performance.now() - startedAt);
+      const perItemMs = Math.max(1, Math.round(elapsed / valid.length));
+      commitBatchPredictions({ valid, rawList, settings, results, perItemMs });
+    }
+  } catch (error) {
+    failBatchEntries(valid, error, results, startedAt);
   } finally {
     // Release decoded GPU/offscreen bitmaps immediately after batch inference
-    for (const entry of validItems) {
+    for (const entry of valid) {
       entry.bitmap.close();
     }
   }
+
+  if (awaiting.length > 0) {
+    await resolveAwaitingFlights(awaiting, settings, results, startedAt);
+  }
+  return {
+    ok: true,
+    results,
+    batchLatencyMs: Math.round(performance.now() - startedAt),
+  };
 }

@@ -9,10 +9,11 @@ import type {
 export const SETTINGS_STORAGE_KEY = "gazeguard:settings";
 export const STATS_STORAGE_KEY = "gazeguard:stats";
 
-// Default configuration values for new installations
+// Default configuration values for new installations favoring zero-leak full blur
 export const DEFAULT_SETTINGS: GazeGuardSettings = {
   status: "active",
   preset: "balanced",
+  blurMode: "full",
   blurImages: true,
   blurVideos: true,
   blurBackgrounds: true,
@@ -67,12 +68,14 @@ export const PRESET_OVERRIDES: Record<
   },
 };
 
-// Inference and caching limits shared across offscreen and content pipelines
+// Inference, resolution, and caching limits shared across offscreen and content pipelines
 export const MODEL_INPUT_SIZE = 224;
-export const FACE_INPUT_SIZE = 448;
-export const MAX_CAPTURE_DIMENSION = 480;
-export const MAX_BATCH_SIZE = 10;
+export const SCRFD_VIDEO_SIZE = 384;
+export const SCRFD_SINGLE_SIZE = 480;
+export const SCRFD_ATLAS_SIZE = 640;
+export const MAX_CAPTURE_DIMENSION = 512;
+export const MAX_BATCH_SIZE = 4;
 export const INFERENCE_CACHE_LIMIT = 2000;
-export const INFERENCE_TIMEOUT_MS = 20_000;
+export const INFERENCE_TIMEOUT_MS = 18_000;
 export const VIDEO_POSITIVE_THRESHOLD = 1;
 export const VIDEO_NEGATIVE_THRESHOLD = 4;

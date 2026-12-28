@@ -1,4 +1,4 @@
-// Unit tests for NSFW and face classification policy thresholds.
+// Unit tests for NSFW, face classification, and full vs region blur policy evaluation.
 
 import { describe, expect, it } from "bun:test";
 
@@ -44,6 +44,16 @@ describe("evaluateNsfw", () => {
     );
 
     expect(result.matched).toBe(false);
+  });
+
+  // Catch combined suggestive + explicit mass when neutral probability is low
+  it("flags combined suggestive and explicit probability mass when neutral is low", () => {
+    const result = evaluateNsfw(
+      { porn: 0.2, hentai: 0.05, sexy: 0.34, neutral: 0.35, drawing: 0.06 },
+      0.6,
+    );
+
+    expect(result.matched).toBe(true);
   });
 });
 
@@ -91,7 +101,7 @@ describe("evaluateFaces", () => {
     expect(result.matched).toBe(true);
   });
 
-  it("handles Human genderScore scale and skips young children in balanced mode", () => {
+  it("handles margin genderScore scale and skips young children in modest mode", () => {
     const adultResult = evaluateFaces(
       [
         {
@@ -167,9 +177,8 @@ describe("evaluateFaces", () => {
   });
 });
 
-// Verify instant policy re-evaluation without re-running model inference
+// Verify instant policy re-evaluation and full vs region blur mode handling
 describe("evaluatePrediction", () => {
-  // Confirm toggling blurMaleFaces flips decision immediately
   it("re-evaluates raw predictions cleanly when settings change", () => {
     const raw: RawPrediction = {
       nsfw: CLEAN_NSFW,
@@ -184,7 +193,6 @@ describe("evaluatePrediction", () => {
       ],
     };
 
-    // Default disables male face blurring while explicit toggle enables it
     expect(evaluatePrediction(raw, DEFAULT_SETTINGS).shouldBlur).toBe(false);
     expect(
       evaluatePrediction(raw, { ...DEFAULT_SETTINGS, blurMaleFaces: true })
@@ -192,25 +200,31 @@ describe("evaluatePrediction", () => {
     ).toBe(true);
   });
 
-  // Verify targeted bounding regions are returned for face hits and omitted for whole-image NSFW hits
-  it("returns regions only for face decisions and omits them for nsfw decisions", () => {
+  // Verify regions are emitted only in region mode for face hits and omitted in full or NSFW hits
+  it("returns regions only in region blurMode for face hits and omits them for full or nsfw", () => {
     const faceBox = { x: 0.2, y: 0.1, width: 0.3, height: 0.35 };
-    const faceDecision = evaluatePrediction(
-      {
-        nsfw: CLEAN_NSFW,
-        faces: [
-          {
-            confidence: 0.9,
-            gender: "female",
-            genderScore: 0.85,
-            age: 26,
-            boxAreaRatio: 0.12,
-            box: faceBox,
-          },
-        ],
-      },
-      DEFAULT_SETTINGS,
-    );
+    const faceRaw: RawPrediction = {
+      nsfw: CLEAN_NSFW,
+      faces: [
+        {
+          confidence: 0.9,
+          gender: "female",
+          genderScore: 0.85,
+          age: 26,
+          boxAreaRatio: 0.12,
+          box: faceBox,
+        },
+      ],
+    };
+
+    const fullModeDecision = evaluatePrediction(faceRaw, {
+      ...DEFAULT_SETTINGS,
+      blurMode: "full",
+    });
+    const regionModeDecision = evaluatePrediction(faceRaw, {
+      ...DEFAULT_SETTINGS,
+      blurMode: "region",
+    });
     const nsfwDecision = evaluatePrediction(
       {
         nsfw: {
@@ -220,23 +234,15 @@ describe("evaluatePrediction", () => {
           neutral: 0.03,
           drawing: 0.02,
         },
-        faces: [
-          {
-            confidence: 0.9,
-            gender: "female",
-            genderScore: 0.85,
-            age: 26,
-            boxAreaRatio: 0.12,
-            box: faceBox,
-          },
-        ],
+        faces: faceRaw.faces,
       },
-      DEFAULT_SETTINGS,
+      { ...DEFAULT_SETTINGS, blurMode: "region" },
     );
 
-    // Confirm face hits include bounding regions while whole-image NSFW omits regions
-    expect(faceDecision.reason).toBe("face");
-    expect(faceDecision.regions).toEqual([faceBox]);
+    expect(fullModeDecision.reason).toBe("face");
+    expect(fullModeDecision.regions).toBeUndefined();
+    expect(regionModeDecision.reason).toBe("face");
+    expect(regionModeDecision.regions).toEqual([faceBox]);
     expect(nsfwDecision.reason).toBe("nsfw");
     expect(nsfwDecision.regions).toBeUndefined();
   });

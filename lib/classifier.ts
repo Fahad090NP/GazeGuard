@@ -11,7 +11,7 @@ import type {
 
 const MIN_ADULT_AGE = 12;
 
-// Evaluate NSFW probabilities while suppressing false positives on neutral/drawing media
+// Evaluate NSFW probabilities using margin-aware suggestive rules and drawing protection
 export function evaluateNsfw(
   scores: NsfwScores,
   strictness: number,
@@ -27,11 +27,18 @@ export function evaluateNsfw(
     return { matched: false, confidence: 0 };
   }
 
-  const sexyThreshold = Math.max(0.22, 0.72 - strictness * 0.48);
-  const neutralRatio = Math.max(0.35, 0.95 - strictness * 0.55);
+  const sexyThreshold = Math.max(0.18, 0.68 - strictness * 0.48);
+  const neutralRatio = Math.max(0.32, 0.92 - strictness * 0.55);
   const outweighsNeutral = scores.sexy > scores.neutral * neutralRatio;
   if (scores.sexy >= sexyThreshold && outweighsNeutral) {
     return { matched: true, confidence: scores.sexy };
+  }
+
+  // Catch combined suggestive + explicit probability mass when neutral confidence is low
+  const combinedNsfw = explicitScore + scores.sexy;
+  const combinedThreshold = Math.max(0.34, 0.78 - strictness * 0.45);
+  if (combinedNsfw >= combinedThreshold && scores.neutral < 0.45) {
+    return { matched: true, confidence: Math.min(1, combinedNsfw) };
   }
 
   return { matched: false, confidence: 0 };
@@ -50,7 +57,7 @@ function isAmbiguousFemaleFallback(
     return false;
   }
 
-  // Blur near-50/50 borderline detections in balanced mode and wider ambiguity at high strictness
+  // Blur near-50/50 borderline detections in modest mode and wider ambiguity at high strictness
   let ambiguousLimit = 0.08;
   if (settings.strictness >= 0.85) {
     ambiguousLimit = 0.18;
@@ -102,7 +109,7 @@ export function evaluateFaces(
   const minAreaRatio = Math.max(0.0003, 0.0018 - settings.strictness * 0.0018);
   const faceThreshold = Math.max(0.22, 0.52 - settings.strictness * 0.3);
 
-  // Calibrated to 2 * |p - 0.5| from InsightFace genderage.onnx
+  // Calibrated to 2 * |p - 0.5| from fused genderage + MobileNetV4 FairFace probabilities
   const genderThreshold = Math.max(0.02, 0.06 - settings.strictness * 0.04);
   let bestConfidence = 0;
   const regions: NormalizedBox[] = [];
@@ -128,7 +135,7 @@ export function evaluateFaces(
   return { matched: bestConfidence > 0, confidence: bestConfidence, regions };
 }
 
-// Combine NSFW and face policies into a single deterministic decision
+// Combine NSFW and face policies into a deterministic full-element or region decision
 export function evaluatePrediction(
   raw: RawPrediction,
   settings: GazeGuardSettings,
@@ -142,11 +149,14 @@ export function evaluatePrediction(
 
   const face = evaluateFaces(raw.faces, settings);
   if (face.matched) {
+    // Emit bounding regions only when region-overlay blur mode is active
+    const includeRegions =
+      settings.blurMode === "region" && face.regions.length > 0;
     return {
       shouldBlur: true,
       reason: "face",
       confidence: face.confidence,
-      ...(face.regions.length > 0 ? { regions: face.regions } : {}),
+      ...(includeRegions ? { regions: face.regions } : {}),
     };
   }
 

@@ -1,17 +1,32 @@
-// Local WebGPU/WASM ORT inference engine combining SCRFD face, YOLO body, gender, and MobileNetV4 NSFW.
+// Local WebGPU/WASM ORT inference engine combining SCRFD, GenderAge, MobileNetV4, and YOLOv10n.
 
-import { evaluateNsfw, evaluatePrediction } from "./classifier.ts";
-import { INFERENCE_CACHE_LIMIT } from "./constants.ts";
+import {
+  evaluateFaces,
+  evaluateNsfw,
+  evaluatePrediction,
+} from "./classifier.ts";
+import {
+  INFERENCE_CACHE_LIMIT,
+  INFERENCE_TIMEOUT_MS,
+  SCRFD_SINGLE_SIZE,
+  SCRFD_VIDEO_SIZE,
+} from "./constants.ts";
 import {
   detectFacesScrfd,
   getFaceDetectorSession,
   type ScrfdFaceDetection,
 } from "./faceDetector.ts";
-import { classifyFaceGenderAge, getGenderSession } from "./genderClassifier.ts";
 import {
-  classifyUpperBodyGender,
+  classifyFaceBatchGenderAge,
+  getGenderSession,
+  hasWebGpu,
+} from "./genderClassifier.ts";
+import {
+  buildFaceHeadCrop,
+  buildUpperBodyCrop,
+  classifyHeadBatchGender,
   getHeadGenderSession,
-  verifyFemaleWithHeadModel,
+  type HeadCropRect,
 } from "./headGenderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
 import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
@@ -30,13 +45,26 @@ import type {
   RawPrediction,
 } from "./types.ts";
 
-// LRU prediction cache and deduplication map for non-video media keys
+// Neutral fallback scores used when NSFW checks are skipped or disabled
+export const ZERO_NSFW: NsfwScores = {
+  drawing: 0,
+  hentai: 0,
+  neutral: 1,
+  porn: 0,
+  sexy: 0,
+};
+
+// LRU prediction cache and shared in-flight deduplication map for non-video media keys
 export const predictionCache = new LruCache<string, RawPrediction>(
   INFERENCE_CACHE_LIMIT,
 );
+export const inFlightRequests = new Map<string, Promise<RawPrediction>>();
 const partialCacheKeys = new Set<string>();
-const inFlightRequests = new Map<string, Promise<RawPrediction>>();
+const MAX_UPPER_BODY_CHECKS = 4;
+const CPU_VIDEO_YOLO_INTERVAL = 5;
+
 let warmupPromise: Promise<void> | undefined;
+let cpuVideoYoloCounter = 0;
 
 export function markPartialPredictionKey(key: string): void {
   partialCacheKeys.add(key);
@@ -49,16 +77,16 @@ export function purgePartialPredictionKeys(): void {
   partialCacheKeys.clear();
 }
 
-// Preload core ORT sessions once and lazy-warm heavier Stage-2 sessions in the background
+// Preload core ORT sessions once and lazy-warm Stage-2 sessions in the background
 export function warmUpInferenceEngine(): Promise<void> {
   warmupPromise ??= Promise.all([
-    getNsfwSession(),
     getFaceDetectorSession(),
     getGenderSession(),
+    getNsfwSession(),
   ])
     .then(() => {
-      void getPersonDetectorSession()
-        .then(() => getHeadGenderSession())
+      void getHeadGenderSession()
+        .then(() => getPersonDetectorSession())
         .catch(() => false);
     })
     .catch((error: unknown) => {
@@ -68,15 +96,15 @@ export function warmUpInferenceEngine(): Promise<void> {
   return warmupPromise;
 }
 
-interface LetterboxLayout {
+function clamp01(value: number): number {
+  return Math.min(1, Math.max(0, value));
+}
+
+export interface LetterboxLayout {
   offsetX: number;
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
 }
 
 function toRawNormalizedBox(
@@ -99,6 +127,17 @@ function toRawNormalizedBox(
   };
 }
 
+function toBitmapKeypoints(
+  keypoints: readonly (readonly [number, number])[],
+  layout: LetterboxLayout,
+  bitmap: ImageBitmap,
+): readonly (readonly [number, number])[] {
+  return keypoints.map(([kx, ky]) => [
+    clamp01((kx - layout.offsetX) / layout.targetWidth) * bitmap.width,
+    clamp01((ky - layout.offsetY) / layout.targetHeight) * bitmap.height,
+  ]);
+}
+
 // Expand unmatched face box downward and outward to cover torso and shoulders
 export function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
   const x = clamp01(face.x - face.width * 0.85);
@@ -113,7 +152,25 @@ export function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
   };
 }
 
-function findMatchingPersonIndex(
+// Merge two normalized boxes so hair and head never peek above a person box
+export function unionBoxes(a: NormalizedBox, b: NormalizedBox): NormalizedBox {
+  const x = Math.min(a.x, b.x);
+  const y = Math.min(a.y, b.y);
+  const right = Math.max(a.x + a.width, b.x + b.width);
+  const bottom = Math.max(a.y + a.height, b.y + b.height);
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+export function padFaceBox(face: NormalizedBox): NormalizedBox {
+  return {
+    x: clamp01(face.x - face.width * 0.25),
+    y: clamp01(face.y - face.height * 0.55),
+    width: Math.min(1, face.width * 1.5),
+    height: Math.min(1, face.height * 1.8),
+  };
+}
+
+export function findMatchingPersonIndex(
   face: NormalizedBox,
   persons: readonly PersonDetection[],
 ): number {
@@ -130,7 +187,7 @@ function findMatchingPersonIndex(
       fcx >= p.x - padX &&
       fcx <= p.x + p.width + padX &&
       fcy >= p.y - padY &&
-      fcy <= p.y + p.height * 0.55;
+      fcy <= p.y + p.height * 0.58;
     if (!contains) continue;
 
     // Prefer tightest containing person box near the upper body
@@ -143,83 +200,31 @@ function findMatchingPersonIndex(
   return bestIdx;
 }
 
-interface SummarizeInput {
-  bitmap: ImageBitmap;
-  scrfdFaces: readonly ScrfdFaceDetection[];
-  scrfdCanvas: HTMLCanvasElement;
-  persons: readonly PersonDetection[];
-  layout: LetterboxLayout;
-  nsfw: NsfwScores;
-  settings: GazeGuardSettings;
+// Fuse fast InsightFace genderage probability with 92.7%-accurate MobileNetV4 FairFace probability
+export function fuseGenderProbabilities(
+  gaProbFemale: number,
+  headProbFemale: number,
+): { gender: "female" | "male"; genderScore: number; probFemale: number } {
+  const probFemale = clamp01(gaProbFemale * 0.35 + headProbFemale * 0.65);
+  const gender: "female" | "male" = probFemale >= 0.48 ? "female" : "male";
+  const genderScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
+  return { gender, genderScore, probFemale };
 }
 
-// Merge two normalized boxes so hair and head never peek above a person box
-function unionBoxes(a: NormalizedBox, b: NormalizedBox): NormalizedBox {
-  const x = Math.min(a.x, b.x);
-  const y = Math.min(a.y, b.y);
-  const right = Math.max(a.x + a.width, b.x + b.width);
-  const bottom = Math.max(a.y + a.height, b.y + b.height);
-  return { x, y, width: right - x, height: bottom - y };
-}
-
-function isHeadlessAllowed(
-  nsfw: NsfwScores,
+// Decide whether a fast genderage prediction is uncertain enough to warrant MobileNetV4 verification
+export function shouldVerifyFaceWithHead(
+  probFemale: number,
   settings: GazeGuardSettings,
 ): boolean {
-  return (
-    settings.strictness >= 0.75 ||
-    (settings.blurFemaleFaces && inputBothGenders(settings)) ||
-    nsfw.sexy + nsfw.porn + nsfw.hentai >= 0.2
-  );
-}
-
-function inputBothGenders(settings: GazeGuardSettings): boolean {
-  return settings.blurFemaleFaces && settings.blurMaleFaces;
-}
-
-interface UnclaimedPersonContext {
-  bitmap: ImageBitmap;
-  persons: readonly PersonDetection[];
-  nsfw: NsfwScores;
-  settings: GazeGuardSettings;
-  claimed: Set<number>;
-  summaries: DetectedFaceSummary[];
-}
-
-const MAX_UPPER_BODY_CHECKS = 6;
-
-// Classify unclaimed person boxes via upper-body ResNet-50 so back-turned and occluded females are caught
-async function addUnclaimedPersons(ctx: UnclaimedPersonContext): Promise<void> {
-  const allowHeadless = isHeadlessAllowed(ctx.nsfw, ctx.settings);
-  const needsGender =
-    ctx.settings.blurFemaleFaces || ctx.settings.blurMaleFaces;
-  let upperChecks = 0;
-
-  for (const [idx, person] of ctx.persons.entries()) {
-    if (ctx.claimed.has(idx)) continue;
-    if (needsGender && upperChecks < MAX_UPPER_BODY_CHECKS) {
-      upperChecks += 1;
-      const upper = await classifyUpperBodyGender(ctx.bitmap, person.box);
-      ctx.summaries.push({
-        confidence: person.confidence,
-        gender: upper.gender,
-        genderScore: upper.genderScore,
-        age: 25,
-        boxAreaRatio: person.box.width * person.box.height,
-        box: person.box,
-      });
-      continue;
-    }
-    if (!allowHeadless) continue;
-    ctx.summaries.push({
-      confidence: person.confidence,
-      gender: "unknown",
-      genderScore: 0.04,
-      age: 25,
-      boxAreaRatio: person.box.width * person.box.height,
-      box: person.box,
-    });
+  if (settings.blurFemaleFaces && settings.blurMaleFaces) return false;
+  if (settings.blurFemaleFaces) {
+    const upperBound = settings.strictness >= 0.75 ? 0.85 : 0.72;
+    return probFemale > 0.04 && probFemale < upperBound;
   }
+  if (settings.blurMaleFaces) {
+    return probFemale > 0.28 && probFemale < 0.96;
+  }
+  return false;
 }
 
 // Classify multiple bitmaps sequentially on the shared MobileNetV4 ONNX session
@@ -233,153 +238,207 @@ export async function classifyNsfwBatch(
   return scores;
 }
 
-interface ResolvedDemographic {
-  gender: "female" | "male" | "unknown";
-  genderScore: number;
-  age: number;
-  usedFairFace: boolean;
+function toPixelFaceBox(
+  box: NormalizedBox,
+  bitmap: ImageBitmap,
+): readonly [number, number, number, number] {
+  return [
+    box.x * bitmap.width,
+    box.y * bitmap.height,
+    box.width * bitmap.width,
+    box.height * bitmap.height,
+  ];
 }
 
-// Run fast 5-point aligned genderage first, then verify non-female hits with FairFace
-async function resolveFaceDemographics(
-  scrfdCanvas: HTMLCanvasElement,
-  face: ScrfdFaceDetection,
+interface FaceStageResult {
+  rawBoxes: NormalizedBox[];
+  summaries: DetectedFaceSummary[];
+}
+
+// Build final face summaries combining genderage age/prob with MobileNetV4 FairFace fusion
+function buildFaceSummaries(input: {
+  scrfdFaces: readonly ScrfdFaceDetection[];
+  rawBoxes: readonly NormalizedBox[];
+  gaPredictions: readonly {
+    gender: "male" | "female";
+    genderScore: number;
+    probFemale: number;
+    age: number;
+  }[];
+  headByIndex: ReadonlyMap<number, number>;
+}): DetectedFaceSummary[] {
+  return input.scrfdFaces.map((face, idx): DetectedFaceSummary => {
+    const normBox = input.rawBoxes.at(idx) ?? {
+      x: 0,
+      y: 0,
+      width: 0.1,
+      height: 0.1,
+    };
+    const ga = input.gaPredictions.at(idx);
+    const headProb = input.headByIndex.get(idx);
+    const resolved =
+      ga && headProb !== undefined
+        ? fuseGenderProbabilities(ga.probFemale, headProb)
+        : ga;
+
+    return {
+      confidence: face.confidence,
+      gender: resolved?.gender ?? "unknown",
+      genderScore: resolved?.genderScore ?? 0,
+      age: ga?.age ?? 0,
+      boxAreaRatio: normBox.width * normBox.height,
+      box: expandFaceToBodyBox(normBox),
+    };
+  });
+}
+
+// Classify all detected faces from the full-resolution bitmap using batched GenderAge + MobileNetV4
+async function classifyDetectedFaces(
+  bitmap: ImageBitmap,
+  scrfdFaces: readonly ScrfdFaceDetection[],
+  layout: LetterboxLayout,
   settings: GazeGuardSettings,
-  allowFairFace = true,
-): Promise<ResolvedDemographic> {
-  const prediction = await classifyFaceGenderAge(
-    scrfdCanvas,
-    face.box,
-    face.keypoints,
+): Promise<FaceStageResult> {
+  if (scrfdFaces.length === 0) return { rawBoxes: [], summaries: [] };
+
+  const rawBoxes = scrfdFaces.map((face) =>
+    toRawNormalizedBox(face.box, layout),
   );
+  const gaItems = scrfdFaces.map((face, idx) => {
+    const normBox = rawBoxes.at(idx) ?? { x: 0, y: 0, width: 1, height: 1 };
+    return {
+      source: bitmap,
+      box: toPixelFaceBox(normBox, bitmap),
+      keypoints: toBitmapKeypoints(face.keypoints, layout, bitmap),
+    };
+  });
 
-  // Re-verify ambiguous non-female faces using ResNet-50 head/hair classifier
-  if (
-    allowFairFace &&
-    settings.blurFemaleFaces &&
-    !settings.blurMaleFaces &&
-    prediction.gender !== "female" &&
-    prediction.genderScore < 0.92
-  ) {
-    const isFemale = await verifyFemaleWithHeadModel(scrfdCanvas, face.box);
-    if (isFemale) {
-      return {
-        ...prediction,
-        gender: "female",
-        genderScore: 0.78,
-        usedFairFace: true,
-      };
-    }
-    return { ...prediction, usedFairFace: true };
-  }
-  return { ...prediction, usedFairFace: false };
-}
+  const gaPredictions = await classifyFaceBatchGenderAge(gaItems);
+  const headIndices: number[] = [];
+  const headCrops: HeadCropRect[] = [];
 
-async function resolveAllFaceDemographics(
-  scrfdCanvas: HTMLCanvasElement,
-  faces: readonly ScrfdFaceDetection[],
-  settings: GazeGuardSettings,
-  needsGender: boolean,
-): Promise<ResolvedDemographic[]> {
-  const demographics: ResolvedDemographic[] = [];
-  let fairFaceCalls = 0;
-  let femaleCount = 0;
-
-  for (const face of faces) {
-    if (!needsGender) {
-      demographics.push({
-        gender: "unknown",
-        genderScore: 0,
-        age: 0,
-        usedFairFace: false,
-      });
+  for (const [idx, ga] of gaPredictions.entries()) {
+    const normBox = rawBoxes.at(idx);
+    if (!normBox || !shouldVerifyFaceWithHead(ga.probFemale, settings)) {
       continue;
     }
-
-    // Cap FairFace calls on dense multi-face collages once female targets are confirmed
-    const allowFairFace = !(
-      faces.length >= 6 &&
-      femaleCount >= 2 &&
-      fairFaceCalls >= 2
-    );
-    const result = await resolveFaceDemographics(
-      scrfdCanvas,
-      face,
-      settings,
-      allowFairFace,
-    );
-    if (result.gender === "female") femaleCount += 1;
-    if (result.usedFairFace) fairFaceCalls += 1;
-    demographics.push(result);
+    headIndices.push(idx);
+    headCrops.push(buildFaceHeadCrop(bitmap, toPixelFaceBox(normBox, bitmap)));
   }
-  return demographics;
+
+  // Batch all borderline faces into one WebGPU/WASM MobileNetV4 FairFace call
+  const headResults = await classifyHeadBatchGender(headCrops);
+  const headByIndex = new Map<number, number>();
+  for (const [pos, faceIdx] of headIndices.entries()) {
+    const head = headResults.at(pos);
+    if (head) headByIndex.set(faceIdx, head.femaleProb);
+  }
+
+  return {
+    rawBoxes,
+    summaries: buildFaceSummaries({
+      scrfdFaces,
+      rawBoxes,
+      gaPredictions,
+      headByIndex,
+    }),
+  };
 }
 
-// Combine SCRFD face boxes, 5-point aligned gender/age, and YOLOv10n full-body regions
-async function summarizeFacesAndBodies(
-  input: SummarizeInput,
-): Promise<DetectedFaceSummary[]> {
-  const needsGender = input.scrfdFaces.length > 0;
-  const rawFaces = input.scrfdFaces.map((face) => ({
-    face,
-    rawBox: toRawNormalizedBox(face.box, input.layout),
-  }));
-  const demographics = await resolveAllFaceDemographics(
-    input.scrfdCanvas,
-    input.scrfdFaces,
-    input.settings,
-    needsGender,
+function isHeadlessAllowed(
+  nsfw: NsfwScores,
+  settings: GazeGuardSettings,
+): boolean {
+  return (
+    settings.strictness >= 0.75 ||
+    (settings.blurFemaleFaces && settings.blurMaleFaces) ||
+    nsfw.sexy + nsfw.porn + nsfw.hentai >= 0.2
   );
-  const persons = input.persons;
+}
 
-  const claimed = new Set<number>();
-  const summaries: DetectedFaceSummary[] = [];
-
-  for (const [idx, { face, rawBox }] of rawFaces.entries()) {
-    const prediction = demographics.at(idx) ?? {
-      gender: "unknown" as const,
-      genderScore: 0,
-      age: 0,
-    };
-    const boxAreaRatio = rawBox.width * rawBox.height;
-    const personIdx = findMatchingPersonIndex(rawBox, persons);
-    const matchedPerson = personIdx >= 0 ? persons.at(personIdx) : undefined;
-    if (personIdx >= 0) claimed.add(personIdx);
-
-    const paddedFace: NormalizedBox = {
-      x: clamp01(rawBox.x - rawBox.width * 0.25),
-      y: clamp01(rawBox.y - rawBox.height * 0.55),
-      width: Math.min(1, rawBox.width * 1.5),
-      height: Math.min(1, rawBox.height * 1.8),
-    };
+function appendRemainingUnclaimed(
+  unclaimed: readonly PersonDetection[],
+  nsfw: NsfwScores,
+  settings: GazeGuardSettings,
+  summaries: DetectedFaceSummary[],
+): void {
+  if (
+    unclaimed.length <= MAX_UPPER_BODY_CHECKS ||
+    !isHeadlessAllowed(nsfw, settings)
+  ) {
+    return;
+  }
+  for (const person of unclaimed.slice(MAX_UPPER_BODY_CHECKS)) {
     summaries.push({
-      confidence: face.confidence,
-      gender: prediction.gender,
-      genderScore: prediction.genderScore,
-      age: prediction.age,
-      boxAreaRatio,
-      box: matchedPerson
-        ? unionBoxes(matchedPerson.box, paddedFace)
-        : expandFaceToBodyBox(rawBox),
+      confidence: person.confidence,
+      gender: "unknown",
+      genderScore: 0.04,
+      age: 25,
+      boxAreaRatio: person.box.width * person.box.height,
+      box: person.box,
     });
   }
+}
 
-  // Classify unclaimed person detections via upper-body ResNet-50
-  await addUnclaimedPersons({
-    bitmap: input.bitmap,
-    persons,
-    nsfw: input.nsfw,
-    settings: input.settings,
-    claimed,
-    summaries,
-  });
-  return summaries;
+function claimMatchedPersons(
+  rawBoxes: readonly NormalizedBox[],
+  persons: readonly PersonDetection[],
+  summaries: DetectedFaceSummary[],
+): Set<number> {
+  const claimed = new Set<number>();
+  for (const [idx, rawBox] of rawBoxes.entries()) {
+    const personIdx = findMatchingPersonIndex(rawBox, persons);
+    const matched = personIdx >= 0 ? persons.at(personIdx) : undefined;
+    const summary = summaries.at(idx);
+    if (personIdx >= 0 && matched && summary) {
+      claimed.add(personIdx);
+      summary.box = unionBoxes(matched.box, padFaceBox(rawBox));
+    }
+  }
+  return claimed;
+}
+
+// Match faces to YOLOv10n bodies and batch-classify unclaimed persons via MobileNetV4 upper-body crops
+async function enrichWithYoloPersons(input: {
+  bitmap: ImageBitmap;
+  rawBoxes: readonly NormalizedBox[];
+  summaries: DetectedFaceSummary[];
+  nsfw: NsfwScores;
+  settings: GazeGuardSettings;
+}): Promise<void> {
+  const persons = await detectPersonsYolo(input.bitmap);
+  const claimed = claimMatchedPersons(input.rawBoxes, persons, input.summaries);
+  const unclaimed = persons.filter((_, idx) => !claimed.has(idx));
+  if (unclaimed.length === 0) return;
+
+  const toCheck = unclaimed.slice(0, MAX_UPPER_BODY_CHECKS);
+  const upperResults = await classifyHeadBatchGender(
+    toCheck.map((person) => buildUpperBodyCrop(input.bitmap, person.box)),
+  );
+  for (const [idx, person] of toCheck.entries()) {
+    const upper = upperResults.at(idx);
+    input.summaries.push({
+      confidence: person.confidence,
+      gender: upper?.gender ?? "unknown",
+      genderScore: upper?.genderScore ?? 0.04,
+      age: 25,
+      boxAreaRatio: person.box.width * person.box.height,
+      box: person.box,
+    });
+  }
+  appendRemainingUnclaimed(
+    unclaimed,
+    input.nsfw,
+    input.settings,
+    input.summaries,
+  );
 }
 
 interface NativeBase64 {
   fromBase64?: (value: string) => Uint8Array<ArrayBuffer>;
 }
 
+// Decode base64 payloads using native Uint8Array.fromBase64 when supported
 function decodeBase64(source: string): Uint8Array<ArrayBuffer> {
   const nativeFromBase64 = (Uint8Array as unknown as NativeBase64).fromBase64;
   if (nativeFromBase64) {
@@ -404,7 +463,28 @@ function isAllowedMediaUrl(url: string): boolean {
   );
 }
 
-// Decode data URLs directly via atob+Blob to skip Fetch IPC, falling back to fetch for remote URLs
+// Try authenticated fetch first for cookie-gated feeds, falling back to credential-free fetch
+async function fetchMediaBlob(url: string): Promise<Blob> {
+  try {
+    const authed = await fetch(url, {
+      credentials: "include",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (authed.ok) return await authed.blob();
+  } catch {
+    // Retry without credentials below for strict wildcard CORS origins
+  }
+  const anon = await fetch(url, {
+    credentials: "omit",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!anon.ok) {
+    throw new Error(`Media fetch failed with status ${String(anon.status)}`);
+  }
+  return anon.blob();
+}
+
+// Decode data URLs directly via base64+Blob, falling back to authenticated fetch for remote URLs
 export async function decodeMediaBitmap(
   request: AnalyzeMediaRequest,
 ): Promise<ImageBitmap> {
@@ -422,37 +502,99 @@ export async function decodeMediaBitmap(
       return createImageBitmap(new Blob([bytes], { type: mimeType }));
     }
   }
-  const response = await fetch(sourceUrl, {
-    signal: AbortSignal.timeout(8000),
+  return createImageBitmap(await fetchMediaBlob(sourceUrl));
+}
+
+async function shouldRunYoloStage(input: {
+  isVideo: boolean;
+  nsfw: NsfwScores;
+  faceCount: number;
+  settings: GazeGuardSettings;
+}): Promise<boolean> {
+  if (input.settings.blurMode === "region") return true;
+  if (input.settings.strictness < 0.45) return false;
+  if (input.faceCount === 0 && input.nsfw.drawing >= 0.72) return false;
+  if (!input.isVideo) return true;
+  if (await hasWebGpu()) return true;
+
+  // On CPU-only laptops, run heavy YOLO periodically so video stays responsive
+  cpuVideoYoloCounter += 1;
+  return cpuVideoYoloCounter % CPU_VIDEO_YOLO_INTERVAL === 0;
+}
+
+// Race inference against a bounded timeout so stalled requests never wedge queues
+export async function withInferenceTimeout<T>(task: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Inference timed out"));
+    }, INFERENCE_TIMEOUT_MS);
   });
-  if (!response.ok) {
-    throw new Error(
-      `Media fetch failed with status ${String(response.status)}`,
-    );
+  try {
+    return await Promise.race([task, timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
-  const blob = await response.blob();
-  return createImageBitmap(blob);
 }
 
-function shouldSkipFaceSummary(
-  nsfw: NsfwScores,
-  faceCount: number,
-  personCount: number,
+async function runPersonInference(
+  bitmap: ImageBitmap,
+  request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
-): boolean {
-  const needsFaces = settings.blurFemaleFaces || settings.blurMaleFaces;
-  if (!needsFaces) return true;
-  if (faceCount > 0 || personCount > 0) return false;
-  const nsfwMatched =
-    settings.blurNsfw && evaluateNsfw(nsfw, settings.strictness).matched;
-  return nsfwMatched || nsfw.drawing >= 0.7;
+): Promise<RawPrediction> {
+  const isVideo = request.mediaKind === "video";
+  const scrfd = await detectFacesScrfd(
+    bitmap,
+    isVideo ? SCRFD_VIDEO_SIZE : SCRFD_SINGLE_SIZE,
+  );
+  const { rawBoxes, summaries } = await classifyDetectedFaces(
+    bitmap,
+    scrfd.faces,
+    scrfd.layout,
+    settings,
+  );
+
+  // Short-circuit NSFW and YOLO immediately in full-blur mode when a target face is already confirmed
+  if (
+    settings.blurMode === "full" &&
+    evaluateFaces(summaries, settings).matched
+  ) {
+    if (!isVideo) markPartialPredictionKey(request.key);
+    return { nsfw: ZERO_NSFW, faces: summaries };
+  }
+
+  const nsfw = settings.blurNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
+  if (
+    settings.blurMode === "full" &&
+    settings.blurNsfw &&
+    evaluateNsfw(nsfw, settings.strictness).matched
+  ) {
+    return { nsfw, faces: summaries };
+  }
+
+  const runYolo = await shouldRunYoloStage({
+    isVideo,
+    nsfw,
+    faceCount: summaries.length,
+    settings,
+  });
+  if (runYolo) {
+    await enrichWithYoloPersons({
+      bitmap,
+      rawBoxes,
+      summaries,
+      nsfw,
+      settings,
+    });
+  }
+  return { nsfw, faces: summaries };
 }
 
+// Run NSFW-only or full staged person/face/NSFW inference inside the serialized queue
 async function runInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
 ): Promise<RawPrediction> {
-  // Decode image bitmap and ensure ORT sessions are warmed before entering serialized queue
   const [, bitmap] = await Promise.all([
     warmUpInferenceEngine(),
     decodeMediaBitmap(request),
@@ -461,36 +603,16 @@ async function runInference(
   return serializeInference(async () => {
     try {
       const needsPeople = settings.blurFemaleFaces || settings.blurMaleFaces;
-      const [nsfw, scrfdResult, persons] = await Promise.all([
-        classifyNsfwOnnx(bitmap),
-        detectFacesScrfd(bitmap),
-        needsPeople ? detectPersonsYolo(bitmap) : Promise.resolve([]),
-      ]);
-
-      if (
-        shouldSkipFaceSummary(
-          nsfw,
-          scrfdResult.faces.length,
-          persons.length,
-          settings,
-        )
-      ) {
-        if (!needsPeople && request.mediaKind !== "video") {
+      if (!needsPeople) {
+        const nsfw = settings.blurNsfw
+          ? await classifyNsfwOnnx(bitmap)
+          : ZERO_NSFW;
+        if (request.mediaKind !== "video") {
           markPartialPredictionKey(request.key);
         }
         return { nsfw, faces: [] };
       }
-
-      const faces = await summarizeFacesAndBodies({
-        bitmap,
-        scrfdFaces: scrfdResult.faces,
-        scrfdCanvas: scrfdResult.canvas,
-        persons,
-        layout: scrfdResult.layout,
-        nsfw,
-        settings,
-      });
-      return { nsfw, faces };
+      return await runPersonInference(bitmap, request, settings);
     } finally {
       bitmap.close();
     }
@@ -506,7 +628,7 @@ export function serializeInference<T>(task: () => Promise<T>): Promise<T> {
   return result;
 }
 
-// Analyze a media payload with LRU caching and in-flight deduplication
+// Analyze a media payload with LRU caching, deduplication, and timeout safety
 export async function analyzeMediaPayload(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
@@ -530,9 +652,11 @@ export async function analyzeMediaPayload(
   try {
     let pending = cacheable ? inFlightRequests.get(request.key) : undefined;
     if (!pending) {
-      pending = runInference(request, settings).finally(() => {
-        if (cacheable) inFlightRequests.delete(request.key);
-      });
+      pending = withInferenceTimeout(runInference(request, settings)).finally(
+        () => {
+          if (cacheable) inFlightRequests.delete(request.key);
+        },
+      );
       if (cacheable) inFlightRequests.set(request.key, pending);
     }
 
@@ -549,7 +673,7 @@ export async function analyzeMediaPayload(
       latencyMs: Math.round(performance.now() - startedAt),
     };
   } catch (error) {
-    // Return a safe non-blurring fallback on decode or network errors
+    // Return a safe fallback response on decode, timeout, or network errors
     const message = error instanceof Error ? error.message : String(error);
     console.warn("GazeGuard inference error:", message);
     return {

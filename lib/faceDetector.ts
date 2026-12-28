@@ -1,18 +1,15 @@
-// InsightFace SCRFD-500M ONNX face detector with 5-point similarity alignment.
+// InsightFace SCRFD-500M ONNX face detector supporting dynamic input resolutions.
 
 import * as ort from "onnxruntime-web/webgpu";
 
+import { SCRFD_SINGLE_SIZE } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 
-const SCRFD_INPUT_SIZE = 384;
-const SCRFD_SCORE_THRESHOLD = 0.3;
+const SCRFD_SCORE_THRESHOLD = 0.28;
 const SCRFD_NMS_IOU_THRESHOLD = 0.4;
 const SCRFD_MAX_FACES = 24;
 const STRIDES = [8, 16, 32] as const;
 const SCRFD_INV_128 = 1 / 128;
-const scrfdChwBuffer = new Float32Array(
-  3 * SCRFD_INPUT_SIZE * SCRFD_INPUT_SIZE,
-);
 
 export interface ScrfdFaceDetection {
   confidence: number;
@@ -29,26 +26,34 @@ interface RawScrfdCandidate {
   keypoints: readonly (readonly [number, number])[];
 }
 
-let scrfdSessionPromise: Promise<ort.InferenceSession> | undefined;
-let scrfdCanvas: HTMLCanvasElement | undefined;
-let scrfdCtx: CanvasRenderingContext2D | undefined;
-
-// Lazily allocate and reuse the SCRFD preprocessing canvas context
-function getScrfdContext(): {
+interface ScrfdSurface {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
-} {
-  if (!scrfdCanvas || !scrfdCtx) {
-    scrfdCanvas = document.createElement("canvas");
-    scrfdCanvas.width = SCRFD_INPUT_SIZE;
-    scrfdCanvas.height = SCRFD_INPUT_SIZE;
-    const ctx = scrfdCanvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) {
-      throw new Error("Failed to acquire 2D context for SCRFD detector");
-    }
-    scrfdCtx = ctx;
+  chw: Float32Array;
+}
+
+let scrfdSessionPromise: Promise<ort.InferenceSession> | undefined;
+const scrfdSurfaces = new Map<number, ScrfdSurface>();
+
+// Lazily allocate and reuse a per-resolution canvas and CHW buffer for SCRFD
+function getScrfdSurface(inputSize: number): ScrfdSurface {
+  const existing = scrfdSurfaces.get(inputSize);
+  if (existing) return existing;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = inputSize;
+  canvas.height = inputSize;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) {
+    throw new Error("Failed to acquire 2D context for SCRFD detector");
   }
-  return { canvas: scrfdCanvas, ctx: scrfdCtx };
+  const surface: ScrfdSurface = {
+    canvas,
+    ctx,
+    chw: new Float32Array(3 * inputSize * inputSize),
+  };
+  scrfdSurfaces.set(inputSize, surface);
+  return surface;
 }
 
 // Lazily load and cache the local SCRFD-500M ONNX inference session
@@ -62,31 +67,34 @@ export function getFaceDetectorSession(): Promise<ort.InferenceSession> {
   return scrfdSessionPromise;
 }
 
-function buildScrfdTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
+function buildScrfdTensor(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+  inputSize: number,
+): {
   tensor: ort.Tensor;
   scale: number;
   offsetX: number;
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
+  canvas: HTMLCanvasElement;
 } {
-  const { ctx } = getScrfdContext();
+  const { canvas, ctx, chw } = getScrfdSurface(inputSize);
   ctx.fillStyle = "#808080";
-  ctx.fillRect(0, 0, SCRFD_INPUT_SIZE, SCRFD_INPUT_SIZE);
+  ctx.fillRect(0, 0, inputSize, inputSize);
 
   const scale = Math.min(
-    SCRFD_INPUT_SIZE / Math.max(1, bitmap.width),
-    SCRFD_INPUT_SIZE / Math.max(1, bitmap.height),
+    inputSize / Math.max(1, bitmap.width),
+    inputSize / Math.max(1, bitmap.height),
   );
   const targetWidth = Math.max(1, Math.round(bitmap.width * scale));
   const targetHeight = Math.max(1, Math.round(bitmap.height * scale));
-  const offsetX = Math.floor((SCRFD_INPUT_SIZE - targetWidth) / 2);
-  const offsetY = Math.floor((SCRFD_INPUT_SIZE - targetHeight) / 2);
+  const offsetX = Math.floor((inputSize - targetWidth) / 2);
+  const offsetY = Math.floor((inputSize - targetHeight) / 2);
   ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
 
-  const { data } = ctx.getImageData(0, 0, SCRFD_INPUT_SIZE, SCRFD_INPUT_SIZE);
-  const pixelCount = SCRFD_INPUT_SIZE * SCRFD_INPUT_SIZE;
-  const chw = scrfdChwBuffer;
+  const { data } = ctx.getImageData(0, 0, inputSize, inputSize);
+  const pixelCount = inputSize * inputSize;
 
   // Normalize RGB channels with SCRFD mean 127.5 and scale 128.0
   let offset = 0;
@@ -98,21 +106,18 @@ function buildScrfdTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   }
 
   return {
-    tensor: new ort.Tensor("float32", chw, [
-      1,
-      3,
-      SCRFD_INPUT_SIZE,
-      SCRFD_INPUT_SIZE,
-    ]),
+    tensor: new ort.Tensor("float32", chw, [1, 3, inputSize, inputSize]),
     scale,
     offsetX,
     offsetY,
     targetWidth,
     targetHeight,
+    canvas,
   };
 }
 
 interface StrideDecodeInput {
+  inputSize: number;
   stride: number;
   scores: Float32Array;
   bboxes: Float32Array;
@@ -174,11 +179,12 @@ function decodeAnchor(
   });
 }
 
+// Decode every grid anchor for one SCRFD feature-map stride
 function decodeStrideCandidates(
   input: StrideDecodeInput,
   out: RawScrfdCandidate[],
 ): void {
-  const cols = SCRFD_INPUT_SIZE / input.stride;
+  const cols = input.inputSize / input.stride;
   const rows = cols;
   const stride = input.stride;
 
@@ -229,6 +235,7 @@ function applyNms(candidates: RawScrfdCandidate[]): RawScrfdCandidate[] {
 function collectCandidates(
   outputs: ort.InferenceSession.OnnxValueMapType,
   outputNames: readonly string[],
+  inputSize: number,
 ): RawScrfdCandidate[] {
   const outputList = outputNames.map((name) => Reflect.get(outputs, name)) as (
     ort.Tensor | undefined
@@ -242,7 +249,7 @@ function collectCandidates(
     const kps = outputList.at(idx + 6)?.data as Float32Array | undefined;
     if (scores && bboxes && kps) {
       decodeStrideCandidates(
-        { stride, scores, bboxes, kps, cx: 0, cy: 0 },
+        { inputSize, stride, scores, bboxes, kps, cx: 0, cy: 0 },
         candidates,
       );
     }
@@ -254,12 +261,14 @@ function collectCandidates(
   return candidates;
 }
 
-// Detect faces and 5-point landmarks on the letterboxed SCRFD canvas
+// Detect faces and 5-point landmarks at the requested multiple-of-32 input resolution
 export async function detectFacesScrfd(
   bitmap: ImageBitmap | HTMLCanvasElement,
+  inputSize = SCRFD_SINGLE_SIZE,
 ): Promise<{
   faces: ScrfdFaceDetection[];
   canvas: HTMLCanvasElement;
+  inputSize: number;
   layout: {
     offsetX: number;
     offsetY: number;
@@ -269,13 +278,17 @@ export async function detectFacesScrfd(
 }> {
   const session = await getFaceDetectorSession();
   const inputName = session.inputNames[0] ?? "input.1";
-  const prepared = buildScrfdTensor(bitmap);
+  const prepared = buildScrfdTensor(bitmap, inputSize);
 
   try {
     const outputs = await runOrtSession(session, {
       [inputName]: prepared.tensor,
     });
-    const candidates = collectCandidates(outputs, session.outputNames);
+    const candidates = collectCandidates(
+      outputs,
+      session.outputNames,
+      inputSize,
+    );
 
     const faces = applyNms(candidates).map((c) => ({
       confidence: c.confidence,
@@ -288,10 +301,11 @@ export async function detectFacesScrfd(
       keypoints: c.keypoints,
     }));
 
-    // Return detections in SCRFD letterboxed canvas coordinates for crop reuse
+    // Return detections in letterboxed canvas coordinates alongside layout metrics
     return {
       faces,
-      canvas: getScrfdContext().canvas,
+      canvas: prepared.canvas,
+      inputSize,
       layout: {
         offsetX: prepared.offsetX,
         offsetY: prepared.offsetY,

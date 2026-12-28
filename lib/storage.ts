@@ -8,6 +8,7 @@ import {
   STATS_STORAGE_KEY,
 } from "./constants.ts";
 import type {
+  BlurMode,
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
@@ -70,6 +71,10 @@ function sanitizePreset(value: unknown): DetectionPreset {
   }
 }
 
+function sanitizeBlurMode(value: unknown): BlurMode {
+  return value === "region" ? "region" : DEFAULT_SETTINGS.blurMode;
+}
+
 function sanitizeWhitelist(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const unique = new Set<string>();
@@ -95,6 +100,7 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
   return {
     status: input.status === "paused" ? "paused" : "active",
     preset: sanitizePreset(input.preset),
+    blurMode: sanitizeBlurMode(input.blurMode),
     blurImages: sanitizeBool(input.blurImages, DEFAULT_SETTINGS.blurImages),
     blurVideos: sanitizeBool(input.blurVideos, DEFAULT_SETTINGS.blurVideos),
     blurBackgrounds: sanitizeBool(
@@ -110,6 +116,7 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
       DEFAULT_SETTINGS.blurMaleFaces,
     ),
     blurNsfw: sanitizeBool(input.blurNsfw, DEFAULT_SETTINGS.blurNsfw),
+
     // Clamp threshold and visual parameters to safe bounds
     strictness: clampNumber(rawStrictness, 0.1, 1),
     blurRadiusPx: sanitizeInt(

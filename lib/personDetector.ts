@@ -76,7 +76,7 @@ function buildYoloTensor(bitmap: ImageBitmap | HTMLCanvasElement): {
   const pixelCount = YOLO_INPUT_SIZE * YOLO_INPUT_SIZE;
   const chw = yoloChwBuffer;
 
-  // Normalize RGB channels to [0, 1] NCHW layout expected by YOLOv8
+  // Normalize RGB channels to [0, 1] NCHW layout expected by YOLOv10n
   let offset = 0;
   for (let i = 0; i < pixelCount; i += 1) {
     chw[i + 0] = (data[offset + 0] ?? 0) * YOLO_INV_255;
@@ -104,6 +104,8 @@ interface YoloLayout {
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
+  minWidth: number;
+  minHeight: number;
 }
 
 function normCoord(
@@ -133,8 +135,8 @@ function parsePersonBox(
   const width = x2 - x1;
   const height = y2 - y1;
 
-  // Filter out tiny person noise below 3% width or 4% height
-  if (width < 0.03 || height < 0.04) return undefined;
+  // Reject tiny noisy detections scaled appropriately for single images or 2x2 atlases
+  if (width < layout.minWidth || height < layout.minHeight) return undefined;
   return { confidence: score, box: { x: x1, y: y1, width, height } };
 }
 
@@ -158,10 +160,12 @@ function decodePersonBoxes(
 // Detect full-body person bounding boxes in normalized [0..1] image coordinates
 export async function detectPersonsYolo(
   bitmap: ImageBitmap | HTMLCanvasElement,
+  minBoxRatio = 0.03,
 ): Promise<PersonDetection[]> {
   const session = await getPersonDetectorSession();
   const inputName = session.inputNames[0] ?? "images";
   const prepared = buildYoloTensor(bitmap);
+  let outputTensor: ort.Tensor | undefined;
 
   try {
     const outputs = await runOrtSession(session, {
@@ -169,12 +173,16 @@ export async function detectPersonsYolo(
     });
 
     // Release output tensor immediately after extracting normalized boxes
-    const outputTensor = Object.values(outputs)[0];
+    outputTensor = Object.values(outputs)[0];
     const data = outputTensor?.data as Float32Array | undefined;
-    const persons = data ? decodePersonBoxes(data, prepared) : [];
-    outputTensor?.dispose();
-    return persons;
+    const layout: YoloLayout = {
+      ...prepared,
+      minWidth: minBoxRatio,
+      minHeight: minBoxRatio * 1.33,
+    };
+    return data ? decodePersonBoxes(data, layout) : [];
   } finally {
+    outputTensor?.dispose();
     prepared.tensor.dispose();
   }
 }

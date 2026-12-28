@@ -2,6 +2,8 @@
 
 export type ProtectionStatus = "active" | "paused";
 
+export type BlurMode = "full" | "region";
+
 export type DetectionReason = "nsfw" | "face" | "clean" | "skipped" | "error";
 
 export type DetectionPreset = "balanced" | "strict" | "nsfwOnly" | "custom";
@@ -9,6 +11,7 @@ export type DetectionPreset = "balanced" | "strict" | "nsfwOnly" | "custom";
 export interface GazeGuardSettings {
   status: ProtectionStatus;
   preset: DetectionPreset;
+  blurMode: BlurMode;
   blurImages: boolean;
   blurVideos: boolean;
   blurBackgrounds: boolean;
