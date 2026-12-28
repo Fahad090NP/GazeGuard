@@ -145,9 +145,12 @@ function makePayloadError(
   if (payload.type === "analyzeBatch") {
     return { ok: false, results: [], batchLatencyMs: 0, error: errorText };
   }
+
+  // A timed-out inference is the hardest frame, so keep protection active instead of exposing it
+  const timedOut = /timed?\s*out/i.test(errorText);
   return {
     ok: false,
-    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    decision: { shouldBlur: timedOut, reason: "error", confidence: 0 },
     cached: false,
     latencyMs: 0,
     error: errorText,

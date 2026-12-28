@@ -565,7 +565,9 @@ async function collectDecodedUnique(input: {
     const hashHit = dHash
       ? await lookupPersistentDHash(dHash, input.settings)
       : undefined;
-    if (hashHit) {
+
+    // A perceptual hash may only skip inference for protective verdicts
+    if (hashHit && evaluatePrediction(hashHit.raw, input.settings).shouldBlur) {
       bitmap.close();
       if (cacheable) {
         storePrediction(pending.item.key, hashHit, dHash);
