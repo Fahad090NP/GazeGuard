@@ -11,7 +11,7 @@
     "build:firefox": "wxt build -b firefox",
     "zip": "wxt zip",
     "zip:firefox": "wxt zip -b firefox",
-    "check": "bun check",
+    "check": "bun check && tsc --noEmit",
     "test": "bun test",
     "postinstall": "wxt prepare && bun ./scripts/copyModels.ts",
     "prepare": "husky",

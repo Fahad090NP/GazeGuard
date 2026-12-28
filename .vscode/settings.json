@@ -1,10 +1,10 @@
 // VS Code workspace settings for strict linting, formatting, and Rust support.
 
 {
-  // Silence TypeScript "project" diagnostics emitted for tsconfig files inside node_modules
-  "typescript.tsserver.experimental.enableProjectDiagnostics": false,
-  "typescript.tsdk": "node_modules/typescript/lib",
-  "typescript.enablePromptUseWorkspaceTsdk": true,
+  // Pin VS Code to the workspace TypeScript 6 install so editor and CI agree
+  "js/ts.tsserver.experimental.enableProjectDiagnostics": false,
+  "js/ts.tsdk.path": "node_modules/typescript/lib",
+  "js/ts.tsdk.promptToUseWorkspaceVersion": true,
   // No Python runtime in this extension: avoids unwanted venv activation in new terminals
   "python.terminal.activateEnvironment": false,
   // Treat license and config files as their exact syntax to avoid Markdown lint noise

@@ -636,6 +636,26 @@ function checkTextRules(file: string, lines: string[]): string[] {
   );
 }
 
+// Pin editor TypeScript to the workspace install so editor diagnostics match CI
+function checkVsCodeSettings(file: string, text: string): string[] {
+  if (file !== ".vscode/settings.json") return [];
+  const issues: string[] = [];
+  const deprecated = [
+    '"typescript.tsserver.experimental.enableProjectDiagnostics"',
+    '"typescript.tsdk"',
+    '"typescript.enablePromptUseWorkspaceTsdk"',
+  ];
+  for (const key of deprecated) {
+    if (text.includes(key)) {
+      issues.push(`${file}: deprecated ${key}; use the js/ts.* equivalent`);
+    }
+  }
+  if (!text.includes('"js/ts.tsdk.path"')) {
+    issues.push(`${file}: missing js/ts.tsdk.path to pin workspace TypeScript`);
+  }
+  return issues;
+}
+
 // Enforce line budget, final newline, clean whitespace, and format rules
 function commonTextIssues(file: string, text: string): string[] {
   const lines = text.split(/\r?\n/);
@@ -647,6 +667,7 @@ function commonTextIssues(file: string, text: string): string[] {
     ...(file.endsWith(".md") ? [] : checkTrailingWhitespace(file, lines)),
     ...checkJsonSyntax(file, text),
     ...checkTextRules(file, lines),
+    ...checkVsCodeSettings(file, text),
     ...checkBlankLines(file, lines),
   ];
 }

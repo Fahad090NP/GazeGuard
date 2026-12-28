@@ -75,7 +75,7 @@ Trace the real flow end-to-end first. Do not ignore standards or edge cases.
 
 - **Languages:** Prefer Rust for native/hot paths; TypeScript (`.ts`/`.tsx`) for browser source. Never use `.mts`, `.cjs`, `.mjs`, or `.cts` in authored source.
 - **Extensions & standards:** Always use standard `.ts`, `.tsx`, or `.rs` extensions. Target 2026 standards: TypeScript 6,
-  `target: ES2025` with `lib: ESNext`, ESLint `ecmaVersion: 2026`, and Rust edition 2024.
+  `target: ESNext` with `lib: ESNext` (compatible with both TS 6 and VS Code's bundled compiler), ESLint `ecmaVersion: 2026`, and Rust edition 2024.
 - **Modern APIs:** Prefer current standard-library features over hand-rolled helpers — `Promise.withResolvers`,
   `Uint8Array.fromBase64`, `Set`/`Map` methods, `AbortSignal.timeout`, `Object.hasOwn`, and `Array.prototype.toSorted`
   when supported by the MV3 baseline.
@@ -124,4 +124,5 @@ Trace the real flow end-to-end first. Do not ignore standards or edge cases.
   `bun run check:rules` validates every git-tracked file; any diagnostic blocks the push.
 - **Never bypass:** `--no-verify` is forbidden. Fix root causes; never silence or suppress diagnostics.
 - **Root hygiene:** Keep root files minimal and standard; prefer centralized configs under `scripts/configs/` and scripts under `scripts/`.
-- **Editor:** `.vscode/settings.json` treats `*.license` as plain text, hides generated folders and large model assets, enables ESLint/Stylelint fix-on-save, and configures strict `clippy` for Rust.
+- **Editor:** `.vscode/settings.json` pins workspace TypeScript 6 via `js/ts.tsdk.path`, treats `*.license` as plain text,
+  hides generated folders and large model assets, enables ESLint/Stylelint fix-on-save, and configures strict `clippy` for Rust.
