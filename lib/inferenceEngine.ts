@@ -29,6 +29,7 @@ import {
   type HeadCropRect,
 } from "./headGenderClassifier.ts";
 import { LruCache } from "./lruCache.ts";
+import { clamp01 } from "./math.ts";
 import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
 import {
   detectPersonsYolo,
@@ -44,6 +45,7 @@ import type {
   NsfwScores,
   RawPrediction,
 } from "./types.ts";
+import { isAllowedMediaUrl } from "./url.ts";
 
 // Neutral fallback scores used when NSFW checks are skipped or disabled
 export const ZERO_NSFW: NsfwScores = {
@@ -103,10 +105,6 @@ export function warmUpInferenceEngine(): Promise<void> {
       throw error;
     });
   return warmupPromise;
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
 }
 
 export interface LetterboxLayout {
@@ -470,15 +468,6 @@ function decodeBase64(source: string): Uint8Array<ArrayBuffer> {
     bytes[i + 0] = code;
   }
   return bytes;
-}
-
-function isAllowedMediaUrl(url: string): boolean {
-  return (
-    url.startsWith("https:") ||
-    url.startsWith("http:") ||
-    url.startsWith("data:") ||
-    url.startsWith("blob:")
-  );
 }
 
 // Try authenticated fetch first for cookie-gated feeds, falling back to credential-free fetch

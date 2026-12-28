@@ -4,6 +4,7 @@ import * as ort from "onnxruntime-web/webgpu";
 
 import { SCRFD_SINGLE_SIZE } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
+import { boxIouCoords } from "./math.ts";
 
 // Match classifier strictness 1.0 floor (0.22) and high crowd cap for 2x2 atlases
 const SCRFD_SCORE_THRESHOLD = 0.22;
@@ -220,21 +221,6 @@ function decodeStrideCandidates(
   }
 }
 
-// Compute pairwise Intersection-over-Union for NMS filtering
-function computeIou(a: RawScrfdCandidate, b: RawScrfdCandidate): number {
-  const ix1 = Math.max(a.x1, b.x1);
-  const iy1 = Math.max(a.y1, b.y1);
-  const ix2 = Math.min(a.x2, b.x2);
-  const iy2 = Math.min(a.y2, b.y2);
-  const iw = Math.max(0, ix2 - ix1);
-  const ih = Math.max(0, iy2 - iy1);
-  const inter = iw * ih;
-  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
-  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
-  const union = areaA + areaB - inter;
-  return union > 0 ? inter / union : 0;
-}
-
 function applyNms(candidates: RawScrfdCandidate[]): RawScrfdCandidate[] {
   if (candidates.length <= 1) return candidates;
   candidates.sort((a, b) => b.confidence - a.confidence);
@@ -242,7 +228,11 @@ function applyNms(candidates: RawScrfdCandidate[]): RawScrfdCandidate[] {
 
   for (const candidate of candidates) {
     const overlaps = kept.some(
-      (prev) => computeIou(prev, candidate) > SCRFD_NMS_IOU_THRESHOLD,
+      (prev) =>
+        boxIouCoords(
+          [prev.x1, prev.y1, prev.x2, prev.y2],
+          [candidate.x1, candidate.y1, candidate.x2, candidate.y2],
+        ) > SCRFD_NMS_IOU_THRESHOLD,
     );
     if (!overlaps) {
       kept.push(candidate);

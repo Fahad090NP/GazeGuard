@@ -3,6 +3,7 @@
 import * as ort from "onnxruntime-web/webgpu";
 
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
+import { clamp01 } from "./math.ts";
 import type { NormalizedBox } from "./types.ts";
 
 const YOLO_INPUT_SIZE = 640;
@@ -45,10 +46,6 @@ export function getPersonDetectorSession(): Promise<ort.InferenceSession> {
     },
   );
   return yoloSessionPromise;
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
 }
 
 function normalizeRgbaToYoloChw(rgba: Uint8ClampedArray): void {

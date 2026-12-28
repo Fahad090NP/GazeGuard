@@ -6,6 +6,7 @@ import { LruCache } from "./lruCache.ts";
 import { captureImageDataUrl, hashMediaData } from "./mediaProcessor.ts";
 import { type BooleanSettingKey, getBooleanSetting } from "./storage.ts";
 import type { GazeGuardSettings } from "./types.ts";
+import { parseUrlOrigin } from "./url.ts";
 
 const CAPTURE_CACHE_LIMIT = 96;
 const CAPTURE_CACHE_MAX_URL_LENGTH = 2048;
@@ -47,15 +48,6 @@ export function getElementSize(
   if (cachedRect) return { width: cachedRect.width, height: cachedRect.height };
   const rect = element.getBoundingClientRect();
   return { width: rect.width, height: rect.height };
-}
-
-function parseUrlOrigin(url: string): string | undefined {
-  if (!url.startsWith("http:") && !url.startsWith("https:")) return undefined;
-  try {
-    return new URL(url).origin;
-  } catch {
-    return undefined;
-  }
 }
 
 // Skip canvas capture for cross-origin CDNs already known to throw SecurityError

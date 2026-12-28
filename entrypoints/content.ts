@@ -32,11 +32,7 @@ import {
 } from "@/lib/domScanner.ts";
 import { LruCache } from "@/lib/lruCache.ts";
 import { buildMediaKey } from "@/lib/mediaProcessor.ts";
-import {
-  isHostnameWhitelisted,
-  loadSettings,
-  saveSettings,
-} from "@/lib/storage.ts"; // Shared IPC contracts and video tracker hooks
+import { loadSettings, saveSettings } from "@/lib/storage.ts"; // Shared IPC contracts and video tracker hooks
 import type {
   AnalyzeBatchRequest,
   AnalyzeBatchResponse,
@@ -44,6 +40,7 @@ import type {
   AnalyzeMediaResponse,
   GazeGuardSettings,
 } from "@/lib/types.ts";
+import { isHostnameWhitelisted } from "@/lib/url.ts";
 import {
   isVideoActivelyTracked,
   trackVideoElement,

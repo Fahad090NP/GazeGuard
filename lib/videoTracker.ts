@@ -10,6 +10,7 @@ import {
   VIDEO_NEGATIVE_THRESHOLD,
   VIDEO_POSITIVE_THRESHOLD,
 } from "./constants.ts";
+import { boxIou } from "./math.ts";
 import {
   captureFrameSignature,
   captureVideoFrameDataUrl,
@@ -77,16 +78,6 @@ interface VideoState {
 }
 
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
-
-function boxIou(a: NormalizedBox, b: NormalizedBox): number {
-  const ix1 = Math.max(a.x, b.x);
-  const iy1 = Math.max(a.y, b.y);
-  const ix2 = Math.min(a.x + a.width, b.x + b.width);
-  const iy2 = Math.min(a.y + a.height, b.y + b.height);
-  const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1);
-  const union = a.width * a.height + b.width * b.height - inter;
-  return union > 0 ? inter / union : 0;
-}
 
 // Expand region slightly so hair and clothing edges stay covered during motion
 function padBox(box: NormalizedBox): NormalizedBox {

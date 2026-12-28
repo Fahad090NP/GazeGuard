@@ -2,7 +2,6 @@
 
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
-  isHostnameWhitelisted,
   loadSettings,
   loadStats,
   saveSettings,
@@ -18,6 +17,7 @@ import type {
   GazeGuardStats,
   RuntimeMessage,
 } from "@/lib/types.ts";
+import { isHostnameWhitelisted } from "@/lib/url.ts";
 
 const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";

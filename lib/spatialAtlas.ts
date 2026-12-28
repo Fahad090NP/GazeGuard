@@ -2,6 +2,7 @@
 
 import { SCRFD_ATLAS_SIZE } from "./constants.ts";
 import type { ScrfdFaceDetection } from "./faceDetector.ts";
+import { clamp01 } from "./math.ts";
 import type { PersonDetection } from "./personDetector.ts";
 import type { NormalizedBox } from "./types.ts";
 
@@ -45,10 +46,6 @@ function getAtlasSurface(): {
     atlasCtx = ctx;
   }
   return { canvas: atlasCanvas, ctx: atlasCtx };
-}
-
-function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
 }
 
 function resolveGridShape(

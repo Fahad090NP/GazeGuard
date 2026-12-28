@@ -5,11 +5,10 @@ import { describe, expect, it } from "bun:test";
 import { DEFAULT_SETTINGS } from "./constants.ts";
 import {
   applyPreset,
-  isHostnameWhitelisted,
-  normalizeHostname,
   sanitizeSettings,
   toggleWhitelistHost,
 } from "./storage.ts";
+import { isHostnameWhitelisted, normalizeHostname } from "./url.ts";
 
 // Verify hostname normalization and wildcard subdomain whitelist matching
 describe("normalizeHostname", () => {

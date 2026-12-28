@@ -7,42 +7,16 @@ import {
   SETTINGS_STORAGE_KEY,
   STATS_STORAGE_KEY,
 } from "./constants.ts";
+import { clampNumber } from "./math.ts";
 import type {
   BlurMode,
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
 } from "./types.ts";
+import { normalizeHostname } from "./url.ts";
 
-// Normalize hostnames by trimming whitespace, lowering case, and dropping leading www.
-export function normalizeHostname(raw: string): string {
-  const trimmed = raw.trim().toLowerCase();
-  const withoutWww = trimmed.startsWith("www.") ? trimmed.slice(4) : trimmed;
-  let end = withoutWww.length;
-  while (end > 0 && withoutWww.charAt(end - 1) === ".") end--;
-  return withoutWww.slice(0, end);
-}
-
-export function isHostnameWhitelisted(
-  hostname: string,
-  whitelist: readonly string[],
-): boolean {
-  const normalized = normalizeHostname(hostname);
-  if (!normalized) return false;
-  return whitelist.some((entry) => {
-    const clean = normalizeHostname(entry);
-    return (
-      clean.length > 0 &&
-      (normalized === clean || normalized.endsWith(`.${clean}`))
-    );
-  });
-}
-
-export function clampNumber(value: number, min: number, max: number): number {
-  if (Number.isNaN(value)) return min;
-  return Math.min(max, Math.max(min, value));
-}
-
+// Reject non-boolean persisted values while preserving known defaults
 function sanitizeBool(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
 }
@@ -149,7 +123,7 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
       1,
       24,
     ),
-    whitelist: sanitizeWhitelist(input.whitelist),
+    whitelist: sanitizeWhitelist(input.whitelist), // Normalized and deduplicated host entries
   };
 }
 

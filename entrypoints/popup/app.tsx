@@ -11,12 +11,12 @@ import {
 import {
   type BooleanSettingKey,
   getBooleanSetting,
-  isHostnameWhitelisted,
   loadSettings,
   saveSettings,
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
 import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
+import { isHostnameWhitelisted, safeHostname } from "@/lib/url.ts";
 
 import "./app.css";
 import {
@@ -36,13 +36,7 @@ const logFailure =
 
 async function fetchActiveHostname(): Promise<string> {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
-  const url = tabs[0]?.url;
-  if (!url) return "";
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return "";
-  }
+  return safeHostname(tabs[0]?.url);
 }
 
 function isValidStats(value: unknown): value is GazeGuardStats {
