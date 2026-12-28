@@ -82,6 +82,35 @@ interface ExtensionDomApi {
   openOrClosedShadowRoot?: (element: Element) => ShadowRoot | undefined;
 }
 
+// Standard built-in HTML tags allowed by the DOM spec to attach author shadow roots
+const SHADOW_HOST_TAGS = new Set([
+  "ARTICLE",
+  "ASIDE",
+  "BLOCKQUOTE",
+  "BODY",
+  "DIV",
+  "FOOTER",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "HEADER",
+  "MAIN",
+  "NAV",
+  "P",
+  "SECTION",
+  "SPAN",
+]);
+
+function canHostShadowRoot(element: Element): element is HTMLElement {
+  if (typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)) {
+    return false;
+  }
+  return element.tagName.includes("-") || SHADOW_HOST_TAGS.has(element.tagName);
+}
+
 function resolveExtensionDomApi(): ExtensionDomApi | undefined {
   const nsBrowser = Reflect.get(globalThis, "browser") as
     { dom?: ExtensionDomApi } | undefined;
@@ -91,8 +120,10 @@ function resolveExtensionDomApi(): ExtensionDomApi | undefined {
   return nsChrome?.dom;
 }
 
-// Access both open and closed shadow roots in Chrome and Firefox extension contexts
+// Access open and closed shadow roots safely; Chrome's dom API throws on non-HTMLElement nodes
 export function getShadowRoot(element: Element): ShadowRoot | undefined {
+  if (element.shadowRoot) return element.shadowRoot;
+  if (!canHostShadowRoot(element)) return undefined;
   const domApi = resolveExtensionDomApi();
   if (domApi?.openOrClosedShadowRoot) {
     try {
@@ -102,7 +133,7 @@ export function getShadowRoot(element: Element): ShadowRoot | undefined {
       console.warn("domScanner: openOrClosedShadowRoot failed", error);
     }
   }
-  return element.shadowRoot ?? undefined;
+  return undefined;
 }
 
 export function isSvgImageElement(node: unknown): node is SVGImageElement {

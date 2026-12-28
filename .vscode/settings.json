@@ -18,12 +18,11 @@
   "files.insertFinalNewline": true,
   "files.trimTrailingWhitespace": true,
   "editor.rulers": [80, 200],
-  // Hide generated output, large vendored assets, and scratch folders from the explorer
+  // Hide generated build output and git metadata from the explorer while keeping tmp visible
   "files.exclude": {
     "**/.output": true,
     "**/.wxt": true,
     "**/.git": true,
-    "tmp": true,
     "stats.html": true,
     "stats-*.json": true
   },

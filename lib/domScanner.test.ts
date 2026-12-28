@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 
 import {
   extractBackgroundUrl,
+  getShadowRoot,
   isEligibleDimensions,
   isSkippableUrl,
   resolveSiteHostnames,
@@ -105,5 +106,6 @@ describe("hashMediaData", () => {
     expect(buildMediaKey("https://cdn.test/x.jpg#hash", fakeEl)).toBe(
       "https://cdn.test/x.jpg",
     );
+    expect(getShadowRoot({ tagName: "SVG" } as Element)).toBeUndefined();
   });
 });
