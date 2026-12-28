@@ -1,5 +1,6 @@
 // Settings normalization, hostname whitelisting, and browser storage helpers.
 
+import { getSliderBounds } from "./config.ts";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_STATS,
@@ -10,6 +11,7 @@ import {
 import { clampNumber } from "./math.ts";
 import type {
   BlurMode,
+  BooleanSettingKey,
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
@@ -29,6 +31,15 @@ function sanitizeInt(
 ): number {
   const numeric = typeof value === "number" ? Math.round(value) : fallback;
   return clampNumber(numeric, min, max);
+}
+
+function sanitizeSlider(
+  key: Parameters<typeof getSliderBounds>[0],
+  value: unknown,
+  fallback: number,
+): number {
+  const { min, max } = getSliderBounds(key);
+  return sanitizeInt(value, fallback, min, max);
 }
 
 function sanitizePreset(value: unknown): DetectionPreset {
@@ -91,13 +102,16 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
     ),
     blurNsfw: sanitizeBool(input.blurNsfw, DEFAULT_SETTINGS.blurNsfw),
 
-    // Clamp threshold and visual parameters to safe bounds
-    strictness: clampNumber(rawStrictness, 0.1, 1),
-    blurRadiusPx: sanitizeInt(
+    // Clamp threshold and visual parameters using the canonical slider bounds
+    strictness: clampNumber(
+      rawStrictness,
+      getSliderBounds("strictness").min,
+      getSliderBounds("strictness").max,
+    ),
+    blurRadiusPx: sanitizeSlider(
+      "blurRadiusPx",
       input.blurRadiusPx,
       DEFAULT_SETTINGS.blurRadiusPx,
-      6,
-      48,
     ),
     grayscale: sanitizeBool(input.grayscale, DEFAULT_SETTINGS.grayscale),
     blurryStart: sanitizeBool(input.blurryStart, DEFAULT_SETTINGS.blurryStart),
@@ -105,23 +119,20 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
       input.revealOnHover,
       DEFAULT_SETTINGS.revealOnHover,
     ),
-    hoverDelayMs: sanitizeInt(
+    hoverDelayMs: sanitizeSlider(
+      "hoverDelayMs",
       input.hoverDelayMs,
       DEFAULT_SETTINGS.hoverDelayMs,
-      0,
-      3000,
     ),
-    minMediaSizePx: sanitizeInt(
+    minMediaSizePx: sanitizeSlider(
+      "minMediaSizePx",
       input.minMediaSizePx,
       DEFAULT_SETTINGS.minMediaSizePx,
-      16,
-      200,
     ),
-    maxVideoFps: sanitizeInt(
+    maxVideoFps: sanitizeSlider(
+      "maxVideoFps",
       input.maxVideoFps,
       DEFAULT_SETTINGS.maxVideoFps,
-      1,
-      24,
     ),
     whitelist: sanitizeWhitelist(input.whitelist), // Normalized and deduplicated host entries
   };
@@ -183,6 +194,16 @@ export async function saveSettings(
   return clean;
 }
 
+// Validate IPC statistics payloads before updating popup state
+export function isValidStats(value: unknown): value is GazeGuardStats {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Partial<GazeGuardStats>;
+  return (
+    typeof candidate.scanned === "number" &&
+    typeof candidate.blurred === "number"
+  );
+}
+
 // Load and save local inference statistics
 export async function loadStats(): Promise<GazeGuardStats> {
   const result = await browser.storage.local.get(STATS_STORAGE_KEY);
@@ -204,16 +225,7 @@ export async function saveStats(stats: GazeGuardStats): Promise<void> {
   await browser.storage.local.set({ [STATS_STORAGE_KEY]: stats });
 }
 
-export type BooleanSettingKey =
-  | "blurFemaleFaces"
-  | "blurMaleFaces"
-  | "blurNsfw"
-  | "blurImages"
-  | "blurVideos"
-  | "blurBackgrounds"
-  | "grayscale"
-  | "blurryStart"
-  | "revealOnHover";
+export type { BooleanSettingKey } from "./types.ts";
 
 export function getBooleanSetting(
   settings: GazeGuardSettings,

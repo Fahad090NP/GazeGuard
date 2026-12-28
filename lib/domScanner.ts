@@ -1,5 +1,7 @@
 // DOM media discovery, multi-layer CSS background extraction, and false-positive filtering.
 
+import { safeHostname } from "./url.ts";
+
 // Non-rendering and inline text tags rarely host class-based background media
 const NON_MEDIA_TAGS = new Set([
   "SCRIPT",
@@ -317,15 +319,6 @@ export function collectMediaElements(root: ParentNode): HTMLElement[] {
   return results;
 }
 
-function parseHostnameSafe(rawUrl: string): string {
-  if (!rawUrl) return "";
-  try {
-    return new URL(rawUrl).hostname;
-  } catch {
-    return "";
-  }
-}
-
 // Resolve effective site hostnames across top frames and embedded iframes for whitelisting
 export function resolveSiteHostnames(
   currentHostname: string,
@@ -336,10 +329,10 @@ export function resolveSiteHostnames(
   if (currentHostname) hosts.add(currentHostname);
   const topOrigin = ancestorOrigins.at(-1);
   if (topOrigin) {
-    const host = parseHostnameSafe(topOrigin);
+    const host = safeHostname(topOrigin);
     if (host) hosts.add(host);
   }
-  const refHost = parseHostnameSafe(referrer);
+  const refHost = safeHostname(referrer);
   if (refHost) hosts.add(refHost);
   return [...hosts];
 }

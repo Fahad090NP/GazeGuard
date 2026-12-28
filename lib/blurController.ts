@@ -2,6 +2,7 @@
 
 import {
   buildBlurCss,
+  buildPreloadSelector,
   type CachedObjectBoxStyle,
   CLASS_BLUR,
   CLASS_HOVER_ENABLED,
@@ -17,6 +18,8 @@ import {
   STYLE_ID,
 } from "./blurStyles.ts";
 import { evaluatePrediction } from "./classifier.ts";
+import { OVERLAY_TOKENS } from "./config.ts";
+import { DEFAULT_SETTINGS } from "./constants.ts";
 import type {
   DetectionDecision,
   GazeGuardSettings,
@@ -453,8 +456,9 @@ export function injectPreloadBlurCss(): void {
   if (document.querySelector(`#${PRELOAD_STYLE_ID}`)) return;
   const style = document.createElement("style");
   style.id = PRELOAD_STYLE_ID;
-  style.textContent =
-    '@keyframes gg-preload-safe{0%,94%{filter:blur(22px) grayscale(100%);}100%{filter:none;}}img:not([data-gg-checked]),video:not([data-gg-checked]),[style*="background-image"][style*="url("]:not([data-gg-checked]):not([aria-hidden="true"]){animation:gg-preload-safe 6.5s linear forwards !important;}';
+  const gray = DEFAULT_SETTINGS.grayscale ? " grayscale(100%)" : "";
+  const blur = `blur(${String(DEFAULT_SETTINGS.blurRadiusPx)}px)${gray}`;
+  style.textContent = `@keyframes gg-preload-safe{0%,94%{filter:${blur};}100%{filter:none;}}${buildPreloadSelector(DEFAULT_SETTINGS).replaceAll("\n", ",")}{animation:gg-preload-safe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;}`;
   root.append(style);
 }
 

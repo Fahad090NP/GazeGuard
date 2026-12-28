@@ -10,8 +10,8 @@
   line-height: 1.4;
   font-weight: 400;
   color-scheme: dark;
-  color: #e2e8f0;
-  background-color: #0f172a;
+  color: var(--gg-color-text);
+  background-color: var(--gg-color-bg);
 }
 
 * {
@@ -20,9 +20,9 @@
 
 body {
   margin: 0;
-  width: 360px;
-  min-height: 480px;
-  background-color: #0f172a;
+  width: var(--gg-popup-width);
+  min-height: var(--gg-popup-min-height);
+  background-color: var(--gg-color-bg);
 }
 
 button {

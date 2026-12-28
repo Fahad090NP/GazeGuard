@@ -36,6 +36,8 @@ describe("sanitizeSettings", () => {
       strictness: 5,
       blurRadiusPx: 2,
       maxVideoFps: 99,
+      hoverDelayMs: 9999,
+      minMediaSizePx: 999,
       whitelist: ["WWW.Example.com", "example.com", 123],
     });
 
@@ -43,6 +45,8 @@ describe("sanitizeSettings", () => {
     expect(result.strictness).toBe(1);
     expect(result.blurRadiusPx).toBe(6);
     expect(result.maxVideoFps).toBe(24);
+    expect(result.hoverDelayMs).toBe(3000);
+    expect(result.minMediaSizePx).toBe(200);
     expect(result.whitelist).toEqual(["example.com"]);
 
     const invalidMode = sanitizeSettings({ blurMode: "unknown" });

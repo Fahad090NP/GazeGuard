@@ -3,6 +3,7 @@
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
+import { UI_TEXT } from "@/lib/config.ts";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_STATS,
@@ -11,16 +12,19 @@ import {
 import {
   type BooleanSettingKey,
   getBooleanSetting,
+  isValidStats,
   loadSettings,
   saveSettings,
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
 import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
+import { cx } from "@/lib/ui.ts";
 import { isHostnameWhitelisted, safeHostname } from "@/lib/url.ts";
 
 import "./app.css";
 import {
   AdvancedCard,
+  HostRow,
   PresetsCard,
   SlidersCard,
   StatsCard,
@@ -37,15 +41,6 @@ const logFailure =
 async function fetchActiveHostname(): Promise<string> {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   return safeHostname(tabs[0]?.url);
-}
-
-function isValidStats(value: unknown): value is GazeGuardStats {
-  if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Partial<GazeGuardStats>;
-  return (
-    typeof candidate.scanned === "number" &&
-    typeof candidate.blurred === "number"
-  );
 }
 
 // Render the GazeGuard popup control panel with instant click persistence and live sync
@@ -121,11 +116,11 @@ function App(): ReactElement {
   const isWhitelisted =
     hostname.length > 0 && isHostnameWhitelisted(hostname, settings.whitelist);
   const isPaused = settings.status === "paused";
-  let statusLabel = "Active";
+  let statusLabel: string = UI_TEXT.statusActive;
   if (isPaused) {
-    statusLabel = "Paused";
+    statusLabel = UI_TEXT.statusPaused;
   } else if (isWhitelisted) {
-    statusLabel = "Whitelisted";
+    statusLabel = UI_TEXT.statusWhitelisted;
   }
 
   // Render header, site toggle, stats, presets, sliders, advanced options, and whitelist
@@ -133,16 +128,19 @@ function App(): ReactElement {
     <main className="root">
       <header className="gg-header">
         <div className="gg-brand">
-          <h1 className="gg-title">GazeGuard</h1>
+          <h1 className="gg-title">{UI_TEXT.appName}</h1>
           <span
-            className={`gg-pill ${isPaused || isWhitelisted ? "gg-pill-paused" : ""}`}
+            className={cx(
+              "gg-pill",
+              (isPaused || isWhitelisted) && "gg-pill-paused",
+            )}
           >
             {statusLabel}
           </span>
         </div>
         <button
           type="button"
-          className={`gg-btn ${isPaused ? "gg-btn-primary" : ""}`}
+          className={cx("gg-btn", isPaused && "gg-btn-primary")}
           onClick={() => {
             saveImmediate({
               ...settings,
@@ -150,29 +148,22 @@ function App(): ReactElement {
             });
           }}
         >
-          {isPaused ? "Resume" : "Pause"}
+          {isPaused ? UI_TEXT.resume : UI_TEXT.pause}
         </button>
       </header>
 
       {hostname ? (
         <section className="gg-card">
-          <div className="gg-row">
-            <span className="gg-host" title={hostname}>
-              {hostname}
-            </span>
-            <button
-              type="button"
-              className="gg-btn"
-              onClick={() => {
-                saveImmediate({
-                  ...settings,
-                  whitelist: toggleWhitelistHost(settings.whitelist, hostname),
-                });
-              }}
-            >
-              {isWhitelisted ? "Enable Here" : "Skip Site"}
-            </button>
-          </div>
+          <HostRow
+            host={hostname}
+            buttonLabel={isWhitelisted ? UI_TEXT.enableHere : UI_TEXT.skipSite}
+            onClick={() => {
+              saveImmediate({
+                ...settings,
+                whitelist: toggleWhitelistHost(settings.whitelist, hostname),
+              });
+            }}
+          />
         </section>
       ) : undefined}
 
@@ -200,7 +191,7 @@ function App(): ReactElement {
       />
 
       <footer className="gg-footer">
-        <span>Alt+G: Pause • Alt+Click: Reveal</span>
+        <span>{UI_TEXT.shortcuts}</span>
         <button
           type="button"
           className="gg-btn"
@@ -214,7 +205,7 @@ function App(): ReactElement {
               .catch(logFailure("resetStats"));
           }}
         >
-          Reset Stats
+          {UI_TEXT.resetStats}
         </button>
       </footer>
     </main>

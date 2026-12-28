@@ -1,5 +1,6 @@
 // Pure CSS stylesheet builders, object-fit content box geometry, and region box merging.
 
+import { OVERLAY_TOKENS } from "./config.ts";
 import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 
 export const STYLE_ID = "gazeguard-style";
@@ -55,7 +56,7 @@ export function buildBlurCss(
   const preloadRule = preloadSelector
     ? `
 ${preloadSelector} {
-  animation: gg-pending-failsafe 6.5s linear forwards !important;
+  animation: gg-pending-failsafe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;
 }
 `
     : "";
@@ -77,7 +78,7 @@ html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover,
 }
 ${preloadRule}
 .${CLASS_PENDING} {
-  animation: gg-pending-failsafe 6.5s linear forwards !important;
+  animation: gg-pending-failsafe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;
 }
 .${CLASS_BLUR} {
   filter: ${blurFilter} !important;
@@ -91,7 +92,7 @@ ${preloadRule}
   position: fixed !important;
   inset: 0 !important;
   pointer-events: none !important;
-  z-index: 2147483645 !important;
+  z-index: ${OVERLAY_TOKENS.overlayZIndex} !important;
   overflow: hidden !important;
 }
 .${CLASS_REGION_OVERLAY} {
@@ -99,12 +100,12 @@ ${preloadRule}
   top: 0 !important;
   left: 0 !important;
   pointer-events: none !important;
-  border-radius: 20px !important;
+  border-radius: ${OVERLAY_TOKENS.regionRadius} !important;
   backdrop-filter: ${blurFilter} !important;
   -webkit-backdrop-filter: ${blurFilter} !important;
-  background: rgba(15, 23, 42, 0.28) !important;
-  -webkit-mask-image: radial-gradient(ellipse 98% 98% at 50% 50%, #000 84%, transparent 100%) !important;
-  mask-image: radial-gradient(ellipse 98% 98% at 50% 50%, #000 84%, transparent 100%) !important;
+  background: ${OVERLAY_TOKENS.regionTint} !important;
+  -webkit-mask-image: ${OVERLAY_TOKENS.regionMask} !important;
+  mask-image: ${OVERLAY_TOKENS.regionMask} !important;
   will-change: transform !important;
 }
 ${hoverRule}

@@ -8,6 +8,17 @@ export type DetectionReason = "nsfw" | "face" | "clean" | "skipped" | "error";
 
 export type DetectionPreset = "balanced" | "strict" | "nsfwOnly" | "custom";
 
+export type BooleanSettingKey =
+  | "blurFemaleFaces"
+  | "blurMaleFaces"
+  | "blurNsfw"
+  | "blurImages"
+  | "blurVideos"
+  | "blurBackgrounds"
+  | "grayscale"
+  | "blurryStart"
+  | "revealOnHover";
+
 export interface GazeGuardSettings {
   status: ProtectionStatus;
   preset: DetectionPreset;

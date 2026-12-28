@@ -1,5 +1,6 @@
 // Background service worker managing offscreen inference, per-tab badges, stats, and menus.
 
+import { BADGE_COLORS, UI_TEXT } from "@/lib/config.ts";
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   loadSettings,
@@ -17,7 +18,7 @@ import type {
   GazeGuardStats,
   RuntimeMessage,
 } from "@/lib/types.ts";
-import { isHostnameWhitelisted } from "@/lib/url.ts";
+import { isHostnameWhitelisted, safeHostname } from "@/lib/url.ts";
 
 const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
@@ -235,15 +236,6 @@ async function forwardBatchAnalysis(
   return response;
 }
 
-function parseHostname(url: string | undefined): string {
-  if (!url) return "";
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return "";
-  }
-}
-
 async function applyTabBadge(
   tabId: number | undefined,
   text: string,
@@ -261,25 +253,25 @@ async function updateActionBadge(
 ): Promise<void> {
   const settings = await getSettings();
   if (settings.status === "paused") {
-    await applyTabBadge(tabId, "OFF", "#b45309");
+    await applyTabBadge(tabId, "OFF", BADGE_COLORS.paused);
     return;
   }
 
-  let hostname = parseHostname(knownUrl);
+  let hostname = safeHostname(knownUrl);
   if (!hostname && tabId !== undefined) {
     try {
       const tab = await browser.tabs.get(tabId);
-      hostname = parseHostname(tab.url);
+      hostname = safeHostname(tab.url);
     } catch {
       hostname = "";
     }
   }
 
   if (hostname && isHostnameWhitelisted(hostname, settings.whitelist)) {
-    await applyTabBadge(tabId, "SKIP", "#475569");
+    await applyTabBadge(tabId, "SKIP", BADGE_COLORS.whitelisted);
     return;
   }
-  await applyTabBadge(tabId, "ON", "#0f766e");
+  await applyTabBadge(tabId, "ON", BADGE_COLORS.active);
 }
 
 // Refresh every active tab's badge when global settings or whitelist change
@@ -299,17 +291,17 @@ function registerContextMenus(): void {
     browser.contextMenus.removeAll().then(() => {
       browser.contextMenus.create({
         id: MENU_TOGGLE_SITE,
-        title: "Toggle GazeGuard on this site",
+        title: UI_TEXT.menuToggleSite,
         contexts: ["page", "image", "video"],
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_MODE,
-        title: "Switch Blur Mode (Full / Region)",
+        title: UI_TEXT.menuToggleMode,
         contexts: ["page", "image", "video"],
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_PAUSE,
-        title: "Pause / Resume GazeGuard",
+        title: UI_TEXT.menuTogglePause,
         contexts: ["page", "image", "video"],
       });
     }),
@@ -334,7 +326,7 @@ async function handleContextMenuClick(
     return;
   }
   if (menuItemId === MENU_TOGGLE_SITE) {
-    const hostname = parseHostname(tabUrl);
+    const hostname = safeHostname(tabUrl);
     if (!hostname) return;
     const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
     await saveSettings({ ...settings, whitelist });

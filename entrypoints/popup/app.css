@@ -1,133 +1,136 @@
 /* Popup layout, header pill, stats grid, blur mode, presets, sliders, and whitelist styles. */
 
 .root {
-  padding: 14px;
+  padding: var(--gg-space-xl);
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--gg-space-lg);
 }
 
+/* Header branding, status pill, and primary action button */
 .gg-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--gg-space-md);
 }
 
 .gg-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--gg-space-md);
 }
 
 .gg-title {
   margin: 0;
   font-size: 16px;
   font-weight: 700;
-  color: #f8fafc;
+  color: var(--gg-color-text-strong);
 }
 
 .gg-pill {
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background-color: #134e4a;
-  color: #5eead4;
+  padding: 2px var(--gg-space-md);
+  border-radius: var(--gg-radius-pill);
+  background-color: var(--gg-color-accent-strong);
+  color: var(--gg-color-accent-text);
 }
 
 .gg-pill-paused {
-  background-color: #78350f;
-  color: #fcd34d;
+  background-color: var(--gg-color-paused-bg);
+  color: var(--gg-color-paused-text);
 }
 
 .gg-btn {
-  border: 1px solid #334155;
-  background-color: #1e293b;
-  color: #f1f5f9;
-  border-radius: 8px;
-  padding: 6px 10px;
+  border: 1px solid var(--gg-color-border);
+  background-color: var(--gg-color-surface);
+  color: var(--gg-color-btn-text);
+  border-radius: var(--gg-radius-md);
+  padding: var(--gg-space-sm) var(--gg-space-md);
   font-size: 12px;
   font-weight: 600;
 }
 
 .gg-btn:hover {
-  border-color: #14b8a6;
+  border-color: var(--gg-color-accent);
 }
 
 .gg-btn-primary {
-  background-color: #0f766e;
-  border-color: #14b8a6;
+  background-color: var(--gg-color-accent-strong);
+  border-color: var(--gg-color-accent);
 }
 
 .gg-btn-compact {
-  padding: 3px 8px;
+  padding: 3px var(--gg-space-md);
   font-size: 11px;
 }
 
+/* Card shell and shared row/host typography */
 .gg-card {
-  background-color: #1e293b;
-  border: 1px solid #334155;
-  border-radius: 10px;
-  padding: 10px 12px;
+  background-color: var(--gg-color-surface);
+  border: 1px solid var(--gg-color-border);
+  border-radius: var(--gg-radius-lg);
+  padding: var(--gg-space-lg) 12px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: var(--gg-space-md);
 }
 
 .gg-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--gg-space-md);
   font-size: 13px;
 }
 
 .gg-host {
   font-weight: 600;
-  color: #f8fafc;
+  color: var(--gg-color-text-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 185px;
+  max-width: var(--gg-host-max-width);
 }
 
 .gg-stats {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
+  gap: var(--gg-space-sm);
   text-align: center;
 }
 
 .gg-stat-val {
   font-size: 14px;
   font-weight: 700;
-  color: #5eead4;
+  color: var(--gg-color-accent-text);
 }
 
 .gg-stat-lbl {
   font-size: 10px;
-  color: #94a3b8;
+  color: var(--gg-color-text-muted);
 }
 
+/* Mode, preset, toggle, and slider controls */
 .gg-modes {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 6px;
+  gap: var(--gg-space-sm);
 }
 
 .gg-presets {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 6px;
+  gap: var(--gg-space-sm);
 }
 
 .gg-preset-btn {
-  border: 1px solid #334155;
-  background-color: #0f172a;
-  color: #cbd5e1;
-  border-radius: 6px;
-  padding: 5px 4px;
+  border: 1px solid var(--gg-color-border);
+  background-color: var(--gg-color-bg);
+  color: var(--gg-color-text-soft);
+  border-radius: var(--gg-radius-sm);
+  padding: 5px var(--gg-space-xs);
   font-size: 11px;
   font-weight: 600;
 }
@@ -137,23 +140,23 @@
 }
 
 .gg-preset-active {
-  background-color: #0f766e;
-  border-color: #14b8a6;
-  color: #fff;
+  background-color: var(--gg-color-accent-strong);
+  border-color: var(--gg-color-accent);
+  color: var(--gg-color-on-accent);
 }
 
 .gg-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 6px 12px;
+  gap: var(--gg-space-sm) 12px;
 }
 
 .gg-check {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--gg-space-sm);
   font-size: 12px;
-  color: #e2e8f0;
+  color: var(--gg-color-text);
   cursor: pointer;
 }
 
@@ -161,22 +164,23 @@
   display: flex;
   justify-content: space-between;
   font-size: 12px;
-  color: #cbd5e1;
+  color: var(--gg-color-text-soft);
 }
 
 .gg-slider {
   width: 100%;
-  accent-color: #14b8a6;
+  accent-color: var(--gg-color-accent);
 }
 
+/* Collapsible advanced settings, whitelist manager, and footer */
 .gg-details {
-  gap: 6px;
+  gap: var(--gg-space-sm);
 }
 
 .gg-summary {
   font-size: 12px;
   font-weight: 600;
-  color: #cbd5e1;
+  color: var(--gg-color-text-soft);
   cursor: pointer;
   user-select: none;
 }
@@ -184,16 +188,16 @@
 .gg-details-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 6px;
+  gap: var(--gg-space-sm);
+  padding-top: var(--gg-space-sm);
 }
 
 .gg-whitelist {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 4px;
-  max-height: 120px;
+  gap: var(--gg-space-sm);
+  padding-top: var(--gg-space-xs);
+  max-height: var(--gg-whitelist-max-height);
   overflow-y: auto;
 }
 
@@ -202,5 +206,5 @@
   justify-content: space-between;
   align-items: center;
   font-size: 11px;
-  color: #94a3b8;
+  color: var(--gg-color-text-muted);
 }

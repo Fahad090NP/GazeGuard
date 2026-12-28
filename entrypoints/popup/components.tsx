@@ -3,41 +3,74 @@
 import type { ReactElement } from "react";
 
 import {
+  BLUR_MODES,
+  type SliderDescriptor,
+  SLIDER_DESCRIPTORS,
+  TOGGLE_ITEMS,
+  PRESET_LIST,
+  UI_TEXT,
+} from "@/lib/config.ts";
+import {
   applyPreset,
   type BooleanSettingKey,
   getBooleanSetting,
 } from "@/lib/storage.ts";
-import type {
-  BlurMode,
-  DetectionPreset,
-  GazeGuardSettings,
-  GazeGuardStats,
-} from "@/lib/types.ts";
+import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
+import { cx } from "@/lib/ui.ts";
 
-// Boolean toggle descriptors rendered in the popup control grid
-const TOGGLE_ITEMS: { key: BooleanSettingKey; label: string }[] = [
-  { key: "blurFemaleFaces", label: "Female Faces" },
-  { key: "blurMaleFaces", label: "Male Faces" },
-  { key: "blurNsfw", label: "NSFW" },
-  { key: "blurImages", label: "Images" },
-  { key: "blurVideos", label: "Videos" },
-  { key: "blurBackgrounds", label: "Backgrounds" },
-  { key: "grayscale", label: "Grayscale" },
-  { key: "blurryStart", label: "Blurry Start" },
-  { key: "revealOnHover", label: "Hover Reveal" },
-];
+// Render one labeled range input driven by a canonical slider descriptor
+function SliderRow({
+  descriptor,
+  value,
+  onChange,
+}: Readonly<{
+  descriptor: SliderDescriptor;
+  value: number;
+  onChange: (value: number) => void;
+}>): ReactElement {
+  return (
+    <>
+      <label className="gg-slider-label" htmlFor={descriptor.id}>
+        <span>{descriptor.label}</span>
+        <span>{descriptor.format(value)}</span>
+      </label>
+      <input
+        id={descriptor.id}
+        type="range"
+        min={descriptor.min}
+        max={descriptor.max}
+        step={descriptor.step}
+        value={value}
+        className="gg-slider"
+        onChange={(event) => {
+          onChange(Number(event.target.value));
+        }}
+      />
+    </>
+  );
+}
 
-const PRESET_LIST: { id: Exclude<DetectionPreset, "custom">; label: string }[] =
-  [
-    { id: "balanced", label: "Modest" },
-    { id: "strict", label: "Strict" },
-    { id: "nsfwOnly", label: "NSFW" },
-  ];
-
-const BLUR_MODES: { id: BlurMode; label: string }[] = [
-  { id: "full", label: "Full Blur (Zero-Leak)" },
-  { id: "region", label: "Smart Region" },
-];
+// Shared host row used by both the active-site card and whitelist entries
+export function HostRow({
+  host,
+  buttonLabel,
+  onClick,
+}: Readonly<{
+  host: string;
+  buttonLabel: string;
+  onClick: () => void;
+}>): ReactElement {
+  return (
+    <div className="gg-row">
+      <span className="gg-host" title={host}>
+        {host}
+      </span>
+      <button type="button" className="gg-btn gg-btn-compact" onClick={onClick}>
+        {buttonLabel}
+      </button>
+    </div>
+  );
+}
 
 // Render local scan, blur, cache hit-rate, and per-item latency counters
 export function StatsCard({
@@ -48,25 +81,22 @@ export function StatsCard({
       ? `${String(Math.round((stats.cacheHits / stats.scanned) * 100))}%`
       : "0%";
 
+  const entries = [
+    { label: UI_TEXT.statScanned, value: String(stats.scanned) },
+    { label: UI_TEXT.statBlurred, value: String(stats.blurred) },
+    { label: UI_TEXT.statCache, value: cacheRate },
+    { label: UI_TEXT.statAvgLatency, value: `${String(stats.avgLatencyMs)}ms` },
+  ];
+
   return (
     <section className="gg-card">
       <div className="gg-stats">
-        <div>
-          <div className="gg-stat-val">{stats.scanned}</div>
-          <div className="gg-stat-lbl">Scanned</div>
-        </div>
-        <div>
-          <div className="gg-stat-val">{stats.blurred}</div>
-          <div className="gg-stat-lbl">Blurred</div>
-        </div>
-        <div>
-          <div className="gg-stat-val">{cacheRate}</div>
-          <div className="gg-stat-lbl">Cache</div>
-        </div>
-        <div>
-          <div className="gg-stat-val">{stats.avgLatencyMs}ms</div>
-          <div className="gg-stat-lbl">Avg / Item</div>
-        </div>
+        {entries.map((entry) => (
+          <div key={entry.label}>
+            <div className="gg-stat-val">{entry.value}</div>
+            <div className="gg-stat-lbl">{entry.label}</div>
+          </div>
+        ))}
       </div>
     </section>
   );
@@ -89,7 +119,10 @@ export function PresetsCard({
           <button
             key={mode.id}
             type="button"
-            className={`gg-preset-btn ${settings.blurMode === mode.id ? "gg-preset-active" : ""}`}
+            className={cx(
+              "gg-preset-btn",
+              settings.blurMode === mode.id && "gg-preset-active",
+            )}
             onClick={() => {
               onImmediateChange({ ...settings, blurMode: mode.id });
             }}
@@ -104,7 +137,10 @@ export function PresetsCard({
           <button
             key={item.id}
             type="button"
-            className={`gg-preset-btn ${settings.preset === item.id ? "gg-preset-active" : ""}`}
+            className={cx(
+              "gg-preset-btn",
+              settings.preset === item.id && "gg-preset-active",
+            )}
             onClick={() => {
               onImmediateChange(applyPreset(settings, item.id));
             }}
@@ -113,9 +149,13 @@ export function PresetsCard({
           </button>
         ))}
         <span
-          className={`gg-preset-btn gg-preset-badge ${settings.preset === "custom" ? "gg-preset-active" : ""}`}
+          className={cx(
+            "gg-preset-btn",
+            "gg-preset-badge",
+            settings.preset === "custom" && "gg-preset-active",
+          )}
         >
-          Custom
+          {UI_TEXT.customPreset}
         </span>
       </div>
 
@@ -137,7 +177,45 @@ export function PresetsCard({
   );
 }
 
-// Render core strictness and blur-radius sliders with live updates
+// Render slider groups from the canonical descriptor table
+function SliderGroupCard({
+  settings,
+  group,
+  onSlideChange,
+}: Readonly<{
+  settings: GazeGuardSettings;
+  group: "core" | "advanced";
+  onSlideChange: (next: GazeGuardSettings) => void;
+}>): ReactElement {
+  const sliders = SLIDER_DESCRIPTORS.filter(
+    (descriptor) => descriptor.group === group,
+  );
+  const content = sliders.map((descriptor) => (
+    <SliderRow
+      key={descriptor.id}
+      descriptor={descriptor}
+      value={settings[descriptor.key]}
+      onChange={(value) => {
+        onSlideChange({
+          ...settings,
+          ...(descriptor.resetsPreset ? { preset: "custom" } : {}),
+          [descriptor.key]: value,
+        });
+      }}
+    />
+  ));
+
+  if (group !== "advanced") {
+    return <section className="gg-card">{content}</section>;
+  }
+  return (
+    <details className="gg-card gg-details">
+      <summary className="gg-summary">{UI_TEXT.advancedTuning}</summary>
+      <div className="gg-details-body">{content}</div>
+    </details>
+  );
+}
+
 export function SlidersCard({
   settings,
   onSlideChange,
@@ -146,53 +224,14 @@ export function SlidersCard({
   onSlideChange: (next: GazeGuardSettings) => void;
 }>): ReactElement {
   return (
-    <section className="gg-card">
-      <label className="gg-slider-label" htmlFor="gg-strictness">
-        <span>Strictness</span>
-        <span>{Math.round(settings.strictness * 100)}%</span>
-      </label>
-      <input
-        id="gg-strictness"
-        type="range"
-        min="0.1"
-        max="1"
-        step="0.05"
-        value={settings.strictness}
-        className="gg-slider"
-        onChange={(event) => {
-          onSlideChange({
-            ...settings,
-            preset: "custom",
-            strictness: Number(event.target.value),
-          });
-        }}
-      />
-
-      <label className="gg-slider-label" htmlFor="gg-blur-radius">
-        <span>Blur Radius</span>
-        <span>{settings.blurRadiusPx}px</span>
-      </label>
-      <input
-        id="gg-blur-radius"
-        type="range"
-        min="6"
-        max="48"
-        step="2"
-        value={settings.blurRadiusPx}
-        className="gg-slider"
-        onChange={(event) => {
-          // Update blur radius immediately without altering preset
-          onSlideChange({
-            ...settings,
-            blurRadiusPx: Number(event.target.value),
-          });
-        }}
-      />
-    </section>
+    <SliderGroupCard
+      settings={settings}
+      group="core"
+      onSlideChange={onSlideChange}
+    />
   );
 }
 
-// Collapsible advanced tuning sliders for video sampling rate, hover delay, and minimum media size
 export function AdvancedCard({
   settings,
   onSlideChange,
@@ -201,72 +240,11 @@ export function AdvancedCard({
   onSlideChange: (next: GazeGuardSettings) => void;
 }>): ReactElement {
   return (
-    <details className="gg-card gg-details">
-      <summary className="gg-summary">Advanced Tuning</summary>
-      <div className="gg-details-body">
-        <label className="gg-slider-label" htmlFor="gg-video-fps">
-          <span>Video Scan Rate</span>
-          <span>{settings.maxVideoFps} fps</span>
-        </label>
-        <input
-          id="gg-video-fps"
-          type="range"
-          min="2"
-          max="24"
-          step="2"
-          value={settings.maxVideoFps}
-          className="gg-slider"
-          onChange={(event) => {
-            onSlideChange({
-              ...settings,
-              maxVideoFps: Number(event.target.value),
-            });
-          }}
-        />
-
-        <label className="gg-slider-label" htmlFor="gg-hover-delay">
-          <span>Hover Reveal Delay</span>
-          <span>{settings.hoverDelayMs}ms</span>
-        </label>
-        <input
-          id="gg-hover-delay"
-          type="range"
-          min="0"
-          max="2000"
-          step="100"
-          value={settings.hoverDelayMs}
-          className="gg-slider"
-          onChange={(event) => {
-            // Update hover reveal delay without altering the active detection preset
-            onSlideChange({
-              ...settings,
-              hoverDelayMs: Number(event.target.value),
-            });
-          }}
-        />
-
-        <label className="gg-slider-label" htmlFor="gg-min-size">
-          <span>Min Media Size</span>
-          <span>{settings.minMediaSizePx}px</span>
-        </label>
-        <input
-          id="gg-min-size"
-          type="range"
-          min="16"
-          max="160"
-          step="8"
-          value={settings.minMediaSizePx}
-          className="gg-slider"
-          onChange={(event) => {
-            onSlideChange({
-              ...settings,
-              preset: "custom",
-              minMediaSizePx: Number(event.target.value),
-            });
-          }}
-        />
-      </div>
-    </details>
+    <SliderGroupCard
+      settings={settings}
+      group="advanced"
+      onSlideChange={onSlideChange}
+    />
   );
 }
 
@@ -283,24 +261,18 @@ export function WhitelistCard({
   return (
     <details className="gg-card gg-details">
       <summary className="gg-summary">
-        Skipped Sites ({whitelist.length})
+        {UI_TEXT.skippedSites} ({whitelist.length})
       </summary>
       <div className="gg-whitelist">
         {whitelist.map((host) => (
-          <div key={host} className="gg-row">
-            <span className="gg-host" title={host}>
-              {host}
-            </span>
-            <button
-              type="button"
-              className="gg-btn gg-btn-compact"
-              onClick={() => {
-                onRemove(host);
-              }}
-            >
-              Remove
-            </button>
-          </div>
+          <HostRow
+            key={host}
+            host={host}
+            buttonLabel={UI_TEXT.remove}
+            onClick={() => {
+              onRemove(host);
+            }}
+          />
         ))}
       </div>
     </details>
