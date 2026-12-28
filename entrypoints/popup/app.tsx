@@ -53,6 +53,11 @@ interface ActiveTabInfo {
   hostname: string;
 }
 
+interface TabProbeResult {
+  connected: boolean;
+  blurred: number;
+}
+
 async function fetchActiveTab(): Promise<ActiveTabInfo> {
   const tabs = await browser.tabs.query({ active: true, currentWindow: true });
   return {
@@ -86,12 +91,20 @@ function resolveStatusLabel(isPaused: boolean, isWhitelisted: boolean): string {
   return UI_TEXT.statusActive;
 }
 
-async function fetchActiveTabBlurred(tabId: number): Promise<number> {
-  const res = await browser.tabs.sendMessage<
-    { type: string },
-    { blurred?: number } | undefined
-  >(tabId, { type: "getTabStats" }, { frameId: 0 });
-  return typeof res?.blurred === "number" ? res.blurred : 0;
+// Probe frame 0 of the active tab; returns connected=false cleanly on pre-install open tabs
+async function probeActiveTab(tabId: number): Promise<TabProbeResult> {
+  try {
+    const res = await browser.tabs.sendMessage<
+      { type: string },
+      { blurred?: number } | undefined
+    >(tabId, { type: "getTabStats" }, { frameId: 0 });
+    return {
+      connected: true,
+      blurred: typeof res?.blurred === "number" ? res.blurred : 0,
+    };
+  } catch {
+    return { connected: false, blurred: 0 };
+  }
 }
 
 // Render the GazeGuard popup control panel with instant click persistence and storage-driven sync
@@ -103,7 +116,12 @@ function App(): ReactElement {
     tabId: undefined,
     hostname: "",
   });
-  const [tabBlurred, setTabBlurred] = useState(0);
+  const [tabState, setTabState] = useState<TabProbeResult>({
+    connected: true,
+    blurred: 0,
+  });
+  const [rescanFeedback, setRescanFeedback] = useState(false);
+  const [resetFeedback, setResetFeedback] = useState(false);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
@@ -131,7 +149,7 @@ function App(): ReactElement {
       .then(async (info) => {
         setActiveTab(info);
         if (info.tabId === undefined || !info.hostname) return;
-        setTabBlurred(await fetchActiveTabBlurred(info.tabId));
+        setTabState(await probeActiveTab(info.tabId));
       })
       .catch(logFailure("fetchActiveTab"));
 
@@ -203,21 +221,42 @@ function App(): ReactElement {
     saveImmediate({ ...settings, preset: "custom", [key]: !current });
   };
 
-  const handleAddWhitelist = (rawHost: string): void => {
+  const handleAddWhitelist = (
+    rawHost: string,
+  ): "added" | "exists" | "invalid" => {
     const clean = normalizeHostname(rawHost);
-    if (!clean || settings.whitelist.includes(clean)) return;
+    if (!clean.includes(".") || clean.startsWith(".") || clean.endsWith(".")) {
+      return "invalid";
+    }
+    if (settings.whitelist.includes(clean)) return "exists";
     saveImmediate({ ...settings, whitelist: [...settings.whitelist, clean] });
+    return "added";
   };
 
   const handleRescanPage = (): void => {
     if (activeTab.tabId === undefined) return;
+    if (!tabState.connected) {
+      browser.tabs
+        .reload(activeTab.tabId)
+        .then(() => {
+          globalThis.close();
+        })
+        .catch(logFailure("reloadTab"));
+      return;
+    }
     browser.tabs
       .sendMessage<{ type: string }, { blurred?: number } | undefined>(
         activeTab.tabId,
         { type: "rescanTab" },
       )
       .then((res) => {
-        if (typeof res?.blurred === "number") setTabBlurred(res.blurred);
+        if (typeof res?.blurred === "number") {
+          setTabState({ connected: true, blurred: res.blurred });
+        }
+        setRescanFeedback(true);
+        setTimeout(() => {
+          setRescanFeedback(false);
+        }, 900);
       })
       .catch(logFailure("rescanTab"));
   };
@@ -228,7 +267,7 @@ function App(): ReactElement {
   const isPaused = settings.status === "paused";
   const statusLabel = resolveStatusLabel(isPaused, isWhitelisted);
 
-  // Render header, active-site bar, stats, presets/styles, sliders, advanced options, and whitelist
+  // Render header, paused banner, active-site bar, stats, controls, advanced options, and whitelist
   return (
     <main className="root">
       <header className="gg-header">
@@ -266,10 +305,18 @@ function App(): ReactElement {
         </button>
       </header>
 
+      {isPaused ? (
+        <div className="gg-banner-paused" role="status">
+          {UI_TEXT.pausedBanner}
+        </div>
+      ) : undefined}
+
       {hostname ? (
         <ActiveSiteCard
           host={hostname}
-          tabBlurred={tabBlurred}
+          tabBlurred={tabState.blurred}
+          tabConnected={tabState.connected}
+          rescanDone={rescanFeedback}
           isWhitelisted={isWhitelisted}
           onRescan={handleRescanPage}
           onToggleSite={() => {
@@ -294,9 +341,14 @@ function App(): ReactElement {
 
       <AdvancedCard
         settings={settings}
+        resetDone={resetFeedback}
         onSlideChange={saveDebounced}
         onResetDefaults={() => {
           saveImmediate({ ...DEFAULT_SETTINGS, whitelist: settings.whitelist });
+          setResetFeedback(true);
+          setTimeout(() => {
+            setResetFeedback(false);
+          }, 900);
         }}
       />
 

@@ -20,6 +20,14 @@ import {
 import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
 import { cx } from "@/lib/ui.ts";
 
+// Format large counters compactly so 5+ digit values never break the 4-column stats grid
+function formatCompactCount(value: number): string {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 10_000) return `${String(Math.round(value / 1000))}k`;
+  if (value >= 1000) return `${(value / 1000).toFixed(1)}k`;
+  return String(value);
+}
+
 // Render one labeled range input driven by a canonical slider descriptor
 function SliderRow({
   descriptor,
@@ -55,20 +63,48 @@ function SliderRow({
   );
 }
 
-// Active-tab host bar with blurred counter, manual Re-scan trigger, and Skip Site toggle
+function renderHostSubtitle(
+  tabConnected: boolean,
+  tabBlurred: number,
+): ReactElement | undefined {
+  if (!tabConnected) {
+    return <span className="gg-host-warn">{UI_TEXT.reloadHint}</span>;
+  }
+  if (tabBlurred > 0) {
+    return (
+      <span className="gg-host-sub">
+        {tabBlurred} {UI_TEXT.pageBlurred}
+      </span>
+    );
+  }
+  return undefined;
+}
+
+// Active-tab host bar with blurred counter, reload/rescan trigger, and Skip Site toggle
 export function ActiveSiteCard({
   host,
   tabBlurred,
+  tabConnected,
+  rescanDone,
   isWhitelisted,
   onRescan,
   onToggleSite,
 }: Readonly<{
   host: string;
   tabBlurred: number;
+  tabConnected: boolean;
+  rescanDone: boolean;
   isWhitelisted: boolean;
   onRescan: () => void;
   onToggleSite: () => void;
 }>): ReactElement {
+  let actionLabel: string = UI_TEXT.rescanPage;
+  if (!tabConnected) {
+    actionLabel = UI_TEXT.reloadTab;
+  } else if (rescanDone) {
+    actionLabel = UI_TEXT.rescanDone;
+  }
+
   return (
     <section className="gg-card">
       <div className="gg-row">
@@ -76,11 +112,7 @@ export function ActiveSiteCard({
           <span className="gg-host" title={host}>
             {host}
           </span>
-          {tabBlurred > 0 ? (
-            <span className="gg-host-sub">
-              {tabBlurred} {UI_TEXT.pageBlurred}
-            </span>
-          ) : undefined}
+          {renderHostSubtitle(tabConnected, tabBlurred)}
         </div>
         <div className="gg-row-actions">
           <button
@@ -88,7 +120,7 @@ export function ActiveSiteCard({
             className="gg-btn gg-btn-compact"
             onClick={onRescan}
           >
-            {UI_TEXT.rescanPage}
+            {actionLabel}
           </button>
           <button
             type="button"
@@ -111,12 +143,16 @@ export function StatsCard({
     stats.scanned > 0
       ? `${String(Math.round((stats.cacheHits / stats.scanned) * 100))}%`
       : "0%";
+  const latencyLabel =
+    stats.scanned > 0 && stats.avgLatencyMs === 0
+      ? "<1ms"
+      : `${String(stats.avgLatencyMs)}ms`;
 
   const entries = [
-    { label: UI_TEXT.statScanned, value: String(stats.scanned) },
-    { label: UI_TEXT.statBlurred, value: String(stats.blurred) },
+    { label: UI_TEXT.statScanned, value: formatCompactCount(stats.scanned) },
+    { label: UI_TEXT.statBlurred, value: formatCompactCount(stats.blurred) },
     { label: UI_TEXT.statCache, value: cacheRate },
-    { label: UI_TEXT.statAvgLatency, value: `${String(stats.avgLatencyMs)}ms` },
+    { label: UI_TEXT.statAvgLatency, value: latencyLabel },
   ];
 
   return (
@@ -263,11 +299,13 @@ function isSliderDisabled(
 function SliderGroupCard({
   settings,
   group,
+  resetDone,
   onSlideChange,
   onResetDefaults,
 }: Readonly<{
   settings: GazeGuardSettings;
   group: "core" | "advanced";
+  resetDone?: boolean;
   onSlideChange: (next: GazeGuardSettings) => void;
   onResetDefaults?: () => void;
 }>): ReactElement {
@@ -290,6 +328,7 @@ function SliderGroupCard({
     />
   ));
 
+  // Wrap advanced controls in a collapsible disclosure with a one-click reset action
   if (group !== "advanced") {
     return <section className="gg-card">{content}</section>;
   }
@@ -304,7 +343,7 @@ function SliderGroupCard({
             className="gg-btn gg-btn-compact gg-reset-btn"
             onClick={onResetDefaults}
           >
-            {UI_TEXT.resetDefaults}
+            {resetDone ? UI_TEXT.resetDone : UI_TEXT.resetDefaults}
           </button>
         ) : undefined}
       </div>
@@ -330,10 +369,12 @@ export function SlidersCard({
 
 export function AdvancedCard({
   settings,
+  resetDone,
   onSlideChange,
   onResetDefaults,
 }: Readonly<{
   settings: GazeGuardSettings;
+  resetDone: boolean;
   onSlideChange: (next: GazeGuardSettings) => void;
   onResetDefaults: () => void;
 }>): ReactElement {
@@ -341,23 +382,25 @@ export function AdvancedCard({
     <SliderGroupCard
       settings={settings}
       group="advanced"
+      resetDone={resetDone}
       onSlideChange={onSlideChange}
       onResetDefaults={onResetDefaults}
     />
   );
 }
 
-// Always-available collapsible whitelist manager with manual domain entry and one-click removal
+// Always-available collapsible whitelist manager with manual entry validation and one-click removal
 export function WhitelistCard({
   whitelist,
   onAdd,
   onRemove,
 }: Readonly<{
   whitelist: readonly string[];
-  onAdd: (host: string) => void;
+  onAdd: (host: string) => "added" | "exists" | "invalid";
   onRemove: (host: string) => void;
 }>): ReactElement {
   const [draft, setDraft] = useState("");
+  const [feedback, setFeedback] = useState("");
 
   return (
     <details className="gg-card gg-details">
@@ -369,9 +412,17 @@ export function WhitelistCard({
         onSubmit={(event) => {
           // Normalize pasted URLs or raw hostnames before persisting to whitelist
           event.preventDefault();
-          if (!draft.trim()) return;
-          onAdd(draft);
-          setDraft("");
+          const outcome = onAdd(draft);
+          if (outcome === "added") {
+            setDraft("");
+            setFeedback("");
+            return;
+          }
+          setFeedback(
+            outcome === "exists"
+              ? UI_TEXT.siteAlreadyAdded
+              : UI_TEXT.siteInvalid,
+          );
         }}
       >
         <input
@@ -382,12 +433,18 @@ export function WhitelistCard({
           className="gg-input"
           onChange={(event) => {
             setDraft(event.target.value);
+            if (feedback) setFeedback("");
           }}
         />
         <button type="submit" className="gg-btn gg-btn-compact">
           {UI_TEXT.addSite}
         </button>
       </form>
+      {feedback ? (
+        <div className="gg-field-hint" role="alert">
+          {feedback}
+        </div>
+      ) : undefined}
       {whitelist.length > 0 ? (
         <div className="gg-whitelist">
           {whitelist.map((host) => (

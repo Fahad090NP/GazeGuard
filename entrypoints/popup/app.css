@@ -73,6 +73,15 @@
   font-size: 11px;
 }
 
+.gg-banner-paused {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--gg-color-paused-text);
+  background-color: var(--gg-color-paused-bg);
+  border-radius: var(--gg-radius-md);
+  padding: var(--gg-space-sm) var(--gg-space-lg);
+}
+
 /* Card shell and active-site host row */
 .gg-card {
   background-color: var(--gg-color-surface);
@@ -112,6 +121,12 @@
   color: var(--gg-color-accent-text);
 }
 
+.gg-host-warn {
+  font-size: 10px;
+  color: var(--gg-color-paused-text);
+}
+
+/* Compact host action buttons and 4-column statistics grid */
 .gg-row-actions {
   display: flex;
   align-items: center;
@@ -255,6 +270,11 @@
   border-radius: var(--gg-radius-sm);
   padding: var(--gg-space-xs) var(--gg-space-md);
   font-size: 12px;
+}
+
+.gg-field-hint {
+  font-size: 11px;
+  color: var(--gg-color-paused-text);
 }
 
 .gg-whitelist {

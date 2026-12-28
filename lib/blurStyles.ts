@@ -26,12 +26,12 @@ export interface CachedObjectBoxStyle {
   position: string;
 }
 
-// Build preload selectors only for enabled media types, skipping gradients and aria-hidden elements
+// Build preload selectors only for enabled media types, skipping gradients, tiny icons, and SVGs
 export function buildPreloadSelector(settings: GazeGuardSettings): string {
   const parts: string[] = [];
   if (settings.blurImages) {
     parts.push(
-      "img:not([data-gg-checked])",
+      'img:not([data-gg-checked]):not([aria-hidden="true"]):not([width="16"]):not([width="20"]):not([width="24"]):not([src$=".svg" i]):not([src$=".ico" i]):not([src^="data:image/svg" i])',
       "svg image:not([data-gg-checked])",
     );
     if (settings.blurBackgrounds) {
@@ -137,6 +137,7 @@ ${pendingRule}
   filter: none !important;
   clip-path: none !important;
   animation: none !important;
+  transition: filter 0.14s ease !important;
 }
 #${OVERLAY_ROOT_ID} {
   position: fixed !important;
