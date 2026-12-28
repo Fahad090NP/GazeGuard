@@ -52,6 +52,9 @@ export function captureImageDataUrl(
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
     return canvas.toDataURL("image/jpeg", 0.78);
   } catch {
+    // Discard permanently tainted canvas so subsequent same-origin, blob, and canvas captures succeed
+    sharedCaptureCanvas = undefined;
+    sharedCaptureCtx = undefined;
     return undefined;
   }
 }

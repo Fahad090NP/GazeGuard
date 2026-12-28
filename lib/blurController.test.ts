@@ -10,11 +10,12 @@ import {
 import { DEFAULT_SETTINGS } from "./constants.ts";
 
 describe("buildPreloadSelector", () => {
-  it("emits preload selectors only for enabled media types", () => {
+  it("emits preload selectors only for enabled media types and skips non-url/hidden backgrounds", () => {
     const allEnabled = buildPreloadSelector(DEFAULT_SETTINGS);
     expect(allEnabled).toContain("img:not([data-gg-checked])");
     expect(allEnabled).toContain("video:not([data-gg-checked])");
-    expect(allEnabled).toContain("background-image");
+    expect(allEnabled).toContain('[style*="background-image"][style*="url("]');
+    expect(allEnabled).toContain(':not([aria-hidden="true"])');
 
     const imagesOnly = buildPreloadSelector({
       ...DEFAULT_SETTINGS,

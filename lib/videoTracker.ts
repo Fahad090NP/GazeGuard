@@ -1,6 +1,11 @@
-// Per-video throttled frame sampling, frame-diff skipping, and temporal hysteresis controller.
+// Per-video throttled frame sampling, frame-diff skipping, SPA recycling, and hysteresis control.
 
-import { applyDecision, clearBlur } from "./blurController.ts";
+import {
+  applyDecision,
+  clearBlur,
+  markPendingBlur,
+  resetElementBlurState,
+} from "./blurController.ts";
 import {
   VIDEO_NEGATIVE_THRESHOLD,
   VIDEO_POSITIVE_THRESHOLD,
@@ -32,6 +37,7 @@ export interface TrackVideoOptions {
 
 type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 
+// Sampling intervals, frame-diff thresholds, and IoU smoothing constants
 const IDLE_CHECK_MS = 1000;
 const TAINT_BACKOFF_MS = 5000;
 const FRAME_DIFF_SKIP_THRESHOLD = 4.5;
@@ -56,6 +62,8 @@ interface VideoState {
   hasPrevSig: boolean;
   lastAnalyzedMs: number;
   lastResponse: AnalyzeMediaResponse | undefined;
+  lastSrc: string;
+  isBlurred: boolean;
   options: VideoLoopOptions;
   visible: boolean;
   inFlight: boolean;
@@ -152,19 +160,21 @@ export function updateVideoTracks(
   return nextTracks;
 }
 
+// Clear clean unblurred videos immediately while holding blurred videos across transient drops
 function applyTemporalDecision(
   state: VideoState,
   shouldBlurFrame: boolean,
   response: AnalyzeMediaResponse,
 ): void {
   if (shouldBlurFrame) {
-    state.positiveStreak++;
+    state.positiveStreak += 1;
     state.negativeStreak = 0;
     const regions = response.decision.regions;
     if (regions && regions.length > 0) {
       state.tracks = updateVideoTracks(state.tracks, regions);
     }
     if (state.positiveStreak >= VIDEO_POSITIVE_THRESHOLD) {
+      state.isBlurred = true;
       const decision =
         state.tracks.length > 0 && regions && regions.length > 0
           ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
@@ -174,9 +184,10 @@ function applyTemporalDecision(
     return;
   }
 
-  state.negativeStreak++;
+  state.negativeStreak += 1;
   state.positiveStreak = 0;
-  if (state.negativeStreak >= VIDEO_NEGATIVE_THRESHOLD) {
+  if (!state.isBlurred || state.negativeStreak >= VIDEO_NEGATIVE_THRESHOLD) {
+    state.isBlurred = false;
     state.tracks = [];
     applyDecision(state.video, response.decision, response.raw);
   }
@@ -188,7 +199,6 @@ function clearScheduledTick(state: VideoState): void {
   state.timer = undefined;
 }
 
-// Schedule a single timer per video instead of waking on every rendered frame
 function scheduleTick(state: VideoState, delayMs: number): void {
   clearScheduledTick(state);
   if (!state.video.isConnected) return;
@@ -199,6 +209,27 @@ function scheduleTick(state: VideoState, delayMs: number): void {
     },
     Math.max(0, delayMs),
   );
+}
+
+function createSignatureContext(): CanvasRenderingContext2D | undefined {
+  const sigCanvas = document.createElement("canvas");
+  sigCanvas.width = 16;
+  sigCanvas.height = 16;
+  return sigCanvas.getContext("2d", { willReadFrequently: true }) ?? undefined;
+}
+
+// Recreate capture canvases after a CORS taint or source swap so clean videos are never stuck tainted
+function resetVideoCanvases(state: VideoState): void {
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  const sigCtx = createSignatureContext();
+  if (ctx) {
+    state.canvas = canvas;
+    state.ctx = ctx;
+  }
+  if (sigCtx) {
+    state.sigCtx = sigCtx;
+  }
 }
 
 // Skip IPC and ML when a static/unchanged frame matches the previous analyzed fingerprint
@@ -221,6 +252,20 @@ function canSkipUnchangedFrame(state: VideoState, now: number): boolean {
   );
 }
 
+function currentVideoSrc(video: HTMLVideoElement): string {
+  return video.currentSrc || video.src || "";
+}
+
+// Verify video is still connected, active, and playing the same source after async IPC
+function isVideoFrameStillValid(state: VideoState, frameSrc: string): boolean {
+  return (
+    state.video.isConnected &&
+    state.options.isSiteActive() &&
+    state.options.getSettings().blurVideos &&
+    currentVideoSrc(state.video) === frameSrc
+  );
+}
+
 async function sampleVideoFrame(
   state: VideoState,
   analyze: AnalyzeFn,
@@ -239,6 +284,7 @@ async function sampleVideoFrame(
   if (!dataUrl) {
     state.captureFailures += 1;
     state.lastSampleMs = now;
+    resetVideoCanvases(state);
     return;
   }
 
@@ -248,6 +294,7 @@ async function sampleVideoFrame(
     state.sigCtx,
     state.prevSig,
   );
+  const frameSrc = currentVideoSrc(state.video);
   state.inFlight = true;
   state.lastSampleMs = now;
   try {
@@ -255,10 +302,10 @@ async function sampleVideoFrame(
       type: "analyzeMedia",
       key: `video:${String(Math.round(now))}`,
       mediaKind: "video",
-      src: state.video.currentSrc || "",
+      src: frameSrc,
       dataUrl,
     });
-    if (response.ok) {
+    if (response.ok && isVideoFrameStillValid(state, frameSrc)) {
       state.initialSampled = true;
       state.lastAnalyzedMs = now;
       state.lastResponse = response;
@@ -301,6 +348,7 @@ async function processTick(state: VideoState): Promise<void> {
 
     const settings = options.getSettings();
     if (!options.isSiteActive() || !settings.blurVideos) {
+      state.isBlurred = false;
       clearBlur(video);
       return;
     }
@@ -313,22 +361,65 @@ async function processTick(state: VideoState): Promise<void> {
   } catch (error) {
     console.warn("[GazeGuard] Video tick failed:", error);
   } finally {
-    // Pause silently while detached and resume automatically if SPA reparents the element
     scheduleTick(state, nextDelay);
   }
+}
+
+// Reset stale tracks, streaks, and pending blur when an SPA swaps a recycled video's source
+function resetForNewVideoSource(state: VideoState): void {
+  state.lastSrc = currentVideoSrc(state.video);
+  state.tracks = [];
+  state.positiveStreak = 0;
+  state.negativeStreak = 0;
+  state.lastResponse = undefined;
+  state.isBlurred = false;
+  state.initialSampled = false;
+  state.hasPrevSig = false;
+  state.captureFailures = 0;
+  resetVideoCanvases(state);
+
+  const settings = state.options.getSettings();
+  if (state.options.isSiteActive() && settings.blurVideos) {
+    resetElementBlurState(state.video);
+    markPendingBlur(state.video, settings);
+  }
+  if (state.visible && state.video.isConnected) {
+    scheduleTick(state, 0);
+  }
+}
+
+// Attach lifecycle listeners handling source swaps, seeks, and immediate play/playing reaction
+function attachVideoListeners(state: VideoState): void {
+  const { video } = state;
+  const triggerImmediateSample = (): void => {
+    state.initialSampled = false;
+    state.hasPrevSig = false;
+    state.captureFailures = 0;
+    if (state.visible && video.isConnected) scheduleTick(state, 0);
+  };
+
+  video.addEventListener("emptied", () => {
+    resetForNewVideoSource(state);
+  });
+  video.addEventListener("loadeddata", () => {
+    if (currentVideoSrc(video) === state.lastSrc) {
+      triggerImmediateSample();
+    } else {
+      resetForNewVideoSource(state);
+    }
+  });
+  video.addEventListener("seeked", () => {
+    state.tracks = [];
+    triggerImmediateSample();
+  });
+  video.addEventListener("play", triggerImmediateSample);
+  video.addEventListener("playing", triggerImmediateSample);
 }
 
 // Check whether a video already has live frame tracking so poster scans never overwrite it
 export function isVideoActivelyTracked(video: HTMLVideoElement): boolean {
   const state = trackers.get(video);
   return Boolean(state && (state.initialSampled || !video.paused));
-}
-
-function createSignatureContext(): CanvasRenderingContext2D | undefined {
-  const sigCanvas = document.createElement("canvas");
-  sigCanvas.width = 16;
-  sigCanvas.height = 16;
-  return sigCanvas.getContext("2d", { willReadFrequently: true }) ?? undefined;
 }
 
 // Start or resume tracking for a video element without mutating its DOM attributes
@@ -357,6 +448,8 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     hasPrevSig: false,
     lastAnalyzedMs: 0,
     lastResponse: undefined,
+    lastSrc: currentVideoSrc(options.video),
+    isBlurred: false,
     options: {
       getSettings: options.getSettings,
       isSiteActive: options.isSiteActive,
@@ -373,20 +466,8 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     tracks: [],
   };
 
-  // Sample immediately on playback start, frame load, or seek without waiting for idle polling
-  const triggerImmediateSample = (): void => {
-    state.initialSampled = false;
-    state.hasPrevSig = false;
-    state.captureFailures = 0;
-    if (state.visible && state.video.isConnected) {
-      scheduleTick(state, 0);
-    }
-  };
-  options.video.addEventListener("loadeddata", triggerImmediateSample);
-  options.video.addEventListener("seeked", triggerImmediateSample);
-  options.video.addEventListener("play", triggerImmediateSample);
-  options.video.addEventListener("playing", triggerImmediateSample);
-
+  // Register playback/source-swap listeners and kick off immediate initial sampling
+  attachVideoListeners(state);
   trackers.set(options.video, state);
   scheduleTick(state, 0);
 }
