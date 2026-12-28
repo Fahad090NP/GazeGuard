@@ -22,7 +22,9 @@ describe("buildPreloadSelector", () => {
       blurVideos: false,
       blurBackgrounds: false,
     });
-    expect(imagesOnly).toBe("img:not([data-gg-checked])");
+    expect(imagesOnly).toBe(
+      "img:not([data-gg-checked]),\nsvg image:not([data-gg-checked])",
+    );
 
     const videosOnly = buildPreloadSelector({
       ...DEFAULT_SETTINGS,

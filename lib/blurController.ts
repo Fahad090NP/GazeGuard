@@ -1,9 +1,10 @@
-// Full-element blur, Shadow DOM styling, fullscreen-safe region overlays, and reveal state.
+// Full-element blur, text-safe background covers, Shadow DOM styling, region overlays, and reveal.
 
 import {
   buildBlurCss,
   buildPreloadSelector,
   type CachedObjectBoxStyle,
+  CLASS_BG_COVER,
   CLASS_BLUR,
   CLASS_HOVER_ENABLED,
   CLASS_PENDING,
@@ -19,7 +20,13 @@ import {
 } from "./blurStyles.ts";
 import { evaluatePrediction } from "./classifier.ts";
 import { OVERLAY_TOKENS } from "./config.ts";
-import { DEFAULT_SETTINGS } from "./constants.ts";
+import { DEFAULT_SETTINGS } from "./constants.ts"; // Default blur parameters for preload CSS
+import {
+  getShadowRoot,
+  isDirectMediaElement,
+  isSvgImageElement,
+  type MediaElement,
+} from "./domScanner.ts";
 import type {
   DetectionDecision,
   GazeGuardSettings,
@@ -29,10 +36,11 @@ import type {
 
 export {
   buildPreloadSelector,
+  CLASS_BG_COVER,
+  CLASS_REGION_OVERLAY,
   computeRenderedContentBox,
   mergeOverlappingRegions,
   OVERLAY_ROOT_ID,
-  CLASS_REGION_OVERLAY,
 } from "./blurStyles.ts";
 
 const PRUNE_THRESHOLD = 250;
@@ -44,15 +52,15 @@ interface RegionRecord {
 }
 
 // Weak and bounded registries tracking blurred elements, Shadow DOMs, and fullscreen fallbacks
-const rawPredictions = new WeakMap<HTMLElement, RawPrediction>();
-const trackedElements = new Set<HTMLElement>();
+const rawPredictions = new WeakMap<MediaElement, RawPrediction>();
+const trackedElements = new Set<MediaElement>();
 const trackedShadowRoots = new Set<ShadowRoot>();
-const regionRecords = new Map<HTMLElement, RegionRecord>();
+const regionRecords = new Map<MediaElement, RegionRecord>();
 const fullscreenFallbackVideos = new Set<HTMLVideoElement>();
-const hoverAttached = new WeakSet<HTMLElement>();
-const hoverTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
-const clipAncestorsCache = new WeakMap<HTMLElement, HTMLElement[]>();
-let objectFitCache = new WeakMap<HTMLElement, CachedObjectBoxStyle>();
+const hoverAttached = new WeakSet<MediaElement>();
+const hoverTimers = new WeakMap<MediaElement, ReturnType<typeof setTimeout>>();
+let clipAncestorsCache = new WeakMap<MediaElement, HTMLElement[]>();
+let objectFitCache = new WeakMap<MediaElement, CachedObjectBoxStyle>();
 
 let activeHoverDelayMs = 650;
 let activeRevealOnHover = true;
@@ -98,7 +106,7 @@ function nextAncestorElement(node: Element): HTMLElement | undefined {
   return undefined;
 }
 
-function findClipAncestors(element: HTMLElement): HTMLElement[] {
+function findClipAncestors(element: MediaElement): HTMLElement[] {
   const cached = clipAncestorsCache.get(element);
   if (cached) return cached;
 
@@ -119,7 +127,7 @@ function findClipAncestors(element: HTMLElement): HTMLElement[] {
 }
 
 // Clip against overflow ancestors inside the active fullscreen subtree only
-function getVisibleClipRect(element: HTMLElement, rect: DOMRect): PixelRect {
+function getVisibleClipRect(element: MediaElement, rect: DOMRect): PixelRect {
   let left = Math.max(0, rect.left);
   let top = Math.max(0, rect.top);
   let right = Math.min(window.innerWidth, rect.right);
@@ -145,7 +153,7 @@ function getVisibleClipRect(element: HTMLElement, rect: DOMRect): PixelRect {
 
 // Hide overlays when hidden by CSS visibility, offscreen, native-video fullscreen, or revealed
 function isElementHiddenForOverlay(
-  element: HTMLElement,
+  element: MediaElement,
   rect: DOMRect,
   clipRect: PixelRect,
 ): boolean {
@@ -168,7 +176,7 @@ function isElementHiddenForOverlay(
 }
 
 interface OverlayMeasurement {
-  element: HTMLElement;
+  element: MediaElement;
   record: RegionRecord;
   rect: DOMRect;
   contentRect: PixelRect;
@@ -199,7 +207,7 @@ function isOutsideViewport(
 
 // Compute the actual rendered media bounds for both images and videos with object-fit
 function resolveMediaContentRect(
-  element: HTMLElement,
+  element: MediaElement,
   rect: DOMRect,
 ): PixelRect {
   let intrinsicW = 0;
@@ -330,6 +338,7 @@ function syncFullscreenVideoFallbacks(): void {
 
 function handleFullscreenChange(): void {
   objectFitCache = new WeakMap();
+  clipAncestorsCache = new WeakMap();
   syncFullscreenVideoFallbacks();
   if (overlayRoot?.isConnected) {
     const host = getOverlayHost();
@@ -340,6 +349,7 @@ function handleFullscreenChange(): void {
 
 function handleResizeChange(): void {
   objectFitCache = new WeakMap();
+  clipAncestorsCache = new WeakMap();
   scheduleOverlaySync();
 }
 
@@ -355,7 +365,7 @@ function ensureOverlayListeners(): void {
   resizeObserver = new ResizeObserver(handleResizeChange);
 }
 
-function clearRegionOverlays(element: HTMLElement): void {
+function clearRegionOverlays(element: MediaElement): void {
   const existing = regionRecords.get(element);
   if (existing) {
     for (const overlay of existing.overlays) {
@@ -372,7 +382,7 @@ function clearRegionOverlays(element: HTMLElement): void {
 }
 
 // Delay hover-reveal on region overlays and re-hide immediately on leave
-function attachHoverListeners(element: HTMLElement): void {
+function attachHoverListeners(element: MediaElement): void {
   if (hoverAttached.has(element)) return;
   hoverAttached.add(element);
 
@@ -400,7 +410,7 @@ function attachHoverListeners(element: HTMLElement): void {
 
 // Create and mount merged fixed-position region overlays for one media element
 function applyRegionOverlays(
-  element: HTMLElement,
+  element: MediaElement,
   regions: NormalizedBox[],
 ): void {
   ensureOverlayListeners();
@@ -441,7 +451,7 @@ function syncStyleElement(container: ParentNode, cssText: string): void {
   }
 }
 
-// Register an open ShadowRoot so blur, pending, and reveal CSS rules work inside Shadow DOM
+// Register a ShadowRoot so blur, pending, and reveal CSS rules work inside Shadow DOM
 export function registerShadowRoot(shadow: ShadowRoot): void {
   if (trackedShadowRoots.has(shadow)) return;
   trackedShadowRoots.add(shadow);
@@ -466,7 +476,7 @@ export function removePreloadBlurCss(): void {
   document.querySelector(`#${PRELOAD_STYLE_ID}`)?.remove();
 }
 
-export function markElementChecked(element: HTMLElement): void {
+export function markElementChecked(element: MediaElement): void {
   element.dataset["ggChecked"] = "1";
 }
 
@@ -495,7 +505,7 @@ export function syncBlurStyles(
 }
 
 export function markPendingBlur(
-  element: HTMLElement,
+  element: MediaElement,
   settings: GazeGuardSettings,
 ): void {
   if (settings.blurryStart && !element.classList.contains(CLASS_REVEALED)) {
@@ -503,16 +513,21 @@ export function markPendingBlur(
   }
 }
 
-export function clearBlur(element: HTMLElement): void {
-  element.classList.remove(CLASS_BLUR, CLASS_PENDING);
+export function clearBlur(element: MediaElement): void {
+  element.classList.remove(CLASS_BLUR, CLASS_BG_COVER, CLASS_PENDING);
   clearRegionOverlays(element);
   delete element.dataset["ggReason"];
   element.dataset["ggChecked"] = "1";
 }
 
 // Reset all blur, reveal, and checked markers when an SPA recycles an img or video element
-export function resetElementBlurState(element: HTMLElement): void {
-  element.classList.remove(CLASS_BLUR, CLASS_PENDING, CLASS_REVEALED);
+export function resetElementBlurState(element: MediaElement): void {
+  element.classList.remove(
+    CLASS_BLUR,
+    CLASS_BG_COVER,
+    CLASS_PENDING,
+    CLASS_REVEALED,
+  );
   clearRegionOverlays(element);
   delete element.dataset["ggReason"];
   delete element.dataset["ggChecked"];
@@ -533,9 +548,15 @@ function pruneDetachedTracked(): void {
   }
 }
 
-// Apply targeted region overlays when provided or rock-solid full-element blur otherwise
+// Cover CSS background containers with children/text using a gradient so foreground text stays readable
+function shouldUseBackgroundCover(element: MediaElement): boolean {
+  if (isDirectMediaElement(element)) return false;
+  return element.childElementCount > 0 || element.textContent.trim().length > 0;
+}
+
+// Apply targeted region overlays, text-safe background cover, or rock-solid full-element blur
 export function applyDecision(
-  element: HTMLElement,
+  element: MediaElement,
   decision: DetectionDecision,
   raw?: RawPrediction,
 ): void {
@@ -558,50 +579,89 @@ export function applyDecision(
     decision.regions &&
     decision.regions.length > 0
   ) {
-    element.classList.remove(CLASS_BLUR);
+    element.classList.remove(CLASS_BLUR, CLASS_BG_COVER);
     applyRegionOverlays(element, decision.regions);
     return;
   }
 
   clearRegionOverlays(element);
+  if (shouldUseBackgroundCover(element)) {
+    element.classList.remove(CLASS_BLUR);
+    element.classList.add(CLASS_BG_COVER);
+    return;
+  }
+  element.classList.remove(CLASS_BG_COVER);
   element.classList.add(CLASS_BLUR);
 }
 
-// Find the closest blurred element along a click's composedPath, including inside Shadow DOM
-export function findBlurredTarget(event: Event): HTMLElement | undefined {
-  for (const node of event.composedPath()) {
-    if (!(node instanceof HTMLElement)) continue;
-    if (
-      node.classList.contains(CLASS_BLUR) ||
-      node.classList.contains(CLASS_REGION_BLUR)
-    ) {
-      return node;
+function isBlurredNode(node: unknown): node is MediaElement {
+  if (!(node instanceof HTMLElement || isSvgImageElement(node))) return false;
+  return (
+    node.classList.contains(CLASS_BLUR) ||
+    node.classList.contains(CLASS_BG_COVER) ||
+    node.classList.contains(CLASS_REGION_BLUR)
+  );
+}
+
+// Drill through hit-tested elements and nested shadow roots to locate media behind click-shields
+function findBlurredAtPoint(
+  root: Document | ShadowRoot,
+  x: number,
+  y: number,
+  depth = 0,
+): MediaElement | undefined {
+  if (depth > 4 || typeof root.elementsFromPoint !== "function") {
+    return undefined;
+  }
+  for (const el of root.elementsFromPoint(x, y)) {
+    if (isBlurredNode(el)) return el;
+    const shadow = getShadowRoot(el);
+    if (shadow) {
+      const nested = findBlurredAtPoint(shadow, x, y, depth + 1);
+      if (nested) return nested;
     }
   }
   return undefined;
 }
 
-export function toggleManualReveal(element: HTMLElement): boolean {
-  const isBlurred =
-    element.classList.contains(CLASS_BLUR) ||
-    element.classList.contains(CLASS_REGION_BLUR);
-  if (!isBlurred) return false;
+// Find the closest blurred element along composedPath or behind transparent click-shields
+export function findBlurredTarget(event: Event): MediaElement | undefined {
+  for (const node of event.composedPath()) {
+    if (isBlurredNode(node)) return node;
+  }
+  if (event instanceof MouseEvent) {
+    return findBlurredAtPoint(document, event.clientX, event.clientY);
+  }
+  return undefined;
+}
+
+export function toggleManualReveal(element: MediaElement): boolean {
+  if (!isBlurredNode(element)) return false;
   element.classList.toggle(CLASS_REVEALED);
   scheduleOverlaySync();
   return true;
 }
 
+export function countActiveBlurredElements(): number {
+  let count = 0;
+  for (const element of trackedElements) {
+    if (
+      element.isConnected &&
+      isBlurredNode(element) &&
+      !element.classList.contains(CLASS_REVEALED)
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function isMediaTypeEnabled(
-  element: HTMLElement,
+  element: MediaElement,
   settings: GazeGuardSettings,
 ): boolean {
   if (element instanceof HTMLVideoElement) return settings.blurVideos;
-  if (
-    element instanceof HTMLImageElement ||
-    element instanceof HTMLCanvasElement
-  ) {
-    return settings.blurImages;
-  }
+  if (isDirectMediaElement(element)) return settings.blurImages;
   return settings.blurImages && settings.blurBackgrounds;
 }
 

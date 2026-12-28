@@ -1,6 +1,11 @@
-// DOM media discovery, multi-layer CSS background extraction, and false-positive filtering.
+// DOM media discovery, multi-layer CSS background extraction, Shadow DOM, and false-positive filtering.
 
 import { safeHostname } from "./url.ts";
+
+export type DirectMediaElement =
+  HTMLImageElement | HTMLVideoElement | HTMLCanvasElement | SVGImageElement;
+
+export type MediaElement = HTMLElement | SVGImageElement;
 
 // Non-rendering and inline text tags rarely host class-based background media
 const NON_MEDIA_TAGS = new Set([
@@ -54,7 +59,7 @@ const NON_MEDIA_TAGS = new Set([
   "VAR",
 ]);
 
-const CONTAINER_BG_TAGS = new Set([
+export const CONTAINER_BG_TAGS = new Set([
   "DIV",
   "FIGURE",
   "A",
@@ -71,6 +76,33 @@ const IMAGE_SET_TOKEN = "image-set(";
 const SVG_DATA_SCHEME = "data:image/svg+xml";
 const ABOUT_SCHEME = "about:";
 const JAVASCRIPT_SCHEME = "javascript:";
+const MAX_BG_CHILDREN = 8;
+
+interface ExtensionDomApi {
+  openOrClosedShadowRoot?: (element: Element) => ShadowRoot | undefined;
+}
+
+// Access both open and closed shadow roots when the extension DOM helper is available
+export function getShadowRoot(element: Element): ShadowRoot | undefined {
+  const extBrowser = (globalThis as { browser?: { dom?: ExtensionDomApi } })
+    .browser;
+  const openOrClosed = extBrowser?.dom?.openOrClosedShadowRoot;
+  if (openOrClosed) {
+    try {
+      const closed = openOrClosed(element);
+      if (closed) return closed;
+    } catch (error: unknown) {
+      console.warn("domScanner: openOrClosedShadowRoot failed", error);
+    }
+  }
+  return element.shadowRoot ?? undefined;
+}
+
+export function isSvgImageElement(node: unknown): node is SVGImageElement {
+  return (
+    typeof SVGImageElement !== "undefined" && node instanceof SVGImageElement
+  );
+}
 
 // Read an ASCII code point without repeating nullish fallbacks at call sites
 function codeAt(value: string, index: number): number {
@@ -154,6 +186,27 @@ export function isSkippableUrl(url: string): boolean {
   return hasSkippableExtension(url, start);
 }
 
+// Find the closing ')' for an unquoted url(...) handling escaped and balanced parentheses
+function findUnquotedUrlEnd(raw: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < raw.length; i += 1) {
+    const ch = raw.charAt(i);
+    if (ch === "\\") {
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      continue;
+    }
+    if (ch === ")") {
+      if (depth === 0) return i;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
 // Parse one url(...) token starting right after "url(" and return its value + next cursor
 function parseUrlToken(
   raw: string,
@@ -170,10 +223,14 @@ function parseUrlToken(
       nextIndex: closeQuote + 1,
     };
   }
-  const closeParen = raw.indexOf(")", cursor);
+  const closeParen = findUnquotedUrlEnd(raw, cursor);
   if (closeParen <= cursor) return undefined;
+  const unescaped = raw
+    .slice(cursor, closeParen)
+    .trim()
+    .replaceAll(/\\([()])/g, "$1");
   return {
-    url: raw.slice(cursor, closeParen).trim(),
+    url: unescaped,
     nextIndex: closeParen + 1,
   };
 }
@@ -233,36 +290,39 @@ export function isEligibleDimensions(
   return width >= minSizePx && height >= minSizePx;
 }
 
-// Skip small decorative icons, favicons, and button glyphs to prevent UI over-blurring
+// Skip small decorative icons and glyphs without exempting large aria-hidden thumbnails or avatars
 export function isDecorativeUiElement(
   element: Element,
   width: number,
   height: number,
 ): boolean {
-  if (element.getAttribute("aria-hidden") === "true") return true;
   const maxDim = Math.max(width, height);
-  if (maxDim <= 64 && element.closest("button, [role='button'], nav, header")) {
+  if (maxDim <= 64 && element.getAttribute("aria-hidden") === "true") {
+    return true;
+  }
+  if (maxDim <= 32 && element.closest("button, [role='button'], nav, header")) {
     return true;
   }
   return false;
 }
 
-function isDirectMediaElement(node: unknown): node is HTMLElement {
+export function isDirectMediaElement(
+  node: unknown,
+): node is DirectMediaElement {
   return (
     node instanceof HTMLImageElement ||
     node instanceof HTMLVideoElement ||
-    node instanceof HTMLCanvasElement
+    node instanceof HTMLCanvasElement ||
+    isSvgImageElement(node)
   );
 }
 
 // Detect elements likely to carry a CSS background image without forcing layout or style recalc
-function hasBackgroundCandidate(el: HTMLElement): boolean {
-  if (el.getAttribute("aria-hidden") === "true") return false;
+export function hasBackgroundCandidate(el: HTMLElement): boolean {
   if (el.style.backgroundImage) {
     const url = extractBackgroundUrl(el.style.backgroundImage);
     return Boolean(url && !isSkippableUrl(url));
   }
-  if (NON_MEDIA_TAGS.has(el.tagName)) return false;
   if (
     el.getAttribute("role") === "img" ||
     el.dataset["bg"] !== undefined ||
@@ -270,49 +330,52 @@ function hasBackgroundCandidate(el: HTMLElement): boolean {
   ) {
     return true;
   }
+  if (NON_MEDIA_TAGS.has(el.tagName)) return false;
   return (
     CONTAINER_BG_TAGS.has(el.tagName) &&
     el.classList.length > 0 &&
-    el.childElementCount <= 1
+    el.childElementCount <= MAX_BG_CHILDREN
   );
 }
 
-function collectFromRoot(root: ParentNode, out: HTMLElement[]): void {
+function isCandidateMedia(el: Element): el is MediaElement {
+  if (isDirectMediaElement(el)) return true;
+  return el instanceof HTMLElement && hasBackgroundCandidate(el);
+}
+
+function collectFromRoot(root: ParentNode, out: MediaElement[]): void {
   const elements = root.querySelectorAll("*");
   for (const el of elements) {
-    if (
-      el instanceof HTMLElement &&
-      (isDirectMediaElement(el) || hasBackgroundCandidate(el))
-    ) {
+    if (isCandidateMedia(el)) {
       out.push(el);
     }
-    if (el.shadowRoot) {
-      collectFromRoot(el.shadowRoot, out);
+    const shadow = getShadowRoot(el);
+    if (shadow) {
+      collectFromRoot(shadow, out);
     }
   }
 }
 
-// Collect open Shadow DOM roots within a subtree so MutationObserver and styles track internals
+// Collect open and closed Shadow DOM roots within a subtree for MutationObserver and CSS injection
 export function collectShadowRoots(root: ParentNode): ShadowRoot[] {
   const shadows: ShadowRoot[] = [];
-  if (root instanceof Element && root.shadowRoot) {
-    shadows.push(root.shadowRoot);
+  if (root instanceof Element) {
+    const ownShadow = getShadowRoot(root);
+    if (ownShadow) shadows.push(ownShadow);
   }
   for (const el of root.querySelectorAll("*")) {
-    if (el.shadowRoot) {
-      shadows.push(el.shadowRoot, ...collectShadowRoots(el.shadowRoot));
+    const shadow = getShadowRoot(el);
+    if (shadow) {
+      shadows.push(shadow, ...collectShadowRoots(shadow));
     }
   }
   return shadows;
 }
 
-// Collect all candidate media elements across document and open Shadow DOM roots
-export function collectMediaElements(root: ParentNode): HTMLElement[] {
-  const results: HTMLElement[] = [];
-  if (
-    root instanceof HTMLElement &&
-    (isDirectMediaElement(root) || hasBackgroundCandidate(root))
-  ) {
+// Collect all candidate media elements across document, SVG images, and Shadow DOM roots
+export function collectMediaElements(root: ParentNode): MediaElement[] {
+  const results: MediaElement[] = [];
+  if (root instanceof Element && isCandidateMedia(root)) {
     results.push(root);
   }
   collectFromRoot(root, results);

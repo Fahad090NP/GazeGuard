@@ -1,7 +1,6 @@
-// Content script orchestrating viewport-prioritized media scanning, Shadow DOM, and blurring.
+// Content script orchestrating viewport-prioritized media scanning, Shadow DOM, SVG, and blurring.
 
 import {
-  applyDecision,
   clearBlur,
   findBlurredTarget,
   injectPreloadBlurCss,
@@ -14,32 +13,42 @@ import {
   syncOnDomRemoval,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
-import { MAX_BATCH_SIZE, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
+import { SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
+  captureBlobUrlAsync,
   extractStaticPayload,
   getElementSize,
   getImageCacheKey,
   isGazeGuardOverlayNode,
   requiresVisibleRescan,
+  resolveMediaMutationTarget,
+  type StaticPayload,
 } from "@/lib/contentMedia.ts";
+import {
+  bumpQueueGeneration,
+  enqueueElementAnalysis,
+  getQueueGeneration,
+  scannedSignatures,
+  sendAnalyzeRequest,
+  setContentQueueContext,
+  tryApplyCachedPrediction,
+} from "@/lib/contentQueue.ts";
 import {
   collectMediaElements,
   collectShadowRoots,
+  CONTAINER_BG_TAGS,
+  extractBackgroundUrl,
   isDecorativeUiElement,
+  isDirectMediaElement,
   isEligibleDimensions,
   isSkippableUrl,
+  isSvgImageElement,
+  type MediaElement,
   resolveSiteHostnames,
 } from "@/lib/domScanner.ts";
-import { LruCache } from "@/lib/lruCache.ts";
-import { buildMediaKey } from "@/lib/mediaProcessor.ts";
-import { loadSettings, saveSettings } from "@/lib/storage.ts"; // Shared IPC contracts and video tracker hooks
-import type {
-  AnalyzeBatchRequest,
-  AnalyzeBatchResponse,
-  AnalyzeMediaRequest,
-  AnalyzeMediaResponse,
-  GazeGuardSettings,
-} from "@/lib/types.ts";
+import { buildMediaKey } from "@/lib/mediaProcessor.ts"; // Media key helper for deduplication
+import { loadSettings, saveSettings } from "@/lib/storage.ts";
+import type { GazeGuardSettings } from "@/lib/types.ts";
 import { isHostnameWhitelisted } from "@/lib/url.ts";
 import {
   isVideoActivelyTracked,
@@ -47,234 +56,122 @@ import {
   trackVideoElement,
 } from "@/lib/videoTracker.ts";
 
-// Track scanned signatures, queue generation, and bounded per-page response cache
-const scannedSignatures = new WeakMap<HTMLElement, string>();
-const MAX_CONCURRENT_ANALYSES = 2;
-const PAGE_RESPONSE_CACHE_LIMIT = 500;
 const VISIBLE_PRUNE_THRESHOLD = 250;
-const pageResponseCache = new LruCache<string, AnalyzeMediaResponse>(
-  PAGE_RESPONSE_CACHE_LIMIT,
-);
-
-interface QueuedAnalysis {
-  element: HTMLElement;
-  signature: string;
-  generation: number;
-  request: AnalyzeMediaRequest;
-  isInViewport: () => boolean;
-  isVisible: () => boolean;
-}
-
-const analysisQueue: QueuedAnalysis[] = [];
-let activeAnalyses = 0;
-let settingsGeneration = 0;
-let flushTimer: ReturnType<typeof setTimeout> | undefined;
-let siteActiveCheck: () => boolean = () => true;
-let activeSettings: GazeGuardSettings | undefined;
-let ensuringOffscreen: Promise<void> | undefined;
-
-// Wake the offscreen document through background once when direct IPC finds it closed
-async function ensureOffscreenAlive(): Promise<void> {
-  ensuringOffscreen ??= (async () => {
-    await browser.runtime.sendMessage({ type: "ensureOffscreen" });
-  })().finally(() => {
-    ensuringOffscreen = undefined;
-  });
-  await ensuringOffscreen;
-}
-
-// Send analysis envelopes directly to offscreen to skip the service-worker IPC hop
-async function sendDirectToOffscreen<T>(
-  payload: AnalyzeMediaRequest | AnalyzeBatchRequest,
-): Promise<T | undefined> {
-  const envelope = {
-    target: "offscreen",
-    payload,
-    ...(activeSettings ? { settings: activeSettings } : {}),
-  };
-  try {
-    const direct = await browser.runtime.sendMessage<unknown, T | undefined>(
-      envelope,
-    );
-    if (direct !== undefined) return direct;
-  } catch (error: unknown) {
-    console.warn("content: direct offscreen IPC missed, ensuring alive", error);
-  }
-  await ensureOffscreenAlive();
-  return browser.runtime.sendMessage<unknown, T | undefined>(envelope);
-}
-
-function isQueuedEntryCurrent(entry: QueuedAnalysis): boolean {
-  return (
-    entry.element.isConnected &&
-    entry.generation === settingsGeneration &&
-    scannedSignatures.get(entry.element) === entry.signature
-  );
-}
-
-// Partition queued items into viewport, 2500px pre-scan, and deferred buckets while pruning stale nodes
-function takeVisibleBatch(): QueuedAnalysis[] {
-  const inView: QueuedAnalysis[] = [];
-  const nearView: QueuedAnalysis[] = [];
-  const deferred: QueuedAnalysis[] = [];
-
-  for (const item of analysisQueue) {
-    if (!isQueuedEntryCurrent(item)) continue;
-    if (item.isInViewport()) {
-      inView.push(item);
-    } else if (item.isVisible()) {
-      nearView.push(item);
-    } else {
-      deferred.push(item);
-    }
-  }
-
-  const ordered = [...inView, ...nearView, ...deferred];
-  analysisQueue.length = 0;
-  if (ordered.length > MAX_BATCH_SIZE) {
-    analysisQueue.push(...ordered.slice(MAX_BATCH_SIZE));
-  }
-  return ordered.slice(0, MAX_BATCH_SIZE);
-}
-
-function applySingleBatchEntry(
-  entry: QueuedAnalysis,
-  result: AnalyzeMediaResponse | undefined,
-  active: boolean,
-): void {
-  if (!isQueuedEntryCurrent(entry)) return;
-  if (result?.ok) {
-    pageResponseCache.set(entry.signature, result);
-    if (active) applyDecision(entry.element, result.decision, result.raw);
-    return;
-  }
-  scannedSignatures.delete(entry.element);
-  clearBlur(entry.element);
-}
-
-// Guard batch results against stale generations, paused/whitelisted state, and recycled SPA nodes
-function applyBatchResults(
-  batch: readonly QueuedAnalysis[],
-  response: AnalyzeBatchResponse | undefined,
-): void {
-  if (!response?.ok) {
-    console.warn(
-      "[GazeGuard] Batch response not ok:",
-      response?.error ?? "undefined",
-    );
-  }
-  const active = siteActiveCheck();
-  for (const [idx, entry] of batch.entries()) {
-    const result = response?.ok ? response.results.at(idx) : undefined;
-    applySingleBatchEntry(entry, result, active);
-  }
-}
-
-async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
-  const priority = batch.some((entry) => entry.isInViewport())
-    ? "viewport"
-    : "near";
-  try {
-    const response = await sendDirectToOffscreen<AnalyzeBatchResponse>({
-      type: "analyzeBatch",
-      items: batch.map((entry) => entry.request),
-      priority,
-    });
-    applyBatchResults(batch, response);
-  } catch (error) {
-    for (const entry of batch) {
-      if (scannedSignatures.get(entry.element) === entry.signature) {
-        scannedSignatures.delete(entry.element);
-        clearBlur(entry.element);
-      }
-    }
-    console.warn("[GazeGuard] Batch analysis failed:", error);
-  }
-}
-
-function pumpAnalysisQueue(): void {
-  if (flushTimer !== undefined) {
-    clearTimeout(flushTimer);
-    flushTimer = undefined;
-  }
-
-  // Pipeline up to MAX_CONCURRENT_ANALYSES batches of 4 simultaneously
-  while (activeAnalyses < MAX_CONCURRENT_ANALYSES && analysisQueue.length > 0) {
-    const batch = takeVisibleBatch();
-    if (batch.length === 0) break;
-
-    activeAnalyses += 1;
-    processQueuedBatch(batch)
-      .finally(() => {
-        activeAnalyses -= 1;
-        pumpAnalysisQueue();
-      })
-      .catch((error: unknown) => {
-        console.warn("content: batch analysis failed", error);
-      });
-  }
-}
-
-// Coalesce burst arrivals over 12ms so images pack cleanly into 640x640 2x2 atlases
-function enqueueElementAnalysis(item: QueuedAnalysis): void {
-  analysisQueue.push(item);
-  if (analysisQueue.length >= MAX_BATCH_SIZE) {
-    queueMicrotask(pumpAnalysisQueue);
-    return;
-  }
-  flushTimer ??= setTimeout(pumpAnalysisQueue, 12);
-}
-
-async function sendAnalyzeRequest(
-  request: AnalyzeMediaRequest,
-): Promise<AnalyzeMediaResponse> {
-  const response = await sendDirectToOffscreen<AnalyzeMediaResponse>(request);
-  if (response) return response;
-  return {
-    ok: false,
-    decision: { shouldBlur: false, reason: "error", confidence: 0 },
-    cached: false,
-    latencyMs: 0,
-    error: "No response from offscreen inference document",
-  };
-}
-
-function tryApplyCachedImage(element: HTMLElement): boolean {
-  if (!(element instanceof HTMLImageElement)) return false;
-  const src = element.currentSrc || element.src;
-  if (!src || isSkippableUrl(src)) return false;
-  const quickSig = `image:${getImageCacheKey(src)}`;
-  const cached = pageResponseCache.get(quickSig);
-  if (!cached) return false;
-  scannedSignatures.set(element, quickSig);
-  applyDecision(element, cached.decision, cached.raw);
-  return true;
-}
 
 interface VisibilityProbes {
   isInViewport: () => boolean;
   isVisible: () => boolean;
 }
 
+function tryApplyCachedImage(
+  element: MediaElement,
+  settings: GazeGuardSettings,
+): boolean {
+  if (!(element instanceof HTMLImageElement)) return false;
+  const src = element.currentSrc || element.src;
+  if (!src || isSkippableUrl(src)) return false;
+  const cacheKey = getImageCacheKey(src);
+  return tryApplyCachedPrediction(
+    element,
+    cacheKey,
+    `image:${cacheKey}`,
+    settings,
+  );
+}
+
 // Keep empty-src lazy images unchecked while clearing non-raster inline backgrounds immediately
-function handleMissingStaticPayload(element: HTMLElement): void {
+function handleMissingStaticPayload(element: MediaElement): void {
   if (element instanceof HTMLImageElement) {
     const src = element.currentSrc || element.src;
     if (src && element.complete) markElementChecked(element);
     return;
   }
-  if (element.style.backgroundImage) {
+  if (element instanceof HTMLElement && element.style.backgroundImage) {
     markElementChecked(element);
   }
 }
 
+function enqueueStaticPayload(input: {
+  element: MediaElement;
+  payload: StaticPayload;
+  signature: string;
+  probes: VisibilityProbes;
+  dataUrl?: string;
+}): void {
+  const resolvedDataUrl = input.dataUrl ?? input.payload.dataUrl;
+  enqueueElementAnalysis({
+    element: input.element,
+    cacheKey: input.payload.keySrc,
+    signature: input.signature,
+    generation: getQueueGeneration(),
+    isInViewport: input.probes.isInViewport,
+    isVisible: input.probes.isVisible,
+    request: {
+      type: "analyzeMedia",
+      key: buildMediaKey(input.payload.keySrc, input.element),
+      mediaKind: input.payload.mediaKind,
+      src: input.payload.src,
+      ...(resolvedDataUrl ? { dataUrl: resolvedDataUrl } : {}),
+    },
+  });
+}
+
+// Capture page-origin blob: backgrounds/posters in content script before queueing to offscreen
+function queueWithBlobSupport(input: {
+  element: MediaElement;
+  payload: StaticPayload;
+  signature: string;
+  probes: VisibilityProbes;
+}): void {
+  const needsBlobCapture =
+    input.payload.src.startsWith("blob:") && !input.payload.dataUrl;
+  if (!needsBlobCapture) {
+    enqueueStaticPayload(input);
+    return;
+  }
+
+  const startGen = getQueueGeneration();
+  captureBlobUrlAsync(input.payload.src)
+    .then((dataUrl) => {
+      if (
+        !input.element.isConnected ||
+        startGen !== getQueueGeneration() ||
+        scannedSignatures.get(input.element) !== input.signature
+      ) {
+        return;
+      }
+      enqueueStaticPayload({
+        ...input,
+        ...(dataUrl ? { dataUrl } : {}),
+      });
+    })
+    .catch((error: unknown) => {
+      console.warn("content: blob media capture failed", error);
+      enqueueStaticPayload(input);
+    });
+}
+
+// Hold preload blur on unloaded 0x0 images until load/error instead of marking checked early
+function isUnloadedZeroImage(
+  element: MediaElement,
+  width: number,
+  height: number,
+): boolean {
+  return (
+    element instanceof HTMLImageElement &&
+    !element.complete &&
+    (width === 0 || height === 0)
+  );
+}
+
 function analyzeStaticElement(
-  element: HTMLElement,
+  element: MediaElement,
   settings: GazeGuardSettings,
   probes: VisibilityProbes,
   cachedRect?: DOMRectReadOnly,
 ): void {
   const { width, height } = getElementSize(element, cachedRect);
+  if (isUnloadedZeroImage(element, width, height)) return;
   if (
     !isEligibleDimensions(width, height, settings.minMediaSizePx) ||
     isDecorativeUiElement(element, width, height)
@@ -282,7 +179,7 @@ function analyzeStaticElement(
     markElementChecked(element);
     return;
   }
-  if (tryApplyCachedImage(element)) return;
+  if (tryApplyCachedImage(element, settings)) return;
 
   const payload = extractStaticPayload(element, settings);
   if (!payload) {
@@ -295,35 +192,27 @@ function analyzeStaticElement(
   if (scannedSignatures.get(element) === signature) return;
   scannedSignatures.set(element, signature);
 
-  const cached = pageResponseCache.get(signature);
-  if (cached) {
-    applyDecision(element, cached.decision, cached.raw);
+  if (tryApplyCachedPrediction(element, payload.keySrc, signature, settings)) {
     return;
   }
 
   markPendingBlur(element, settings);
-
-  enqueueElementAnalysis({
-    element,
-    signature,
-    generation: settingsGeneration,
-    isInViewport: probes.isInViewport,
-    isVisible: probes.isVisible,
-    request: {
-      type: "analyzeMedia",
-      key: buildMediaKey(payload.keySrc, element),
-      mediaKind: payload.mediaKind,
-      src: payload.src,
-      ...(payload.dataUrl ? { dataUrl: payload.dataUrl } : {}),
-    },
-  });
+  queueWithBlobSupport({ element, payload, signature, probes });
 }
 
 const MUTATION_OPTIONS: MutationObserverInit = {
   childList: true,
   subtree: true,
   attributes: true,
-  attributeFilter: ["src", "srcset", "poster", "style"],
+  attributeFilter: [
+    "src",
+    "srcset",
+    "poster",
+    "style",
+    "class",
+    "href",
+    "xlink:href",
+  ],
 };
 
 // Re-arm pending blur immediately when an SPA recycles an img node, avoiding lagging currentSrc
@@ -340,26 +229,10 @@ function invalidateMutatedImage(
   if (scannedSignatures.get(target) === nextSig) return;
 
   scannedSignatures.delete(target);
-  if (active && settings.blurImages && !tryApplyCachedImage(target)) {
+  if (active && settings.blurImages && !tryApplyCachedImage(target, settings)) {
     resetElementBlurState(target);
     markPendingBlur(target, settings);
   }
-}
-
-function resolveMediaMutationTarget(
-  rawTarget: HTMLElement,
-): HTMLImageElement | HTMLVideoElement | undefined {
-  const candidate =
-    rawTarget instanceof HTMLSourceElement
-      ? rawTarget.parentElement?.querySelector("img, video")
-      : rawTarget;
-  if (
-    candidate instanceof HTMLImageElement ||
-    candidate instanceof HTMLVideoElement
-  ) {
-    return candidate;
-  }
-  return undefined;
 }
 
 function getAncestorOriginList(): string[] {
@@ -372,6 +245,8 @@ function getAncestorOriginList(): string[] {
 
 export default defineContentScript({
   matches: ["<all_urls>"],
+  matchAboutBlank: true,
+  matchOriginAsFallback: true,
   runAt: "document_start",
   allFrames: true,
   async main() {
@@ -390,15 +265,16 @@ export default defineContentScript({
     let siteWhitelisted = isWhitelistedSite(settings.whitelist);
     const isSiteActive = (): boolean =>
       settings.status === "active" && !siteWhitelisted;
-    siteActiveCheck = isSiteActive;
-    activeSettings = settings;
+    setContentQueueContext(settings, isSiteActive);
 
     syncBlurStyles(settings, isSiteActive());
 
-    const visibleElements = new Set<HTMLElement>();
-    const inViewportElements = new WeakSet<HTMLElement>();
-    const observedElements = new WeakSet<HTMLElement>();
+    const visibleElements = new Set<MediaElement>();
+    const inViewportElements = new WeakSet<MediaElement>();
+    const observedElements = new WeakSet<MediaElement>();
     const observedShadows = new WeakSet<ShadowRoot>();
+    const pendingClassChecks = new Set<HTMLElement>();
+    let classCheckRaf = 0;
     let visibleAddsSincePrune = 0;
 
     // Periodically drop detached elements from visibleElements so SPAs never leak memory
@@ -416,7 +292,7 @@ export default defineContentScript({
       }
     };
 
-    const makeProbes = (element: HTMLElement): VisibilityProbes => ({
+    const makeProbes = (element: MediaElement): VisibilityProbes => ({
       isInViewport: () => inViewportElements.has(element),
       isVisible: () => visibleElements.has(element),
     });
@@ -458,7 +334,7 @@ export default defineContentScript({
     };
 
     const processElement = (
-      element: HTMLElement,
+      element: MediaElement,
       visible: boolean,
       cachedRect?: DOMRectReadOnly,
     ): void => {
@@ -470,16 +346,17 @@ export default defineContentScript({
       if (!visible || !settings.blurImages) return;
 
       // Background-only candidates skip style work entirely when disabled
-      const isDirectMedia =
-        element instanceof HTMLImageElement ||
-        element instanceof HTMLCanvasElement;
-      if (!isDirectMedia && !settings.blurBackgrounds) return;
+      if (!isDirectMediaElement(element) && !settings.blurBackgrounds) return;
       analyzeStaticElement(element, settings, makeProbes(element), cachedRect);
     };
 
     const viewportObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
-        if (!(entry.target instanceof HTMLElement)) continue;
+        if (!(
+          entry.target instanceof HTMLElement || isSvgImageElement(entry.target)
+        )) {
+          continue;
+        }
         if (entry.isIntersecting) {
           inViewportElements.add(entry.target);
         } else {
@@ -499,7 +376,12 @@ export default defineContentScript({
     const intersectionObserver = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (!(entry.target instanceof HTMLElement)) continue;
+          if (!(
+            entry.target instanceof HTMLElement ||
+            isSvgImageElement(entry.target)
+          )) {
+            continue;
+          }
           if (entry.isIntersecting) {
             visibleElements.add(entry.target);
             pruneDisconnectedVisible();
@@ -517,7 +399,7 @@ export default defineContentScript({
     );
 
     // Register load and error listeners so broken images clear preload blur immediately
-    const observeElement = (element: HTMLElement): void => {
+    const observeElement = (element: MediaElement): void => {
       if (observedElements.has(element) || isGazeGuardOverlayNode(element)) {
         return;
       }
@@ -552,8 +434,17 @@ export default defineContentScript({
       }
     };
 
-    const handleStyleMutation = (target: HTMLElement): void => {
-      if (!target.style.backgroundImage && !scannedSignatures.has(target)) {
+    // Clear stale background blurs when a container's background-image transitions to none
+    const checkBackgroundElement = (target: HTMLElement): void => {
+      if (!target.isConnected) return;
+      const bgUrl = extractBackgroundUrl(
+        getComputedStyle(target).backgroundImage,
+      );
+      if (!bgUrl || isSkippableUrl(bgUrl)) {
+        if (scannedSignatures.has(target)) {
+          scannedSignatures.delete(target);
+          clearBlur(target);
+        }
         return;
       }
       if (!observedElements.has(target)) observeElement(target);
@@ -562,16 +453,37 @@ export default defineContentScript({
       }
     };
 
-    // Gate style and attribute mutations tightly so unrelated 60fps animations never thrash layout
-    const handleAttributeMutation = (
-      rawTarget: HTMLElement,
-      attributeName: string | null,
-    ): void => {
-      if (isGazeGuardOverlayNode(rawTarget)) return;
-      if (attributeName === "style") {
-        handleStyleMutation(rawTarget);
+    const scheduleClassCheck = (target: HTMLElement): void => {
+      pendingClassChecks.add(target);
+      if (classCheckRaf !== 0) return;
+      classCheckRaf = requestAnimationFrame(() => {
+        classCheckRaf = 0;
+        const batch = [...pendingClassChecks];
+        pendingClassChecks.clear();
+        for (const el of batch) {
+          checkBackgroundElement(el);
+        }
+      });
+    };
+
+    const handleStyleMutation = (target: HTMLElement): void => {
+      if (!target.style.backgroundImage && !scannedSignatures.has(target)) {
         return;
       }
+      checkBackgroundElement(target);
+    };
+
+    const handleClassMutation = (target: HTMLElement): void => {
+      if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
+      if (
+        CONTAINER_BG_TAGS.has(target.tagName) ||
+        scannedSignatures.has(target)
+      ) {
+        scheduleClassCheck(target);
+      }
+    };
+
+    const handleMediaAttributeTarget = (rawTarget: Element): void => {
       const target = resolveMediaMutationTarget(rawTarget);
       if (!target) return;
       if (!observedElements.has(target)) observeElement(target);
@@ -584,20 +496,37 @@ export default defineContentScript({
       }
     };
 
-    // Observe added/removed nodes and attribute updates across the page and open Shadow DOMs
+    // Gate style, class, and media attribute mutations so 60fps animations never thrash layout
+    const handleAttributeMutation = (
+      rawTarget: Element,
+      attributeName: string | null,
+    ): void => {
+      if (isGazeGuardOverlayNode(rawTarget)) return;
+      if (rawTarget instanceof HTMLElement && attributeName === "style") {
+        handleStyleMutation(rawTarget);
+        return;
+      }
+      if (rawTarget instanceof HTMLElement && attributeName === "class") {
+        handleClassMutation(rawTarget);
+        return;
+      }
+      handleMediaAttributeTarget(rawTarget);
+    };
+
+    // Observe added/removed nodes and attribute updates across the page and Shadow DOMs
     const mutationObserver = new MutationObserver((mutations) => {
       let sawRemoval = false;
       for (const mutation of mutations) {
         if (
           mutation.type === "attributes" &&
-          mutation.target instanceof HTMLElement
+          mutation.target instanceof Element
         ) {
           handleAttributeMutation(mutation.target, mutation.attributeName);
           continue;
         }
         if (mutation.removedNodes.length > 0) sawRemoval = true;
         for (const node of mutation.addedNodes) {
-          if (node instanceof HTMLElement && !isGazeGuardOverlayNode(node)) {
+          if (node instanceof Element && !isGazeGuardOverlayNode(node)) {
             observeNode(node);
           }
         }
@@ -620,11 +549,24 @@ export default defineContentScript({
       }
     };
 
+    // Rescan custom elements after hydration to attach observers to dynamically created Shadow DOMs
+    const rescanCustomElementShadows = (): void => {
+      for (const el of document.querySelectorAll("*")) {
+        if (el.tagName.includes("-")) observeNode(el);
+      }
+    };
+
     // Start observing immediately at document_start as HTML streams in
     observeNode(document.documentElement);
     mutationObserver.observe(document.documentElement, MUTATION_OPTIONS);
+    document.addEventListener("DOMContentLoaded", rescanCustomElementShadows, {
+      once: true,
+    });
+    globalThis.addEventListener("load", rescanCustomElementShadows, {
+      once: true,
+    });
 
-    // Alt+Click toggles manual reveal even inside Shadow DOM or nested card children
+    // Alt+Click toggles manual reveal even behind click-shields or inside Shadow DOM
     document.addEventListener(
       "click",
       (event) => {
@@ -649,14 +591,13 @@ export default defineContentScript({
       }
     });
 
-    // Coalesce slider drags, bump generation to reject stale flights, and rescan when required
+    // Coalesce slider drags and re-evaluate in memory without clearing the stage-bitmask cache
     let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;
     browser.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
         return;
       }
-      settingsGeneration += 1;
-      pageResponseCache.clear();
+      bumpQueueGeneration();
       if (settingsReloadTimer !== undefined) return;
       settingsReloadTimer = setTimeout(() => {
         settingsReloadTimer = undefined;
@@ -665,7 +606,7 @@ export default defineContentScript({
             const prev = settings;
             const wasActive = isSiteActive();
             settings = next;
-            activeSettings = next;
+            setContentQueueContext(next, isSiteActive);
             siteWhitelisted = isWhitelistedSite(next.whitelist);
             const nowActive = isSiteActive();
             reevaluateTrackedElements(settings, nowActive);

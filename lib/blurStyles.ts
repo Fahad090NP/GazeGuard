@@ -7,6 +7,7 @@ export const STYLE_ID = "gazeguard-style";
 export const PRELOAD_STYLE_ID = "gazeguard-preload-style";
 export const OVERLAY_ROOT_ID = "gazeguard-overlay-root";
 export const CLASS_BLUR = "gg-blur";
+export const CLASS_BG_COVER = "gg-bg-cover";
 export const CLASS_REGION_BLUR = "gg-region-blur";
 export const CLASS_REGION_OVERLAY = "gg-blur-region";
 export const CLASS_PENDING = "gg-blur-pending";
@@ -29,7 +30,10 @@ export interface CachedObjectBoxStyle {
 export function buildPreloadSelector(settings: GazeGuardSettings): string {
   const parts: string[] = [];
   if (settings.blurImages) {
-    parts.push("img:not([data-gg-checked])");
+    parts.push(
+      "img:not([data-gg-checked])",
+      "svg image:not([data-gg-checked])",
+    );
     if (settings.blurBackgrounds) {
       parts.push(
         '[style*="background-image"][style*="url("]:not([data-gg-checked]):not([aria-hidden="true"])',
@@ -83,6 +87,9 @@ ${preloadRule}
 .${CLASS_BLUR} {
   filter: ${blurFilter} !important;
   transition: filter 0.16s ease !important;
+}
+.${CLASS_BG_COVER}:not(.${CLASS_REVEALED}) {
+  background-image: linear-gradient(135deg, #1e293b, #0f172a) !important;
 }
 .${CLASS_REVEALED} {
   filter: none !important;

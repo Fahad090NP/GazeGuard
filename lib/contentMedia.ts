@@ -1,14 +1,19 @@
-// Content-side media payload extraction, tainted-origin caching, and rescan gating.
+// Content-side media payload extraction, blob/SVG capture, tainted-origin cache, and rescan gating.
 
 import { CLASS_REGION_OVERLAY, OVERLAY_ROOT_ID } from "./blurController.ts";
-import { extractBackgroundUrl, isSkippableUrl } from "./domScanner.ts";
+import {
+  extractBackgroundUrl,
+  isSkippableUrl,
+  isSvgImageElement,
+  type MediaElement,
+} from "./domScanner.ts";
 import { LruCache } from "./lruCache.ts";
 import { captureImageDataUrl, hashMediaData } from "./mediaProcessor.ts";
 import { type BooleanSettingKey, getBooleanSetting } from "./storage.ts";
 import type { GazeGuardSettings } from "./types.ts";
 import { parseUrlOrigin } from "./url.ts";
 
-const CAPTURE_CACHE_LIMIT = 96;
+const CAPTURE_CACHE_LIMIT = 12;
 const CAPTURE_CACHE_MAX_URL_LENGTH = 2048;
 const MAX_TAINTED_ORIGINS = 256;
 
@@ -22,19 +27,24 @@ export interface StaticPayload {
   dataUrl?: string;
 }
 
-export function isGazeGuardOverlayNode(el: HTMLElement): boolean {
+export function isGazeGuardOverlayNode(el: Element): boolean {
   return (
     el.id === OVERLAY_ROOT_ID || el.classList.contains(CLASS_REGION_OVERLAY)
   );
 }
 
-// Hash oversized inline data: URLs so multi-MB base64 strings never duplicate in cache keys
+// Hash oversized inline data: URLs and strip #fragments so cache keys stay unified across contexts
 export function getImageCacheKey(src: string): string {
-  return src.startsWith("data:image/") ? `data:${hashMediaData(src)}` : src;
+  if (src.startsWith("data:image/")) return `data:${hashMediaData(src)}`;
+  if (src.startsWith("http:") || src.startsWith("https:")) {
+    const hashIdx = src.indexOf("#");
+    return hashIdx === -1 ? src : src.slice(0, hashIdx);
+  }
+  return src;
 }
 
 export function getElementSize(
-  element: HTMLElement,
+  element: MediaElement,
   cachedRect?: DOMRectReadOnly,
 ): { width: number; height: number } {
   if (element instanceof HTMLImageElement) {
@@ -48,6 +58,32 @@ export function getElementSize(
   if (cachedRect) return { width: cachedRect.width, height: cachedRect.height };
   const rect = element.getBoundingClientRect();
   return { width: rect.width, height: rect.height };
+}
+
+// Capture a page-origin blob: URL via an off-DOM Image so offscreen can decode it cross-origin
+export async function captureBlobUrlAsync(
+  blobUrl: string,
+): Promise<string | undefined> {
+  const cached = capturedPayloadCache.get(blobUrl);
+  if (cached !== undefined) return cached;
+
+  const { promise, resolve } = Promise.withResolvers<{ dataUrl?: string }>();
+  const img = new Image();
+  img.addEventListener("load", () => {
+    const dataUrl = captureImageDataUrl(
+      img,
+      img.naturalWidth,
+      img.naturalHeight,
+    );
+    if (dataUrl) capturedPayloadCache.set(blobUrl, dataUrl);
+    resolve(dataUrl ? { dataUrl } : {});
+  });
+  img.addEventListener("error", () => {
+    resolve({});
+  });
+  img.src = blobUrl;
+  const result = await promise;
+  return result.dataUrl;
 }
 
 // Skip canvas capture for cross-origin CDNs already known to throw SecurityError
@@ -84,6 +120,7 @@ function captureImageDataUrlSmart(
   return undefined;
 }
 
+// Compress oversized inline data: URIs while preserving short data payloads directly
 function buildInlineDataImagePayload(
   element: HTMLImageElement,
   src: string,
@@ -112,18 +149,46 @@ function extractImagePayload(
   return {
     mediaKind: "image",
     src,
-    keySrc: src,
+    keySrc: getImageCacheKey(src),
     ...(dataUrl ? { dataUrl } : {}),
   };
 }
 
+function extractSvgImagePayload(
+  element: SVGImageElement,
+): StaticPayload | undefined {
+  const attrHref =
+    element.getAttribute("href") ?? element.getAttribute("xlink:href") ?? "";
+  const src = element.href.baseVal || attrHref;
+  if (!src || isSkippableUrl(src)) return undefined;
+  const keySrc = getImageCacheKey(src);
+  if (src.startsWith("data:image/") && src.length <= 24_000) {
+    return { mediaKind: "image", src: "", keySrc, dataUrl: src };
+  }
+  return { mediaKind: "image", src, keySrc };
+}
+
+function extractBackgroundPayload(
+  element: HTMLElement,
+  settings: GazeGuardSettings,
+): StaticPayload | undefined {
+  if (!settings.blurBackgrounds) return undefined;
+  const bgUrl = extractBackgroundUrl(getComputedStyle(element).backgroundImage);
+  return bgUrl && !isSkippableUrl(bgUrl)
+    ? { mediaKind: "background", src: bgUrl, keySrc: getImageCacheKey(bgUrl) }
+    : undefined;
+}
+
 // Extract normalized media metadata and optional same-origin pixel capture
 export function extractStaticPayload(
-  element: HTMLElement,
+  element: MediaElement,
   settings: GazeGuardSettings,
 ): StaticPayload | undefined {
   if (element instanceof HTMLImageElement) {
     return extractImagePayload(element);
+  }
+  if (isSvgImageElement(element)) {
+    return extractSvgImagePayload(element);
   }
   if (element instanceof HTMLCanvasElement) {
     const dataUrl = captureImageDataUrl(element, element.width, element.height);
@@ -133,14 +198,37 @@ export function extractStaticPayload(
   }
   if (element instanceof HTMLVideoElement) {
     return element.poster && !isSkippableUrl(element.poster)
-      ? { mediaKind: "image", src: element.poster, keySrc: element.poster }
+      ? {
+          mediaKind: "image",
+          src: element.poster,
+          keySrc: getImageCacheKey(element.poster),
+        }
       : undefined;
   }
-  if (!settings.blurBackgrounds) return undefined;
-  const bgUrl = extractBackgroundUrl(getComputedStyle(element).backgroundImage);
-  return bgUrl && !isSkippableUrl(bgUrl)
-    ? { mediaKind: "background", src: bgUrl, keySrc: bgUrl }
-    : undefined;
+  return extractBackgroundPayload(element, settings);
+}
+
+// Resolve mutated <source> elements inside <picture> or <video> back to their owning media element
+export function resolveMediaMutationTarget(
+  rawTarget: Element,
+): HTMLImageElement | HTMLVideoElement | SVGImageElement | undefined {
+  if (isSvgImageElement(rawTarget)) return rawTarget;
+  if (rawTarget instanceof HTMLSourceElement) {
+    const parent = rawTarget.parentElement;
+    if (parent instanceof HTMLVideoElement) return parent;
+    if (parent?.tagName === "PICTURE") {
+      const img = parent.querySelector("img");
+      return img instanceof HTMLImageElement ? img : undefined;
+    }
+    return undefined;
+  }
+  if (
+    rawTarget instanceof HTMLImageElement ||
+    rawTarget instanceof HTMLVideoElement
+  ) {
+    return rawTarget;
+  }
+  return undefined;
 }
 
 const RESCAN_BOOLEAN_KEYS: readonly BooleanSettingKey[] = [
@@ -166,6 +254,13 @@ function droppedShortCircuitedStage(
   next: GazeGuardSettings,
 ): boolean {
   if (prev.blurFemaleFaces && !next.blurFemaleFaces && next.blurNsfw) {
+    return true;
+  }
+  if (
+    prev.blurNsfw &&
+    !next.blurNsfw &&
+    (next.blurFemaleFaces || next.blurMaleFaces)
+  ) {
     return true;
   }
   return prev.blurMaleFaces && !next.blurMaleFaces && next.blurFemaleFaces;
