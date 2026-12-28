@@ -22,5 +22,5 @@
     "types": ["bun"],
     "useUnknownInCatchVariables": true
   },
-  "exclude": ["node_modules", ".output", "tmp"]
+  "exclude": ["node_modules", ".output", "tmp", "target"]
 }

@@ -61,7 +61,9 @@ export function markdownlintIgnores(): string[] {
   const { dirs, files } = ignoredPaths();
   return [
     ...[...dirs].map((dir) => `#${dir}`),
-    ...[...files].map((file) => `#${file}`),
+    ...[...files]
+      .filter((file) => file.endsWith(".md"))
+      .map((file) => `#${file}`),
     ...VENDORED_IGNORES.map((pattern) => `#${pattern}`),
   ];
 }

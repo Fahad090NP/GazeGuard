@@ -35,7 +35,7 @@ import {
   withInferenceTimeout,
   ZERO_NSFW,
 } from "./inferenceEngine.ts";
-import { detectPersonsYolo, type PersonDetection } from "./personDetector.ts";
+import { detectPersonsYolo, type PersonDetection } from "./personDetector.ts"; // Person detector for atlas coverage
 import {
   ATLAS_SIZE,
   type AtlasCell,
@@ -44,8 +44,6 @@ import {
   groupScrfdFacesByCell,
   packAtlas,
 } from "./spatialAtlas.ts";
-
-// Batch engine domain types and settings contracts
 import type {
   AnalyzeBatchRequest,
   AnalyzeBatchResponse,

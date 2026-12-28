@@ -2,6 +2,7 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
+
 import ts from "typescript";
 
 import { isIgnoredPath, ROOT } from "./ignore.ts";
@@ -359,6 +360,15 @@ function lineRuleIssues(context: LineContext, lineNumber: number): string[] {
   return checkCodeLine(file, codeLine, lineNumber);
 }
 
+// Standalone and trailing comments both satisfy comment density requirements
+function hasComment(line: string): boolean {
+  return (
+    line.trim().startsWith("//") ||
+    line.trim().startsWith("{/*") ||
+    /\s\/\//.test(line)
+  );
+}
+
 // Check per-line rules using masked code lines and collect comment line numbers
 function ruleIssues(file: string, text: string): string[] {
   const lines = text.split(/\r?\n/);
@@ -370,9 +380,7 @@ function ruleIssues(file: string, text: string): string[] {
 
   for (const [index, line] of lines.entries()) {
     const lineNumber = index + 1;
-    if (line.trim().startsWith("//") || line.trim().startsWith("{/*")) {
-      comments.add(lineNumber);
-    }
+    if (hasComment(line)) comments.add(lineNumber);
     const previous = lines.at(lineNumber - 2)?.trim() ?? "";
     const codeLine = maskedLines.at(index) ?? "";
     issues.push(

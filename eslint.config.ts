@@ -1,10 +1,11 @@
 // Strict ESLint flat configuration for TypeScript, React, HTML, JSON, and YAML.
 
-import eslintComments from "@eslint-community/eslint-plugin-eslint-comments/configs";
 import js from "@eslint/js";
 import json from "@eslint/json";
+import eslintComments from "@eslint-community/eslint-plugin-eslint-comments/configs";
 import html from "@html-eslint/eslint-plugin";
 import * as htmlParser from "@html-eslint/parser";
+import { defineConfig, type Config } from "eslint/config";
 import eslintConfigPrettier from "eslint-config-prettier/flat";
 import { flatConfigs as importFlatConfigs } from "eslint-plugin-import-x";
 import jsxA11y from "eslint-plugin-jsx-a11y";
@@ -15,7 +16,6 @@ import security from "eslint-plugin-security";
 import { configs as sonarjsConfigs } from "eslint-plugin-sonarjs";
 import unicorn from "eslint-plugin-unicorn";
 import { configs as ymlConfigs } from "eslint-plugin-yml";
-import { defineConfig, type Config } from "eslint/config";
 import { configs as tsConfigs } from "typescript-eslint";
 
 import { ignoredGlobs } from "./scripts/ignore.ts";
@@ -96,12 +96,40 @@ export default defineConfig(
       complexity: ["error", 10],
       curly: ["error", "all"],
       eqeqeq: ["error", "always"],
+      // Import ordering and dependency boundaries keep modules predictable
       "import-x/first": "error",
       "import-x/newline-after-import": "error",
       "import-x/no-cycle": "error",
       "import-x/no-duplicates": "error",
+      "import-x/no-extraneous-dependencies": [
+        "error",
+        {
+          devDependencies: [
+            "scripts/**",
+            "tests/**",
+            "**/*.test.ts",
+            "*.config.ts",
+          ],
+        },
+      ],
       "import-x/no-unresolved": ["error", { ignore: ["^/", "^bun:"] }],
+      "import-x/order": [
+        "error",
+        {
+          groups: [
+            "builtin",
+            "external",
+            "internal",
+            "parent",
+            "sibling",
+            "index",
+          ],
+          "newlines-between": "always",
+          alphabetize: { order: "asc", caseInsensitive: true },
+        },
+      ],
       "max-depth": ["error", 3],
+      "max-lines": ["error", 800],
       "max-nested-callbacks": ["error", 3],
       "max-params": ["error", 4],
       "no-alert": "error",
@@ -109,8 +137,36 @@ export default defineConfig(
       "no-eval": "error",
       "no-implied-eval": "error",
       "no-param-reassign": "error",
+
+      // MV3 CSP and Firefox parity forbid unsafe DOM sinks and chrome globals
+      "no-restricted-globals": [
+        "error",
+        {
+          name: "chrome",
+          message: "Use the browser namespace for Firefox parity",
+        },
+      ],
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "MemberExpression[property.name='innerHTML']",
+          message: "innerHTML breaks MV3 CSP and risks script injection",
+        },
+        {
+          selector: "MemberExpression[property.name='outerHTML']",
+          message: "outerHTML breaks MV3 CSP and risks script injection",
+        },
+        {
+          selector:
+            "CallExpression[callee.object.name='document'][callee.property.name='write']",
+          message: "document.write is forbidden in extension documents",
+        },
+      ],
       "no-var": "error",
       "prefer-const": "error",
+      "react/jsx-no-leaked-render": ["error", { validStrategies: ["ternary"] }],
+      "react/no-unstable-nested-components": "error",
+      "sonarjs/cognitive-complexity": ["error", 15],
       "unicorn/filename-case": [
         "error",
         {
@@ -132,6 +188,23 @@ export default defineConfig(
       "security/detect-non-literal-fs-filename": "off",
       "sonarjs/no-os-command-from-path": "off",
       "unicorn/no-process-exit": "off",
+    },
+  },
+  {
+    files: ["entrypoints/**/*.{ts,tsx}", "lib/**/*.{ts,tsx}"],
+    rules: {
+      // Browser entrypoints and inference modules must never pull in Node builtins
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["node:*"],
+              message: "Browser runtime cannot use Node builtins",
+            },
+          ],
+        },
+      ],
     },
   },
   {

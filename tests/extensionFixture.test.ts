@@ -1,8 +1,9 @@
 // Integration and fixture tests verifying bundled models, manifest, and media rules.
 
-import { describe, expect, it } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+
+import { describe, expect, it } from "bun:test";
 
 import { evaluatePrediction } from "../lib/classifier.ts";
 import { DEFAULT_SETTINGS } from "../lib/constants.ts";

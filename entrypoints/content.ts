@@ -36,9 +36,7 @@ import {
   isHostnameWhitelisted,
   loadSettings,
   saveSettings,
-} from "@/lib/storage.ts";
-
-// Shared IPC contracts and video tracker hooks
+} from "@/lib/storage.ts"; // Shared IPC contracts and video tracker hooks
 import type {
   AnalyzeBatchRequest,
   AnalyzeBatchResponse,

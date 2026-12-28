@@ -1,7 +1,8 @@
 // Smoke tests verifying all five bundled ONNX models load, run, and output expected shapes.
 
-import { describe, expect, it } from "bun:test";
 import path from "node:path";
+
+import { describe, expect, it } from "bun:test";
 import * as ort from "onnxruntime-web";
 
 const MODELS_DIR = path.resolve(import.meta.dirname, "..", "public", "models");

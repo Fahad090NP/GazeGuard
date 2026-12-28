@@ -2,6 +2,7 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
+
 import ts from "typescript";
 
 const LINTABLE_RE = /\.(?:ts|tsx|rs)$/i;
