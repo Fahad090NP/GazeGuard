@@ -63,8 +63,9 @@ export function safeHostname(rawUrl: string | undefined): string {
   if (!rawUrl) return "";
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    return parsed.hostname;
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? parsed.hostname
+      : "";
   } catch {
     return "";
   }

@@ -105,13 +105,10 @@ export function bumpQueueGeneration(): void {
 
 // Strip UI-only lists and per-site profiles so IPC envelopes stay tiny during high-FPS bursts
 function toInferenceSettings(settings: GazeGuardSettings): GazeGuardSettings {
-  if (
-    settings.whitelist.length === 0 &&
+  return settings.whitelist.length === 0 &&
     Object.keys(settings.siteProfiles).length === 0
-  ) {
-    return settings;
-  }
-  return { ...settings, whitelist: [], siteProfiles: {} };
+    ? settings
+    : { ...settings, whitelist: [], siteProfiles: {} };
 }
 
 // Wake the offscreen document through background once when direct IPC finds it closed
@@ -139,9 +136,7 @@ async function sendDirectToOffscreen<T>(
   const envelope = {
     target: "offscreen",
     payload,
-    ...(activeSettings
-      ? { settings: toInferenceSettings(activeSettings) }
-      : {}),
+    ...(activeSettings && { settings: toInferenceSettings(activeSettings) }),
   };
   const direct = await tryDirectSend<T>(envelope);
   if (direct !== undefined) return direct;
@@ -205,7 +200,7 @@ function takeMatchingBucket(ordered: QueuedAnalysis[]): QueuedAnalysis[] {
 
   for (const item of ordered) {
     const isLocal = Boolean(item.request.dataUrl);
-    if (picked.length < MAX_BATCH_SIZE && isLocal === wantsLocal) {
+    if (isLocal === wantsLocal && picked.length < MAX_BATCH_SIZE) {
       picked.push(item);
     } else {
       remaining.push(item);
@@ -241,7 +236,7 @@ function resolveEffectiveDecision(
   result: AnalyzeMediaResponse | undefined,
 ): AnalyzeMediaResponse["decision"] | undefined {
   if (!result?.ok) return undefined;
-  if (result.raw && activeSettings) {
+  if (activeSettings && result.raw) {
     return evaluatePrediction(result.raw, activeSettings);
   }
   return result.decision;
@@ -477,10 +472,12 @@ export function enqueueElementAnalysis(item: QueuedAnalysis): void {
     return;
   }
   pendingCacheProbe.push(item);
-  if (!probeScheduled) {
-    probeScheduled = true;
-    queueMicrotask(flushCacheProbe);
+  if (probeScheduled) {
+    return;
   }
+
+  probeScheduled = true;
+  queueMicrotask(flushCacheProbe);
 }
 
 // Reuse stage-sufficient page-local predictions immediately without waking offscreen
@@ -505,7 +502,7 @@ export function tryApplyCachedPrediction(
 // Clear stale signatures and arm pending blur when an image's src/srcset mutates
 export function invalidateMutatedImage(
   target: HTMLImageElement,
-  attributeName: string | null,
+  attributeName: MutationRecord["attributeName"],
   settings: GazeGuardSettings,
   active: boolean,
 ): boolean {

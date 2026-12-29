@@ -6,6 +6,7 @@ import {
   computeSafeEyeRollAngle,
   createOrtSession,
   hasWebGpu,
+  padWebGpuBucket,
   runOrtSession,
 } from "./genderClassifier.ts";
 import type { NormalizedBox } from "./types.ts";
@@ -108,13 +109,15 @@ export function buildUpperBodyCrop(
   const boxW = Math.max(1, personBox.width * source.width);
   const boxH = Math.max(1, personBox.height * source.height);
   const aspect = boxH / boxW;
-  const side =
+  const side = Math.max(
+    1,
     aspect >= 1.5
-      ? Math.max(1, Math.min(boxW * 1.15, boxH * 0.42))
-      : Math.max(1, Math.min(boxW * 0.9, boxH * 0.62));
+      ? Math.min(boxW * 1.15, boxH * 0.42)
+      : Math.min(boxW * 0.9, boxH * 0.62),
+  );
   const cx = (personBox.x + personBox.width / 2) * source.width;
   const topY = personBox.y * source.height - boxH * 0.03;
-  const cy = aspect < 0.8 ? topY + side * 0.42 : topY + side * 0.5;
+  const cy = topY + side * (aspect < 0.8 ? 0.42 : 0.5);
   return { source, cx, cy, side, angle: 0 };
 }
 
@@ -193,18 +196,15 @@ function decodeHeadLogits(
   return { gender: "unknown", genderScore: margin, femaleProb };
 }
 
-function resolveHeadBucket(count: number, useWebGpu: boolean): number {
-  if (!useWebGpu) return count;
-  return [1, 2, 4, 8, 16].find((size) => size >= count) ?? count;
-}
-
 // Run one batched WebGPU/WASM forward pass over multiple face or upper-body crops
 export async function classifyHeadBatchGender(
   crops: readonly HeadCropRect[],
 ): Promise<UpperBodyGenderResult[]> {
   if (crops.length === 0) return [];
   const session = await getHeadGenderSession();
-  const bucket = resolveHeadBucket(crops.length, await hasWebGpu());
+  const bucket = (await hasWebGpu())
+    ? padWebGpuBucket(crops.length, [1, 2, 4, 8, 16])
+    : crops.length;
   const batchChw = getHeadBatchBuffer(bucket);
   const ctx = getHeadSurface();
   const stride = 3 * HEAD_PLANE;

@@ -8,7 +8,7 @@ describe("shared math helpers", () => {
   it("clamps numbers and NaN safely", () => {
     expect(clamp01(-0.5)).toBe(0);
     expect(clamp01(1.5)).toBe(1);
-    expect(clampNumber(Number.NaN, 6, 48)).toBe(6);
+    expect(clampNumber(NaN, 6, 48)).toBe(6);
     expect(clampNumber(22, 6, 48)).toBe(22);
   });
 

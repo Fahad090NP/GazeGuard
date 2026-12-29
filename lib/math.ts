@@ -3,8 +3,7 @@
 import type { NormalizedBox } from "./types.ts";
 
 export function clampNumber(value: number, min: number, max: number): number {
-  if (Number.isNaN(value)) return min;
-  return Math.min(max, Math.max(min, value));
+  return Number.isNaN(value) ? min : Math.min(max, Math.max(min, value));
 }
 
 export function clamp01(value: number): number {

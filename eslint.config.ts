@@ -3,13 +3,13 @@
 import js from "@eslint/js";
 import json from "@eslint/json";
 import eslintComments from "@eslint-community/eslint-plugin-eslint-comments/configs";
+import eslintReact from "@eslint-react/eslint-plugin";
 import html from "@html-eslint/eslint-plugin";
 import * as htmlParser from "@html-eslint/parser";
 import { defineConfig, type Config } from "eslint/config";
 import eslintConfigPrettier from "eslint-config-prettier/flat";
 import { flatConfigs as importFlatConfigs } from "eslint-plugin-import-x";
-import jsxA11y from "eslint-plugin-jsx-a11y";
-import react from "eslint-plugin-react";
+import jsxA11y from "eslint-plugin-jsx-a11y-x";
 import reactHooks from "eslint-plugin-react-hooks";
 import { reactRefresh } from "eslint-plugin-react-refresh";
 import security from "eslint-plugin-security";
@@ -42,11 +42,10 @@ export default defineConfig(
       ...tsConfigs.strictTypeChecked,
       ...tsConfigs.stylisticTypeChecked,
       eslintComments.recommended,
-      react.configs.flat["recommended"],
-      react.configs.flat["jsx-runtime"],
+      eslintReact.configs["strict-type-checked"],
       reactHooks.configs.flat["recommended-latest"],
       reactRefresh.configs.recommended(),
-      jsxA11y.flatConfigs.strict,
+      jsxA11y.configs.strict,
       importFlatConfigs.recommended,
       importFlatConfigs.typescript,
       unicorn.configs.recommended,
@@ -170,8 +169,8 @@ export default defineConfig(
       ],
       "no-var": "error",
       "prefer-const": "error",
-      "react/jsx-no-leaked-render": ["error", { validStrategies: ["ternary"] }],
-      "react/no-unstable-nested-components": "error",
+      "@eslint-react/no-leaked-conditional-rendering": "error",
+      "@eslint-react/no-nested-component-definitions": "error",
       "sonarjs/cognitive-complexity": ["error", 15],
       "unicorn/filename-case": [
         "error",
@@ -184,7 +183,12 @@ export default defineConfig(
           ],
         },
       ],
-      "unicorn/prevent-abbreviations": "off",
+      "unicorn/consistent-boolean-name": "off",
+      "unicorn/name-replacements": "off",
+      "unicorn/no-confusing-array-splice": "off",
+      "unicorn/no-top-level-assignment-in-function": "off",
+      "unicorn/prefer-await": "off",
+      "unicorn/prefer-number-coercion": "off",
     },
   },
   {

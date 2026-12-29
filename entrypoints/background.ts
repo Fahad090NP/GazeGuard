@@ -140,7 +140,7 @@ async function sendToOffscreen<T>(
     const response = await browser.runtime.sendMessage<unknown, T | undefined>({
       target: "offscreen",
       payload,
-      ...(settings ? { settings } : {}),
+      ...(settings && { settings }),
     });
     if (response !== undefined) return response;
   } catch (error: unknown) {
@@ -155,7 +155,7 @@ async function sendToOffscreen<T>(
   return browser.runtime.sendMessage<unknown, T | undefined>({
     target: "offscreen",
     payload,
-    ...(settings ? { settings } : {}),
+    ...(settings && { settings }),
   });
 }
 
@@ -229,12 +229,11 @@ function applyStatsDelta(delta: StatsDelta): void {
   if (delta.uncachedCount > 0) {
     const sampleAvg = delta.latencySumMs / delta.uncachedCount;
     const nextUncached = prevUncached + delta.uncachedCount;
-    avgLatencyMs =
+    avgLatencyMs = Math.round(
       nextUncached > EWMA_WARM_THRESHOLD && avgLatencyMs > 0
-        ? Math.round(avgLatencyMs * 0.85 + sampleAvg * 0.15)
-        : Math.round(
-            (avgLatencyMs * prevUncached + delta.latencySumMs) / nextUncached,
-          );
+        ? avgLatencyMs * 0.85 + sampleAvg * 0.15
+        : (avgLatencyMs * prevUncached + delta.latencySumMs) / nextUncached,
+    );
   }
 
   cachedStats = { scanned, blurred, cacheHits, avgLatencyMs };
@@ -472,13 +471,12 @@ async function handleCommand(command: string): Promise<void> {
     }));
     return;
   }
-  if (command === "toggle-site") {
-    const tabs = await browser.tabs.query({
-      active: true,
-      currentWindow: true,
-    });
-    await toggleSiteWhitelist(tabs[0]?.id, tabs[0]?.url);
-  }
+  if (command !== "toggle-site") return;
+  const tabs = await browser.tabs.query({
+    active: true,
+    currentWindow: true,
+  });
+  await toggleSiteWhitelist(tabs[0]?.id, tabs[0]?.url);
 }
 
 const HANDLED_MESSAGE_TYPES = new Set([
@@ -579,9 +577,9 @@ export default defineBackground(() => {
     trackTask("handleContextMenuClick", () =>
       handleContextMenuClick({
         menuItemId: info.menuItemId,
-        ...(tab?.id === undefined ? {} : { tabId: tab.id }),
-        ...(tab?.url ? { tabUrl: tab.url } : {}),
-        ...(info.frameId === undefined ? {} : { frameId: info.frameId }),
+        ...(tab?.id !== undefined && { tabId: tab.id }),
+        ...(tab?.url && { tabUrl: tab.url }),
+        ...(info.frameId !== undefined && { frameId: info.frameId }),
       }),
     );
   });

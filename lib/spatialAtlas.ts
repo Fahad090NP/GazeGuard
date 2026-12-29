@@ -75,7 +75,7 @@ function scoreGridLayout(
   const gutter = cols > 1 || rows > 1 ? ATLAS_GUTTER_PX : 0;
   const cellW = Math.floor((atlasSize - gutter * (cols - 1)) / cols);
   const cellH = Math.floor((atlasSize - gutter * (rows - 1)) / rows);
-  let minScale = Number.POSITIVE_INFINITY;
+  let minScale = Infinity;
   let totalArea = 0;
 
   for (const s of sizes) {
@@ -90,10 +90,10 @@ function isBetterGridScore(
   next: { minScale: number; totalArea: number },
   best: { minScale: number; totalArea: number },
 ): boolean {
-  if (next.minScale > best.minScale + 1e-4) return true;
   return (
-    Math.abs(next.minScale - best.minScale) <= 1e-4 &&
-    next.totalArea > best.totalArea
+    next.minScale > best.minScale + 1e-4 ||
+    (Math.abs(next.minScale - best.minScale) <= 1e-4 &&
+      next.totalArea > best.totalArea)
   );
 }
 
@@ -128,11 +128,13 @@ function resolveGridShape(
   let bestScore = scoreGridLayout(sizes, bestCols, bestRows, atlasSize);
   for (const [cols, rows] of rest) {
     const score = scoreGridLayout(sizes, cols, rows, atlasSize);
-    if (isBetterGridScore(score, bestScore)) {
-      bestCols = cols;
-      bestRows = rows;
-      bestScore = score;
+    if (!isBetterGridScore(score, bestScore)) {
+      continue;
     }
+
+    bestCols = cols;
+    bestRows = rows;
+    bestScore = score;
   }
   return { cols: bestCols, rows: bestRows };
 }
@@ -255,10 +257,12 @@ export function mapBoxToCell(
     const nearX = Math.min(Math.max(cx, cell.dx), cell.dx + cell.dw);
     const nearY = Math.min(Math.max(cy, cell.dy), cell.dy + cell.dh);
     const dist = (cx - nearX) ** 2 + (cy - nearY) ** 2;
-    if (dist < nearestDist) {
-      nearestDist = dist;
-      nearest = cell;
+    if (dist >= nearestDist) {
+      continue;
     }
+
+    nearestDist = dist;
+    nearest = cell;
   }
   const cell = chosen ?? nearest;
   if (!cell) return undefined;
@@ -304,28 +308,27 @@ export function groupScrfdFacesByCell(
     if (!mapped) continue;
     const cell = cells.at(mapped.cellIndex);
     const bucket = grouped.at(mapped.cellIndex);
-    if (bucket && cell) {
-      const cropBox: NormalizedBox = {
-        x: (face.box[0] - cell.dx) / cell.dw,
-        y: (face.box[1] - cell.dy) / cell.dh,
-        width: Math.max(0.01, face.box[2] / cell.dw),
-        height: Math.max(0.01, face.box[3] / cell.dh),
-      };
-      bucket.push({
-        face,
-        normBox: mapped.localBox,
-        cropBox,
-        normKeypoints: face.keypoints.map(
-          ([kx, ky]) =>
-            [(kx - cell.dx) / cell.dw, (ky - cell.dy) / cell.dh] as const,
-        ),
-        gaClassified: false,
-        gender: "unknown",
-        genderScore: 0,
-        probFemale: 0.5,
-        age: 0,
-      });
-    }
+    if (!bucket || !cell) continue;
+    const cropBox: NormalizedBox = {
+      x: (face.box[0] - cell.dx) / cell.dw,
+      y: (face.box[1] - cell.dy) / cell.dh,
+      width: Math.max(0.01, face.box[2] / cell.dw),
+      height: Math.max(0.01, face.box[3] / cell.dh),
+    };
+    bucket.push({
+      face,
+      normBox: mapped.localBox,
+      cropBox,
+      normKeypoints: face.keypoints.map(
+        ([kx, ky]) =>
+          [(kx - cell.dx) / cell.dw, (ky - cell.dy) / cell.dh] as const,
+      ),
+      gaClassified: false,
+      gender: "unknown",
+      genderScore: 0,
+      probFemale: 0.5,
+      age: 0,
+    });
   }
 
   for (const bucket of grouped) {

@@ -36,11 +36,13 @@ function dequeueHighestPriority(): ScheduledTask<unknown> | undefined {
 
   for (let i = 1; i < pendingQueue.length; i += 1) {
     const prio = pendingQueue.at(i)?.priority ?? PRIORITY_PREFETCH;
-    if (prio < bestPrio) {
-      bestPrio = prio;
-      bestIdx = i;
-      if (bestPrio === PRIORITY_VIDEO) break;
+    if (prio >= bestPrio) {
+      continue;
     }
+
+    bestPrio = prio;
+    bestIdx = i;
+    if (bestPrio === PRIORITY_VIDEO) break;
   }
   return pendingQueue.splice(bestIdx, 1).at(0);
 }
@@ -54,20 +56,15 @@ function pumpScheduler(): void {
   running = true;
   next
     .run()
-    .then(
-      (value) => {
-        next.resolve(value);
-      },
-      (error: unknown) => {
-        next.reject(error);
-      },
-    )
+    .then((value) => {
+      next.resolve(value);
+    })
+    .catch((error: unknown) => {
+      next.reject(error);
+    })
     .finally(() => {
       running = false;
       pumpScheduler();
-    })
-    .catch((error: unknown) => {
-      console.warn("inferenceScheduler: pump error", error);
     });
 }
 

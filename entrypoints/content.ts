@@ -116,7 +116,7 @@ function enqueueStaticPayload(input: {
       key: buildMediaKey(input.payload.keySrc, input.element),
       mediaKind: input.payload.mediaKind,
       src: input.payload.src,
-      ...(resolvedDataUrl ? { dataUrl: resolvedDataUrl } : {}),
+      ...(resolvedDataUrl && { dataUrl: resolvedDataUrl }),
     },
   });
 }
@@ -147,7 +147,7 @@ function queueWithBlobSupport(input: {
       }
       enqueueStaticPayload({
         ...input,
-        ...(dataUrl ? { dataUrl } : {}),
+        ...(dataUrl && { dataUrl }),
       });
     })
     .catch((error: unknown) => {
@@ -228,8 +228,9 @@ export default defineContentScript({
     let lastReportedBadge = -1;
 
     const reportBadgeCount = (): void => {
-      if (globalThis.self !== globalThis.top) return;
-      if (badgeTimer !== undefined) return;
+      if (badgeTimer !== undefined || globalThis.self !== globalThis.top) {
+        return;
+      }
       badgeTimer = setTimeout(() => {
         badgeTimer = undefined;
         const count = isSiteActive() ? countActiveBlurredElements() : 0;
@@ -291,17 +292,18 @@ export default defineContentScript({
           analyze: sendAnalyzeRequest,
           onTaintedPoster: (taintedVideo) => {
             if (
-              settings.blurImages &&
-              taintedVideo.poster &&
-              !isSkippableUrl(taintedVideo.poster)
+              !(settings.blurImages && taintedVideo.poster) ||
+              isSkippableUrl(taintedVideo.poster)
             ) {
-              deleteScannedSignature(taintedVideo);
-              analyzeStaticElement(
-                taintedVideo,
-                settings,
-                makeProbes(taintedVideo),
-              );
+              return;
             }
+
+            deleteScannedSignature(taintedVideo);
+            analyzeStaticElement(
+              taintedVideo,
+              settings,
+              makeProbes(taintedVideo),
+            );
           },
         });
       }
@@ -386,20 +388,22 @@ export default defineContentScript({
       observedElements.add(element);
       if (isDirectMediaElement(element)) viewportObserver.observe(element);
       intersectionObserver.observe(element);
-      if (element instanceof HTMLImageElement) {
-        element.addEventListener("load", () => {
-          if (
-            visibleElements.has(element) &&
-            isSiteActive() &&
-            settings.blurImages
-          ) {
-            analyzeStaticElement(element, settings, makeProbes(element));
-          }
-        });
-        element.addEventListener("error", () => {
-          markElementChecked(element);
-        });
+      if (!(element instanceof HTMLImageElement)) {
+        return;
       }
+
+      element.addEventListener("load", () => {
+        if (
+          visibleElements.has(element) &&
+          isSiteActive() &&
+          settings.blurImages
+        ) {
+          analyzeStaticElement(element, settings, makeProbes(element));
+        }
+      });
+      element.addEventListener("error", () => {
+        markElementChecked(element);
+      });
     };
 
     const observeNode = (root: ParentNode): void => {
@@ -480,7 +484,7 @@ export default defineContentScript({
     // Ignore class mutations caused solely by GazeGuard toggling its own gg-* classes
     const handleClassMutation = (
       target: HTMLElement,
-      oldValue: string | null,
+      oldValue: MutationRecord["oldValue"],
     ): void => {
       if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
       const curClass =
@@ -516,8 +520,8 @@ export default defineContentScript({
 
     const handleMediaAttributeTarget = (
       rawTarget: Element,
-      attributeName: string | null,
-      oldValue: string | null,
+      attributeName: MutationRecord["attributeName"],
+      oldValue: MutationRecord["oldValue"],
     ): void => {
       if (attributeName && oldValue === rawTarget.getAttribute(attributeName)) {
         return;
@@ -547,15 +551,15 @@ export default defineContentScript({
     // Gate style, class, and media attribute mutations so 60fps animations never thrash layout
     const handleAttributeMutation = (
       rawTarget: Element,
-      attributeName: string | null,
-      oldValue: string | null,
+      attributeName: MutationRecord["attributeName"],
+      oldValue: MutationRecord["oldValue"],
     ): void => {
       if (isGazeGuardOverlayNode(rawTarget)) return;
-      if (rawTarget instanceof HTMLElement && attributeName === "style") {
+      if (attributeName === "style" && rawTarget instanceof HTMLElement) {
         handleStyleMutation(rawTarget);
         return;
       }
-      if (rawTarget instanceof HTMLElement && attributeName === "class") {
+      if (attributeName === "class" && rawTarget instanceof HTMLElement) {
         handleClassMutation(rawTarget, oldValue);
         return;
       }
@@ -665,10 +669,12 @@ export default defineContentScript({
       (event) => {
         if (!event.altKey) return;
         const target = findBlurredTarget(event);
-        if (target && toggleManualReveal(target)) {
-          event.preventDefault();
-          event.stopPropagation();
+        if (!(target && toggleManualReveal(target))) {
+          return;
         }
+
+        event.preventDefault();
+        event.stopPropagation();
       },
       { capture: true },
     );
@@ -755,10 +761,12 @@ export default defineContentScript({
 
     armSnoozeTimer(settings);
     globalThis.addEventListener("pageshow", (event) => {
-      if (event instanceof PageTransitionEvent && event.persisted) {
-        lastReportedBadge = -1;
-        reportBadgeCount();
+      if (!(event instanceof PageTransitionEvent && event.persisted)) {
+        return;
       }
+
+      lastReportedBadge = -1;
+      reportBadgeCount();
     });
 
     browser.storage.onChanged.addListener((changes, areaName) => {

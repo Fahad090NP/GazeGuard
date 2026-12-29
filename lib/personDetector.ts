@@ -153,7 +153,7 @@ function parsePersonBox(
 ): PersonDetection | undefined {
   const score = output.at(base + 4) ?? 0;
   const classId = Math.round(output.at(base + 5) ?? -1);
-  if (score < layout.scoreThreshold || classId !== YOLO_PERSON_CLASS_ID) {
+  if (classId !== YOLO_PERSON_CLASS_ID || score < layout.scoreThreshold) {
     return undefined;
   }
 
@@ -165,8 +165,9 @@ function parsePersonBox(
   const height = y2 - y1;
 
   // Reject tiny noisy detections scaled appropriately for single images or 2x2 atlases
-  if (width < layout.minWidth || height < layout.minHeight) return undefined;
-  return { confidence: score, box: { x: x1, y: y1, width, height } };
+  return width < layout.minWidth || height < layout.minHeight
+    ? undefined
+    : { confidence: score, box: { x: x1, y: y1, width, height } };
 }
 
 // Decode NMS-free [1, 300, 6] YOLOv10 detections ([x1, y1, x2, y2, score, classId])

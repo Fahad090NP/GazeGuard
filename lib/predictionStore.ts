@@ -180,16 +180,16 @@ function parseDHash(hash: string): ParsedDHash | undefined {
 }
 
 function parsedDHashDistance(a: ParsedDHash, b: ParsedDHash): number {
-  if (Math.abs(a.aspect - b.aspect) > 1) return Number.POSITIVE_INFINITY;
-  return popcount32((a.hi ^ b.hi) >>> 0) + popcount32((a.lo ^ b.lo) >>> 0);
+  return Math.abs(a.aspect - b.aspect) > 1
+    ? Infinity
+    : popcount32((a.hi ^ b.hi) >>> 0) + popcount32((a.lo ^ b.lo) >>> 0);
 }
 
 // Compute Hamming distance between two 64-bit dHashes, returning Infinity when aspect buckets drift
 export function dHashHammingDistance(a: string, b: string): number {
   const pa = parseDHash(a);
   const pb = parseDHash(b);
-  if (!pa || !pb) return Number.POSITIVE_INFINITY;
-  return parsedDHashDistance(pa, pb);
+  return pa && pb ? parsedDHashDistance(pa, pb) : Infinity;
 }
 
 function getDHashContext(): CanvasRenderingContext2D | undefined {
@@ -281,10 +281,9 @@ async function openPredictionDb(): Promise<IDBDatabase | undefined> {
     const req = indexedDB.open(IDB_NAME, 1);
     req.addEventListener("upgradeneeded", () => {
       const db = req.result;
-      if (!db.objectStoreNames.contains(IDB_STORE)) {
-        const store = db.createObjectStore(IDB_STORE, { keyPath: "key" });
-        store.createIndex("touchedAt", "touchedAt");
-      }
+      if (db.objectStoreNames.contains(IDB_STORE)) return;
+      const store = db.createObjectStore(IDB_STORE, { keyPath: "key" });
+      store.createIndex("touchedAt", "touchedAt");
     });
     req.addEventListener("success", () => {
       bindDbLifecycle(req.result);
@@ -333,10 +332,12 @@ function requeueFailedWrites(batch: readonly StoredPredictionRecord[]): void {
   }
   let added = false;
   for (const record of batch) {
-    if (!pendingIdbWrites.has(record.key)) {
-      pendingIdbWrites.set(record.key, record);
-      added = true;
+    if (pendingIdbWrites.has(record.key)) {
+      continue;
     }
+
+    pendingIdbWrites.set(record.key, record);
+    added = true;
   }
   if (added) scheduleIdbFlush();
 }
@@ -345,7 +346,7 @@ let idbFlushQueue: Promise<void> = Promise.resolve();
 
 async function runSingleIdbFlush(): Promise<void> {
   if (pendingIdbWrites.size === 0) return;
-  const batch = [...pendingIdbWrites.values()];
+  const batch = pendingIdbWrites.values().toArray();
   pendingIdbWrites.clear();
 
   const db = openedDb ?? (await openPredictionDb());
@@ -445,10 +446,9 @@ function toFreshEntry(
   record: StoredPredictionRecord | undefined,
   now: number,
 ): CachedPrediction | undefined {
-  if (record?.version !== MODEL_VERSION || record.expiresAt <= now) {
-    return undefined;
-  }
-  return { raw: record.raw, stagesRun: record.stagesRun };
+  return record?.version !== MODEL_VERSION || record.expiresAt <= now
+    ? undefined
+    : { raw: record.raw, stagesRun: record.stagesRun };
 }
 
 async function readIdbRecord(
@@ -516,15 +516,17 @@ function findNearProtectiveDHash(
     const parsed = parseDHash(storedHash);
     if (!parsed) continue;
     const dist = parsedDHashDistance(target, parsed);
-    if (
+    if (!(
       dist < bestDist &&
       isCachedPredictionSufficient(entry, settings) &&
       evaluatePrediction(entry.raw, settings).shouldBlur
-    ) {
-      bestDist = dist;
-      bestEntry = entry;
-      if (dist === 1) break;
+    )) {
+      continue;
     }
+
+    bestDist = dist;
+    bestEntry = entry;
+    if (dist === 1) break;
   }
   return bestEntry;
 }

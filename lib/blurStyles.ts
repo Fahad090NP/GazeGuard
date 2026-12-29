@@ -213,9 +213,7 @@ function resolveAxisOffset(
   if (keywordRatio !== undefined) return availableSpan * keywordRatio;
   if (token.endsWith("%")) {
     const parsed = Number.parseFloat(token);
-    return Number.isFinite(parsed)
-      ? availableSpan * (parsed / 100)
-      : availableSpan * 0.5;
+    return availableSpan * (Number.isFinite(parsed) ? parsed / 100 : 0.5);
   }
   if (token.endsWith("px")) {
     const parsed = Number.parseFloat(token);
@@ -249,10 +247,9 @@ function resolveObjectOffsets(
   }
   if (parts.length === 1) {
     const only = parts[0];
-    if (only === "top" || only === "bottom") {
-      return { offsetX: spanX * 0.5, offsetY: resolveAxisOffset(only, spanY) };
-    }
-    return { offsetX: resolveAxisOffset(only, spanX), offsetY: spanY * 0.5 };
+    return only === "top" || only === "bottom"
+      ? { offsetX: spanX * 0.5, offsetY: resolveAxisOffset(only, spanY) }
+      : { offsetX: resolveAxisOffset(only, spanX), offsetY: spanY * 0.5 };
   }
   return {
     offsetX: resolveAxisOffset(parts[0], spanX),
@@ -263,7 +260,7 @@ function resolveObjectOffsets(
 function resolveFitScale(scaleX: number, scaleY: number, fit: string): number {
   if (fit === "none") return 1;
   if (fit === "cover") return Math.max(scaleX, scaleY);
-  if (fit === "scale-down") return Math.min(1, Math.min(scaleX, scaleY));
+  if (fit === "scale-down") return Math.min(1, scaleX, scaleY);
   return Math.min(scaleX, scaleY);
 }
 
@@ -275,19 +272,17 @@ export function computeRenderedContentBox(
   objectFit: string | CachedObjectBoxStyle,
 ): PixelRect {
   const fit = typeof objectFit === "string" ? objectFit : objectFit.fit;
-  const position =
-    typeof objectFit === "string" ? "50% 50%" : objectFit.position;
   if (
     naturalWidth <= 0 ||
     naturalHeight <= 0 ||
     rect.width <= 0 ||
-    rect.height <= 0
+    rect.height <= 0 ||
+    !SUPPORTED_FITS.has(fit)
   ) {
     return rect;
   }
-  if (!SUPPORTED_FITS.has(fit)) {
-    return rect;
-  }
+  const position =
+    typeof objectFit === "string" ? "50% 50%" : objectFit.position;
 
   const scale = resolveFitScale(
     rect.width / naturalWidth,

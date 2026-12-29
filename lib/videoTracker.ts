@@ -28,6 +28,7 @@ import type {
 import {
   attachVideoScrollListener,
   buildLoopCacheKey,
+  cancelScheduledVideoTick,
   createVideoCanvases,
   currentVideoSrc,
   evaluateBlackFrameStreak,
@@ -140,8 +141,7 @@ function exitPiPIfBlurred(state: VideoState): void {
 
 function resolveNegativeThreshold(state: VideoState): number {
   const effectiveFps = state.options.getSettings().maxVideoFps;
-  if (state.ewmaLatencyMs > 300 || effectiveFps < 6) return 2;
-  return 3;
+  return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 2 : 3;
 }
 
 // Clear clean unblurred videos immediately while holding blurred videos across transient drops
@@ -160,7 +160,7 @@ function applyTemporalDecision(
     if (state.positiveStreak >= VIDEO_POSITIVE_THRESHOLD) {
       state.isBlurred = true;
       const decision =
-        state.tracks.length > 0 && regions && regions.length > 0
+        regions && regions.length > 0 && state.tracks.length > 0
           ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
           : response.decision;
       applyDecision(state.video, decision, response.raw, response.stagesRun);
@@ -173,27 +173,25 @@ function applyTemporalDecision(
   state.negativeStreak += 1;
   state.positiveStreak = 0;
   if (
-    !state.isBlurred ||
-    state.negativeStreak >= resolveNegativeThreshold(state)
+    state.isBlurred &&
+    state.negativeStreak < resolveNegativeThreshold(state)
   ) {
-    state.isBlurred = false;
-    state.tracks = [];
-    applyDecision(
-      state.video,
-      response.decision,
-      response.raw,
-      response.stagesRun,
-    );
+    return;
   }
+
+  state.isBlurred = false;
+  state.tracks = [];
+  applyDecision(
+    state.video,
+    response.decision,
+    response.raw,
+    response.stagesRun,
+  );
 }
 
 function clearScheduledTick(state: VideoState): void {
-  if (state.timer !== undefined) clearTimeout(state.timer);
+  cancelScheduledVideoTick(state.video, state.timer, state.rvfcHandle);
   state.timer = undefined;
-  if (state.rvfcHandle === undefined) return;
-  const cancel = (state.video as Partial<HTMLVideoElement>)
-    .cancelVideoFrameCallback;
-  cancel?.call(state.video, state.rvfcHandle);
   state.rvfcHandle = undefined;
 }
 
@@ -276,10 +274,9 @@ function isWithinSkipThresholds(
     state.tracks.length > 0
       ? TRACK_RECHECK_INTERVAL_MS
       : FRAME_RECHECK_INTERVAL_MS;
-  if (clearingBlur || now - state.lastAnalyzedMs >= recheckInterval) {
-    return false;
-  }
   return (
+    !clearingBlur &&
+    now - state.lastAnalyzedMs < recheckInterval &&
     stats.meanDiff < FRAME_DIFF_SKIP_MEAN &&
     stats.maxBlockDiff < FRAME_DIFF_SKIP_BLOCK
   );
@@ -346,10 +343,12 @@ function handleCaptureFailure(
 
   state.captureFailures += 1;
   clearAndResetCanvases(state);
-  if (state.captureFailures >= MAX_TAINT_FAILURES && frameSrc) {
-    state.taintedSrc = frameSrc;
-    state.options.onTaintedPoster?.(state.video);
+  if (!(frameSrc && state.captureFailures >= MAX_TAINT_FAILURES)) {
+    return;
   }
+
+  state.taintedSrc = frameSrc;
+  state.options.onTaintedPoster?.(state.video);
 }
 
 // Re-evaluate incoming or cached raw predictions against current settings
@@ -438,10 +437,16 @@ async function analyzeCapturedFrame(input: {
     rttMs,
     INFERENCE_TIMEOUT_MS,
   );
-  if (response.ok && !stale && isVideoFrameStillValid(state, frameSrc, epoch)) {
-    commitCapturedSignature(state);
-    applySampleResult(state, response, now, loopKey);
+  if (!(
+    !stale &&
+    response.ok &&
+    isVideoFrameStillValid(state, frameSrc, epoch)
+  )) {
+    return;
   }
+
+  commitCapturedSignature(state);
+  applySampleResult(state, response, now, loopKey);
 }
 
 // Route DRM/EME videos directly to poster fallback instead of classifying black frames
@@ -464,11 +469,11 @@ function isForcedEncodeTick(state: VideoState, now: number): boolean {
     state.tracks.length > 0
       ? TRACK_RECHECK_INTERVAL_MS
       : FRAME_RECHECK_INTERVAL_MS;
-  if (now - state.lastAnalyzedMs >= recheck) return true;
   return (
-    state.isBlurred &&
-    state.negativeStreak > 0 &&
-    !state.lastResponse.decision.shouldBlur
+    now - state.lastAnalyzedMs >= recheck ||
+    (state.isBlurred &&
+      state.negativeStreak > 0 &&
+      !state.lastResponse.decision.shouldBlur)
   );
 }
 
@@ -542,10 +547,8 @@ function isVideoInactive(
   settings: GazeGuardSettings,
 ): boolean {
   const { video } = state;
-  if (state.taintedSrc && state.taintedSrc === currentVideoSrc(video)) {
-    return true;
-  }
   return (
+    Boolean(state.taintedSrc && state.taintedSrc === currentVideoSrc(video)) ||
     !state.visible ||
     video.ended ||
     video.readyState < 2 ||
@@ -582,8 +585,9 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   }
 
   const waitMs = state.lastSampleMs + adaptiveInterval - performance.now();
-  if (waitMs > 0) return { nextDelay: waitMs, shouldSample: false };
-  return { nextDelay: adaptiveInterval, shouldSample: true };
+  return waitMs > 0
+    ? { nextDelay: waitMs, shouldSample: false }
+    : { nextDelay: adaptiveInterval, shouldSample: true };
 }
 
 async function processTick(state: VideoState): Promise<void> {
@@ -705,20 +709,23 @@ export function resetVideoForRescan(video: HTMLVideoElement): void {
   }
 }
 
+function toLoopOptions(o: TrackVideoOptions): VideoLoopOptions {
+  const { getSettings, isSiteActive, analyze, onTaintedPoster } = o;
+  return {
+    getSettings,
+    isSiteActive,
+    analyze,
+    ...(onTaintedPoster && { onTaintedPoster }),
+  };
+}
+
 function resumeTrackedVideo(
   existing: VideoState,
   options: TrackVideoOptions,
 ): void {
   existing.visible = options.visible;
   existing.cachedArea = options.video.clientWidth * options.video.clientHeight;
-  existing.options = {
-    getSettings: options.getSettings,
-    isSiteActive: options.isSiteActive,
-    analyze: options.analyze,
-    ...(options.onTaintedPoster
-      ? { onTaintedPoster: options.onTaintedPoster }
-      : {}),
-  };
+  existing.options = toLoopOptions(options);
   if (options.visible) {
     activeVideoStates.add(existing);
     if (existing.timer === undefined && existing.rvfcHandle === undefined) {
@@ -764,14 +771,7 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     lastSrc: currentVideoSrc(options.video),
     taintedSrc: undefined,
     isBlurred: false,
-    options: {
-      getSettings: options.getSettings,
-      isSiteActive: options.isSiteActive,
-      analyze: options.analyze,
-      ...(options.onTaintedPoster
-        ? { onTaintedPoster: options.onTaintedPoster }
-        : {}),
-    },
+    options: toLoopOptions(options),
     visible: options.visible,
     inFlightEpoch: undefined,
     epoch: 0,

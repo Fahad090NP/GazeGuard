@@ -379,10 +379,12 @@ function buildInitialBatchEntries(input: {
       raw: { nsfw: ZERO_NSFW, faces: summaries },
       stagesRun: baseFaceMask,
     });
-    if (!confirmed) {
-      uncertainIndices.push(idx);
-      uncertainBitmaps.push(bitmap);
+    if (confirmed) {
+      continue;
     }
+
+    uncertainIndices.push(idx);
+    uncertainBitmaps.push(bitmap);
   }
   return { entries, uncertainIndices, uncertainBitmaps };
 }
@@ -571,7 +573,7 @@ async function runBatchInference(
   }
 
   const firstBitmap = bitmaps.at(0);
-  if (bitmaps.length === 1 && firstBitmap) {
+  if (firstBitmap && bitmaps.length === 1) {
     return [await runSingleBitmapFallback(firstBitmap, settings)];
   }
   if (shouldSplitHighAspectBatch(bitmaps)) {

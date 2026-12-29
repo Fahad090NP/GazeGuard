@@ -150,7 +150,7 @@ describe("computeDHashFromRgba", () => {
     ).toBe(2);
     expect(
       dHashHammingDistance("0000000000000000:18", "0000000000000001:12"),
-    ).toBe(Number.POSITIVE_INFINITY);
+    ).toBe(Infinity);
   });
 
   // Ensure partial stage updates never clobber broader cached predictions

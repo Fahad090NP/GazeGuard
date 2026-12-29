@@ -50,9 +50,11 @@ const base =
     : undefined;
 const diffRange = `${base ?? "HEAD~1"}..HEAD`;
 const files =
-  (mode === "commit"
-    ? git(["diff", "--cached", "--name-only", "--diff-filter=ACMRD"])
-    : git(["diff", "--name-only", "--diff-filter=ACMRD", diffRange])) ?? [];
+  git(
+    mode === "commit"
+      ? ["diff", "--cached", "--name-only", "--diff-filter=ACMRD"]
+      : ["diff", "--name-only", "--diff-filter=ACMRD", diffRange],
+  ) ?? [];
 
 if (mode === "commit" && files.length === 0) {
   console.warn("husky-gate: nothing staged, skipping.");
@@ -72,7 +74,7 @@ const SECRET_PATTERNS = [
 ];
 
 function scanAddedLines(): void {
-  const range = mode === "commit" ? ["--cached"] : [diffRange];
+  const range = [mode === "commit" ? "--cached" : diffRange];
   const result = Bun.spawnSync(
     ["git", "diff", "-U0", ...range, "--", ...files],
     {
@@ -90,11 +92,16 @@ function scanAddedLines(): void {
       file = line.slice(6);
       continue;
     }
-    if (!line.startsWith("+") || line.startsWith("+++")) continue;
-    if (SECRET_PATTERNS.some((pattern) => pattern.test(line))) {
-      console.error(`husky-gate: possible secret added to ${file}`);
-      process.exit(1);
+    if (
+      !line.startsWith("+") ||
+      line.startsWith("+++") ||
+      SECRET_PATTERNS.every((pattern) => !pattern.test(line))
+    ) {
+      continue;
     }
+
+    console.error(`husky-gate: possible secret added to ${file}`);
+    process.exit(1);
   }
 }
 

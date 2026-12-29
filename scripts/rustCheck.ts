@@ -68,10 +68,12 @@ let failed = 0;
 for (const result of results) {
   const mark = result.status === 0 ? "✓" : "✖";
   console.warn(`  ${mark} ${result.label} (${result.secs}s)`);
-  if (result.status !== 0) {
-    failed += 1;
-    if (result.output) console.error(`${result.output}\n`);
+  if (result.status === 0) {
+    continue;
   }
+
+  failed += 1;
+  if (result.output) console.error(`${result.output}\n`);
 }
 if (failed > 0) {
   console.error(

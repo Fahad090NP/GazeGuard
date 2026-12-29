@@ -132,8 +132,10 @@ export function markdownlintIgnores(): string[] {
 export function isIgnoredPath(filePath: string): boolean {
   const normalized = norm(filePath);
   const { dirs, files } = ignoredPaths();
-  if (files.has(normalized)) return true;
-  return [...dirs].some(
-    (dir) => normalized === dir || normalized.startsWith(`${dir}/`),
+  return (
+    files.has(normalized) ||
+    dirs
+      .values()
+      .some((dir) => normalized === dir || normalized.startsWith(`${dir}/`))
   );
 }

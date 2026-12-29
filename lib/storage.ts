@@ -65,8 +65,9 @@ function sanitizeBlurMode(value: unknown): BlurMode {
 }
 
 function sanitizeBlurStyle(value: unknown): BlurStyle {
-  if (value === "darkBlur" || value === "solid") return value;
-  return DEFAULT_SETTINGS.blurStyle;
+  return value === "darkBlur" || value === "solid"
+    ? value
+    : DEFAULT_SETTINGS.blurStyle;
 }
 
 function sanitizeWhitelist(raw: unknown): string[] {
@@ -90,14 +91,12 @@ function parseSingleSiteProfile(entry: unknown): SiteProfile | undefined {
   if (typeof entry !== "object" || entry === null) return undefined;
   const candidate = entry as Partial<SiteProfile>;
   const profile: SiteProfile = {
-    ...(candidate.blurMode === "full" || candidate.blurMode === "region"
-      ? { blurMode: candidate.blurMode }
-      : {}),
-    ...(candidate.blurStyle === "blur" ||
-    candidate.blurStyle === "darkBlur" ||
-    candidate.blurStyle === "solid"
-      ? { blurStyle: candidate.blurStyle }
-      : {}),
+    ...((candidate.blurMode === "full" || candidate.blurMode === "region") && {
+      blurMode: candidate.blurMode,
+    }),
+    ...((candidate.blurStyle === "blur" ||
+      candidate.blurStyle === "darkBlur" ||
+      candidate.blurStyle === "solid") && { blurStyle: candidate.blurStyle }),
   };
   const strictness = parseStrictnessOverride(candidate.strictness);
   if (strictness !== undefined) profile.strictness = strictness;
@@ -237,10 +236,26 @@ export function toggleWhitelistHost(
   const exists = whitelist.some(
     (entry) => normalizeHostname(entry) === normalized,
   );
-  if (exists) {
-    return whitelist.filter((entry) => normalizeHostname(entry) !== normalized);
+  return exists
+    ? whitelist.filter((entry) => normalizeHostname(entry) !== normalized)
+    : [...whitelist, normalized];
+}
+
+// Walk up parent domains (up to 8 labels) to find the closest per-site override
+function findHostProfile(
+  profiles: Readonly<Record<string, SiteProfile>>,
+  host: string,
+): SiteProfile | undefined {
+  let candidate = host;
+  for (let i = 0; i < 8; i += 1) {
+    if (Object.hasOwn(profiles, candidate)) {
+      return Reflect.get(profiles, candidate);
+    }
+    const dot = candidate.indexOf(".");
+    if (dot === -1) return undefined;
+    candidate = candidate.slice(dot + 1);
   }
-  return [...whitelist, normalized];
+  return undefined;
 }
 
 // Resolve the most specific matching per-site profile (exact host or parent domain)
@@ -251,15 +266,8 @@ export function findMatchingSiteProfile(
   for (const rawHost of hostnames) {
     const host = normalizeHostname(rawHost);
     if (!host) continue;
-    let candidate = host;
-    for (let i = 0; i < 8; i += 1) {
-      if (Object.hasOwn(profiles, candidate)) {
-        return Reflect.get(profiles, candidate);
-      }
-      const dot = candidate.indexOf(".");
-      if (dot === -1) break;
-      candidate = candidate.slice(dot + 1);
-    }
+    const found = findHostProfile(profiles, host);
+    if (found) return found;
   }
   return undefined;
 }
@@ -273,11 +281,11 @@ export function resolveEffectiveSettings(
   if (!override) return settings;
   return {
     ...settings,
-    ...(override.blurMode ? { blurMode: override.blurMode } : {}),
-    ...(override.blurStyle ? { blurStyle: override.blurStyle } : {}),
-    ...(override.strictness === undefined
-      ? {}
-      : { strictness: override.strictness }),
+    ...(override.blurMode && { blurMode: override.blurMode }),
+    ...(override.blurStyle && { blurStyle: override.blurStyle }),
+    ...(override.strictness !== undefined && {
+      strictness: override.strictness,
+    }),
   };
 }
 

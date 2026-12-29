@@ -117,11 +117,11 @@ function bufferCacheProbeStats(
 // Dispatch bulk cache probes immediately without awaiting ONNX model warmup
 async function handlePayload(
   request: AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest,
-  settings?: GazeGuardSettings,
+  settings: GazeGuardSettings = DEFAULT_SETTINGS,
 ): Promise<
   AnalyzeMediaResponse | AnalyzeBatchResponse | LookupCacheBatchResponse
 > {
-  const effective = settings ?? DEFAULT_SETTINGS;
+  const effective = settings;
   if (request.type === "lookupCacheBatch") {
     const hits = await lookupPersistentBatch(request.keys, effective);
     bufferCacheProbeStats(hits, effective);

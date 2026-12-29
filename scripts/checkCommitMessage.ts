@@ -1,8 +1,5 @@
 // Rejects commit subjects that break the repository's Title Case convention.
 
-const SKIP = /^(?:Merge |Revert |fixup! |squash! |amend! )/;
-const CONVENTIONAL =
-  /^(?:feat|fix|chore|docs|refactor|test|build|ci|perf|style):/i;
 const LOWERCASE_TOKENS = new Set([
   "i18n",
   "a11y",
@@ -51,8 +48,11 @@ if (!messagePath) {
 
 const raw = await Bun.file(messagePath).text();
 const message = raw.replaceAll("\r\n", "\n");
-const [subject = "", secondLine = ""] = message.split("\n");
+const [subject = "", secondLine = ""] = message.split("\n", 2);
+const SKIP = /^(?:Merge |Revert |fixup! |squash! |amend! )/;
 if (SKIP.test(subject)) process.exit(0);
+const CONVENTIONAL =
+  /^(?:feat|fix|chore|docs|refactor|test|build|ci|perf|style):/i;
 
 // Validate subject length, casing, spacing, and minor-word style
 const errors: string[] = [];

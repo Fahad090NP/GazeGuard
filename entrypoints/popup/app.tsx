@@ -363,10 +363,12 @@ function App(): ReactElement {
         saveTimerRef.current = undefined;
       }
       const draft = pendingDraftRef.current;
-      if (draft) {
-        pendingDraftRef.current = undefined;
-        saveSettings(draft).catch(logFailure("saveSettings"));
+      if (!draft) {
+        return;
       }
+
+      pendingDraftRef.current = undefined;
+      saveSettings(draft).catch(logFailure("saveSettings"));
     };
 
     // Persist immediate changes cleanly and flush pending slider drags on close

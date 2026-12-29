@@ -6,6 +6,7 @@ import { MODEL_INPUT_SIZE, ZERO_NSFW } from "./constants.ts";
 import {
   createOrtSession,
   hasWebGpu,
+  padWebGpuBucket,
   runOrtSession,
 } from "./genderClassifier.ts";
 import type { NsfwScores } from "./types.ts";
@@ -38,11 +39,6 @@ function getNsfwSurface(): CanvasRenderingContext2D {
     nsfwCtx = ctx;
   }
   return nsfwCtx;
-}
-
-function resolveNsfwBucket(count: number, useWebGpu: boolean): number {
-  if (!useWebGpu) return count;
-  return [1, 2, 4, 8, 16].find((size) => size >= count) ?? count;
 }
 
 function getNsfwBatchBuffer(bucket: number): Float32Array {
@@ -96,7 +92,7 @@ export function computeNsfwCropWindows(
   const horizontal = srcW >= srcH;
   const count = Math.min(MAX_NSFW_CROPS, Math.ceil(aspect));
   const along = Math.max(short, long / count);
-  const crossOffset = horizontal ? (srcH - short) / 2 : (srcW - short) / 2;
+  const crossOffset = ((horizontal ? srcH : srcW) - short) / 2;
   const step = (long - along) / (count - 1);
   const windows: NsfwCropWindow[] = [];
 
@@ -208,7 +204,9 @@ async function runNsfwCropChunk(
 ): Promise<NsfwScores[]> {
   if (items.length === 0) return [];
   const ctx = getNsfwSurface();
-  const bucket = resolveNsfwBucket(items.length, useWebGpu);
+  const bucket = useWebGpu
+    ? padWebGpuBucket(items.length, [1, 2, 4, 8, 16])
+    : items.length;
   const chw = getNsfwBatchBuffer(bucket);
   for (const [idx, item] of items.entries()) {
     renderNsfwCropInto({
@@ -279,7 +277,7 @@ export async function classifyNsfwBatchOnnx(
       worstByOwner.splice(item.ownerIndex, 1, score);
     }
   }
-  return worstByOwner.map((entry) => entry ?? ZERO_NSFW);
+  return worstByOwner.map((entry = ZERO_NSFW) => entry);
 }
 
 // Classify a single bitmap using one bucketed forward pass across its aspect-covering crops

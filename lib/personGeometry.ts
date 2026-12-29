@@ -98,10 +98,12 @@ function matchPersonByVerticalLimit(
       Math.abs(fcx - (p.x + p.width / 2)) / Math.max(0.05, p.width);
     const areaScore =
       1 / (Math.max(0.01, p.width * p.height) * (1 + centerDx * 0.5));
-    if (areaScore > bestScore) {
-      bestScore = areaScore;
-      bestIdx = idx;
+    if (areaScore <= bestScore) {
+      continue;
     }
+
+    bestScore = areaScore;
+    bestIdx = idx;
   }
   return bestIdx;
 }
@@ -113,8 +115,9 @@ export function findMatchingPersonIndex(
   claimed: ReadonlySet<number> = new Set(),
 ): number {
   const upperMatch = matchPersonByVerticalLimit(face, persons, 0.58, claimed);
-  if (upperMatch >= 0) return upperMatch;
-  return matchPersonByVerticalLimit(face, persons, 1.05, claimed);
+  return upperMatch >= 0
+    ? upperMatch
+    : matchPersonByVerticalLimit(face, persons, 1.05, claimed);
 }
 
 // Pair face detections with unique person boxes and expand each matched box upward over hair
@@ -128,10 +131,12 @@ export function claimMatchedPersons(
     const personIdx = findMatchingPersonIndex(rawBox, persons, claimed);
     const matched = personIdx >= 0 ? persons.at(personIdx) : undefined;
     const summary = summaries.at(idx);
-    if (personIdx >= 0 && matched && summary) {
-      claimed.add(personIdx);
-      summary.box = unionBoxes(matched.box, padFaceBox(rawBox));
+    if (!(matched && summary && personIdx >= 0)) {
+      continue;
     }
+
+    claimed.add(personIdx);
+    summary.box = unionBoxes(matched.box, padFaceBox(rawBox));
   }
   return claimed;
 }
@@ -196,8 +201,12 @@ export function isNarrowProfileFace(
 ): boolean {
   const leftEye = keypoints?.[0];
   const rightEye = keypoints?.[1];
-  if (!leftEye || !rightEye || boxWidth <= 0) return false;
-  return Math.abs(rightEye[0] - leftEye[0]) / boxWidth < 0.32;
+  return (
+    Boolean(leftEye) &&
+    Boolean(rightEye) &&
+    boxWidth > 0 &&
+    Math.abs((rightEye?.[0] ?? 0) - (leftEye?.[0] ?? 0)) / boxWidth < 0.32
+  );
 }
 
 function checkFemaleHeadGate(

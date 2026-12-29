@@ -560,7 +560,7 @@ function SliderGroupCard({
       onChange={(value) => {
         onSlideChange({
           ...settings,
-          ...(descriptor.resetsPreset ? { preset: "custom" } : {}),
+          ...(descriptor.resetsPreset && { preset: "custom" }),
           [descriptor.key]: value,
         });
       }}

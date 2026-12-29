@@ -82,10 +82,9 @@ let overlayRoot: HTMLDivElement | undefined;
 // Mount overlays inside non-replaced fullscreen containers (videos use native fallback below)
 function getOverlayHost(): HTMLElement {
   const fs = document.fullscreenElement;
-  if (fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement)) {
-    return fs;
-  }
-  return document.documentElement;
+  return fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement)
+    ? fs
+    : document.documentElement;
 }
 
 function getOverlayRoot(): HTMLDivElement {
@@ -108,10 +107,9 @@ function getOverlayRoot(): HTMLDivElement {
 function nextAncestorElement(node: Element): HTMLElement | undefined {
   if (node.parentElement) return node.parentElement;
   const root = node.getRootNode();
-  if (root instanceof ShadowRoot && root.host instanceof HTMLElement) {
-    return root.host;
-  }
-  return undefined;
+  return root instanceof ShadowRoot && root.host instanceof HTMLElement
+    ? root.host
+    : undefined;
 }
 
 function findClipAncestors(element: MediaElement): HTMLElement[] {
@@ -209,8 +207,8 @@ function resolveMediaContentRect(
   element: MediaElement,
   rect: DOMRect,
 ): { contentRect: PixelRect; mirroredX: boolean } {
-  let intrinsicW = 0;
-  let intrinsicH = 0;
+  let intrinsicW: number;
+  let intrinsicH: number;
   if (element instanceof HTMLImageElement) {
     intrinsicW = element.naturalWidth;
     intrinsicH = element.naturalHeight;
@@ -311,15 +309,19 @@ export function syncOnDomRemoval(): void {
 function syncFullscreenVideoFallbacks(): void {
   const fs = document.fullscreenElement;
   for (const video of fullscreenFallbackVideos) {
-    if (video !== fs) {
-      fullscreenFallbackVideos.delete(video);
-      if (regionRecords.has(video)) video.classList.remove(CLASS_BLUR);
+    if (video === fs) {
+      continue;
     }
+
+    fullscreenFallbackVideos.delete(video);
+    if (regionRecords.has(video)) video.classList.remove(CLASS_BLUR);
   }
-  if (fs instanceof HTMLVideoElement && regionRecords.has(fs)) {
-    fullscreenFallbackVideos.add(fs);
-    fs.classList.add(CLASS_BLUR);
+  if (!(fs instanceof HTMLVideoElement && regionRecords.has(fs))) {
+    return;
   }
+
+  fullscreenFallbackVideos.add(fs);
+  fs.classList.add(CLASS_BLUR);
 }
 
 function handleFullscreenChange(): void {
@@ -415,10 +417,12 @@ function attachHoverListeners(element: MediaElement): void {
     const prevTimer = hoverTimers.get(element);
     if (prevTimer) clearTimeout(prevTimer);
     hoverTimers.delete(element);
-    if (element.dataset["ggHoverRevealed"]) {
-      delete element.dataset["ggHoverRevealed"];
-      scheduleOverlaySync();
+    if (!element.dataset["ggHoverRevealed"]) {
+      return;
     }
+
+    delete element.dataset["ggHoverRevealed"];
+    scheduleOverlaySync();
   });
 }
 
@@ -496,8 +500,11 @@ export function registerShadowRoot(shadow: ShadowRoot): void {
 // Inject synchronous document_start CSS with animation-driven filter so the 6.5s failsafe works
 export function injectPreloadBlurCss(): void {
   const root = document.documentElement;
-  if (!(root instanceof HTMLElement)) return;
-  if (document.querySelector(`#${PRELOAD_STYLE_ID}`)) return;
+  if (
+    !(root instanceof HTMLElement) ||
+    document.querySelector(`#${PRELOAD_STYLE_ID}`)
+  )
+    return;
   const css = buildPreloadCssText();
   if (!css) return;
   const style = document.createElement("style");
@@ -579,17 +586,21 @@ function pruneDetachedTracked(): void {
   }
   trackedAddsSincePrune = 0;
   for (const element of trackedElements) {
-    if (!element.isConnected) {
-      trackedElements.delete(element);
-      clearRegionOverlays(element);
+    if (element.isConnected) {
+      continue;
     }
+
+    trackedElements.delete(element);
+    clearRegionOverlays(element);
   }
 }
 
 // Cover CSS background containers with children/text using a gradient so foreground text stays readable
 function shouldUseBackgroundCover(element: MediaElement): boolean {
-  if (isDirectMediaElement(element)) return false;
-  return element.childElementCount > 0 || element.textContent.trim().length > 0;
+  return (
+    !isDirectMediaElement(element) &&
+    (element.childElementCount > 0 || element.textContent.trim().length > 0)
+  );
 }
 
 // Apply targeted region overlays, text-safe background cover, or rock-solid full-element blur
@@ -597,12 +608,12 @@ export function applyDecision(
   element: MediaElement,
   decision: DetectionDecision,
   raw?: RawPrediction,
-  stagesRun?: number,
+  stagesRun = 0,
 ): void {
   trackedElements.add(element);
   pruneDetachedTracked();
   if (raw) {
-    trackedPredictions.set(element, { raw, stagesRun: stagesRun ?? 0 });
+    trackedPredictions.set(element, { raw, stagesRun: stagesRun });
   }
   element.classList.remove(CLASS_PENDING);
   element.dataset["ggChecked"] = "1";
@@ -663,10 +674,9 @@ function findBlurredAtPoint(
   for (const el of root.elementsFromPoint(x, y)) {
     if (isBlurredNode(el)) return el;
     const shadow = getShadowRoot(el);
-    if (shadow) {
-      const nested = findBlurredAtPoint(shadow, x, y, depth + 1);
-      if (nested) return nested;
-    }
+    if (!shadow) continue;
+    const nested = findBlurredAtPoint(shadow, x, y, depth + 1);
+    if (nested) return nested;
   }
   return undefined;
 }
@@ -676,10 +686,9 @@ export function findBlurredTarget(event: Event): MediaElement | undefined {
   for (const node of event.composedPath()) {
     if (isBlurredNode(node)) return node;
   }
-  if (event instanceof MouseEvent) {
-    return findBlurredAtPoint(document, event.clientX, event.clientY);
-  }
-  return undefined;
+  return event instanceof MouseEvent
+    ? findBlurredAtPoint(document, event.clientX, event.clientY)
+    : undefined;
 }
 
 export function toggleManualReveal(element: MediaElement): boolean {

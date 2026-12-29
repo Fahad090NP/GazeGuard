@@ -277,23 +277,25 @@ function decodeCandidateKeypoints(
 }
 
 // Suppress overlapping lower-confidence candidates with scalar precomputed-area IoU
+function overlapsKept(
+  kept: readonly RawScrfdCandidate[],
+  candidate: RawScrfdCandidate,
+): boolean {
+  for (const prev of kept) {
+    if (candidateIou(prev, candidate) > SCRFD_NMS_IOU_THRESHOLD) return true;
+  }
+  return false;
+}
+
 function applyNms(candidates: RawScrfdCandidate[]): RawScrfdCandidate[] {
   if (candidates.length <= 1) return candidates;
   candidates.sort((a, b) => b.confidence - a.confidence);
   const kept: RawScrfdCandidate[] = [];
 
   for (const candidate of candidates) {
-    let overlaps = false;
-    for (const prev of kept) {
-      if (candidateIou(prev, candidate) > SCRFD_NMS_IOU_THRESHOLD) {
-        overlaps = true;
-        break;
-      }
-    }
-    if (!overlaps) {
-      kept.push(candidate);
-      if (kept.length >= SCRFD_MAX_FACES) break;
-    }
+    if (overlapsKept(kept, candidate)) continue;
+    kept.push(candidate);
+    if (kept.length >= SCRFD_MAX_FACES) break;
   }
   return kept;
 }

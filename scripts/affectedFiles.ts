@@ -104,10 +104,12 @@ function expandAffectedGraph(
     const callers = reverseDeps.get(current);
     if (!callers) continue;
     for (const caller of callers) {
-      if (!affected.has(caller)) {
-        affected.add(caller);
-        queue.push(caller);
+      if (affected.has(caller)) {
+        continue;
       }
+
+      affected.add(caller);
+      queue.push(caller);
     }
   }
   return [...affected];

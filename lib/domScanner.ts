@@ -110,10 +110,11 @@ const SHADOW_HOST_TAGS = new Set([
 ]);
 
 function canHostShadowRoot(element: Element): element is HTMLElement {
-  if (typeof HTMLElement === "undefined" || !(element instanceof HTMLElement)) {
-    return false;
-  }
-  return element.tagName.includes("-") || SHADOW_HOST_TAGS.has(element.tagName);
+  return (
+    typeof HTMLElement !== "undefined" &&
+    element instanceof HTMLElement &&
+    (element.tagName.includes("-") || SHADOW_HOST_TAGS.has(element.tagName))
+  );
 }
 
 function resolveExtensionDomApi(): ExtensionDomApi | undefined {
@@ -175,9 +176,11 @@ function findVisibleStart(value: string): number {
 }
 
 function hasSkippableScheme(value: string, start: number): boolean {
-  if (matchesAsciiPrefix(value, start, SVG_DATA_SCHEME)) return true;
-  if (matchesAsciiPrefix(value, start, ABOUT_SCHEME)) return true;
-  return matchesAsciiPrefix(value, start, JAVASCRIPT_SCHEME);
+  return (
+    matchesAsciiPrefix(value, start, SVG_DATA_SCHEME) ||
+    matchesAsciiPrefix(value, start, ABOUT_SCHEME) ||
+    matchesAsciiPrefix(value, start, JAVASCRIPT_SCHEME)
+  );
 }
 
 function isDataScheme(value: string, start: number): boolean {
@@ -204,13 +207,14 @@ function hasSvgOrIcoExtension(
   start: number,
   end: number,
 ): boolean {
-  if (end - start < 4) return false;
-  if (codeAt(value, end - 4) !== 46) return false;
+  if (end - start < 4 || codeAt(value, end - 4) !== 46) return false;
   const ext1 = codeAt(value, end - 3) | 32;
   const ext2 = codeAt(value, end - 2) | 32;
   const ext3 = codeAt(value, end - 1) | 32;
-  if (ext1 === 115 && ext2 === 118 && ext3 === 103) return true;
-  return ext1 === 105 && ext2 === 99 && ext3 === 111;
+  return (
+    (ext1 === 115 && ext2 === 118 && ext3 === 103) ||
+    (ext1 === 105 && ext2 === 99 && ext3 === 111)
+  );
 }
 
 function hasSkippableExtension(value: string, start: number): boolean {
@@ -233,8 +237,7 @@ function hasSkippableExtension(value: string, start: number): boolean {
 // Skip SVG/ICO assets and non-network schemes without lowercasing whole data URLs
 export function isSkippableUrl(url: string): boolean {
   const start = findVisibleStart(url);
-  if (start >= url.length) return true;
-  if (hasSkippableScheme(url, start)) return true;
+  if (start >= url.length || hasSkippableScheme(url, start)) return true;
 
   // Any other data: URL is already-decoded pixel or SVG-free binary content
   if (isDataScheme(url, start)) return false;
@@ -254,10 +257,12 @@ function findUnquotedUrlEnd(raw: string, start: number): number {
       depth += 1;
       continue;
     }
-    if (ch === ")") {
-      if (depth === 0) return i;
-      depth -= 1;
+    if (ch !== ")") {
+      continue;
     }
+
+    if (depth === 0) return i;
+    depth -= 1;
   }
   return -1;
 }
@@ -319,9 +324,9 @@ function readImageSetCandidate(
 // Extract a quoted or url(...) image URL from CSS image-set(...) notation
 function extractImageSetUrl(backgroundImage: string): string | undefined {
   const lower = backgroundImage.toLowerCase();
-  const setStart = lower.indexOf(IMAGE_SET_TOKEN);
-  if (setStart === -1) return undefined;
-  let cursor = setStart + IMAGE_SET_TOKEN.length;
+  const tokenIndex = lower.indexOf(IMAGE_SET_TOKEN);
+  if (tokenIndex === -1) return undefined;
+  let cursor = tokenIndex + IMAGE_SET_TOKEN.length;
 
   while (cursor < backgroundImage.length) {
     const step = readImageSetCandidate(backgroundImage, lower, cursor);
@@ -360,8 +365,7 @@ export function isEligibleDimensions(
   height: number,
   minSizePx: number,
 ): boolean {
-  if (width <= 0 || height <= 0) return false;
-  return width >= minSizePx && height >= minSizePx;
+  return width > 0 && height > 0 && width >= minSizePx && height >= minSizePx;
 }
 
 // Skip small decorative icons and glyphs without exempting large aria-hidden thumbnails or avatars
@@ -413,8 +417,10 @@ export function hasBackgroundCandidate(el: HTMLElement): boolean {
 }
 
 function isCandidateMedia(el: Element): el is MediaElement {
-  if (isDirectMediaElement(el)) return true;
-  return el instanceof HTMLElement && hasBackgroundCandidate(el);
+  return (
+    isDirectMediaElement(el) ||
+    (el instanceof HTMLElement && hasBackgroundCandidate(el))
+  );
 }
 
 function collectFromRoot(root: ParentNode, out: MediaElement[]): void {
@@ -498,10 +504,12 @@ export function collectMediaAndShadows(
       if (isCandidateMedia(el)) media.push(el);
       recordCustomElement(el, customElementsOut);
       const shadow = getShadowRoot(el);
-      if (shadow) {
-        shadows.push(shadow);
-        visit(shadow);
+      if (!shadow) {
+        continue;
       }
+
+      shadows.push(shadow);
+      visit(shadow);
     }
   };
   visit(root);

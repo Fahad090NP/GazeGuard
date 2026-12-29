@@ -56,8 +56,8 @@ const EPHEMERAL_QUERY_PARAMS = new Set([
 
 function isEphemeralQueryParam(rawName: string): boolean {
   const name = rawName.toLowerCase();
-  if (EPHEMERAL_QUERY_PARAMS.has(name)) return true;
   return (
+    EPHEMERAL_QUERY_PARAMS.has(name) ||
     name.startsWith("_nc_") ||
     name.startsWith("x-amz-") ||
     name.startsWith("x-goog-") ||
@@ -74,13 +74,14 @@ export function getImageCacheKey(src: string): string {
   if (!clean.includes("?")) return clean;
   try {
     const url = new URL(clean);
-    const toRemove = [...url.searchParams.keys()].filter((name) =>
-      isEphemeralQueryParam(name),
-    );
+    const toRemove = url.searchParams
+      .keys()
+      .filter((name) => isEphemeralQueryParam(name))
+      .toArray();
     if (toRemove.length === 0) return clean;
     for (const name of toRemove) url.searchParams.delete(name);
     url.searchParams.sort();
-    return url.toString();
+    return url.href;
   } catch {
     return clean;
   }
@@ -179,9 +180,13 @@ function buildInlineDataImagePayload(
 }
 
 function isReadyRasterImage(element: HTMLImageElement, src: string): boolean {
-  if (!src || !element.complete) return false;
-  if (element.naturalWidth < 16 || element.naturalHeight < 16) return false;
-  return !isSkippableUrl(src);
+  return (
+    Boolean(src) &&
+    element.complete &&
+    element.naturalWidth >= 16 &&
+    element.naturalHeight >= 16 &&
+    !isSkippableUrl(src)
+  );
 }
 
 function extractImagePayload(
@@ -203,7 +208,7 @@ function extractImagePayload(
     mediaKind: "image",
     src,
     keySrc,
-    ...(dataUrl ? { dataUrl } : {}),
+    ...(dataUrl && { dataUrl }),
   };
 }
 
@@ -212,8 +217,9 @@ export function captureImageFallbackDataUrl(
   element: HTMLImageElement,
 ): string | undefined {
   const src = element.currentSrc || element.src;
-  if (!src || !element.complete || element.naturalWidth < 16) return undefined;
-  return captureImageDataUrlSmart(element, src);
+  return !src || !element.complete || element.naturalWidth < 16
+    ? undefined
+    : captureImageDataUrlSmart(element, src);
 }
 
 function resolveSvgHref(rawSrc: string, element: SVGImageElement): string {
@@ -244,10 +250,9 @@ function extractSvgImagePayload(
   const src = resolveSvgHref(rawSrc, element);
   if (isSkippableUrl(src)) return undefined;
   const keySrc = getImageCacheKey(src);
-  if (src.startsWith("data:image/") && src.length <= 24_000) {
-    return { mediaKind: "image", src: "", keySrc, dataUrl: src };
-  }
-  return { mediaKind: "image", src, keySrc };
+  return src.startsWith("data:image/") && src.length <= 24_000
+    ? { mediaKind: "image", src: "", keySrc, dataUrl: src }
+    : { mediaKind: "image", src, keySrc };
 }
 
 // Read the real site background-image even while GazeGuard's .gg-bg-cover gradient is active
@@ -267,10 +272,12 @@ export function readUnderlyingBackgroundImages(
 ): string[] {
   const covered: HTMLElement[] = [];
   for (const el of elements) {
-    if (el.isConnected && el.classList.contains(CLASS_BG_COVER)) {
-      el.classList.remove(CLASS_BG_COVER);
-      covered.push(el);
+    if (!(el.isConnected && el.classList.contains(CLASS_BG_COVER))) {
+      continue;
     }
+
+    el.classList.remove(CLASS_BG_COVER);
+    covered.push(el);
   }
   const results = elements.map((el) =>
     el.isConnected ? getComputedStyle(el).backgroundImage : "",
@@ -382,13 +389,10 @@ export function resolveMediaMutationTarget(
     }
     return undefined;
   }
-  if (
-    rawTarget instanceof HTMLImageElement ||
+  return rawTarget instanceof HTMLImageElement ||
     rawTarget instanceof HTMLVideoElement
-  ) {
-    return rawTarget;
-  }
-  return undefined;
+    ? rawTarget
+    : undefined;
 }
 
 const RESCAN_BOOLEAN_KEYS: readonly BooleanSettingKey[] = [
@@ -423,28 +427,26 @@ function droppedShortCircuitedStage(
   const hasRemainingStage = DETECTION_STAGE_KEYS.some((key) =>
     getBooleanSetting(next, key),
   );
-  if (!hasRemainingStage) return false;
-  return DETECTION_STAGE_KEYS.some(
-    (key) => getBooleanSetting(prev, key) && !getBooleanSetting(next, key),
+  return (
+    hasRemainingStage &&
+    DETECTION_STAGE_KEYS.some(
+      (key) => getBooleanSetting(prev, key) && !getBooleanSetting(next, key),
+    )
   );
 }
 
 // Check whether a media attribute mutation requires responsive srcset re-resolution
 export function isResponsiveImageMutation(
   target: HTMLImageElement,
-  attributeName: string | null,
+  attributeName: MutationRecord["attributeName"],
 ): boolean {
-  if (
+  return (
     attributeName === "srcset" ||
     attributeName === "sizes" ||
     attributeName === "media" ||
-    attributeName === "type"
-  ) {
-    return true;
-  }
-  return (
-    attributeName === "src" &&
-    (Boolean(target.srcset) || target.parentElement?.tagName === "PICTURE")
+    attributeName === "type" ||
+    (attributeName === "src" &&
+      (Boolean(target.srcset) || target.parentElement?.tagName === "PICTURE"))
   );
 }
 

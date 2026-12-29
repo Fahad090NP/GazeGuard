@@ -32,10 +32,10 @@ export function evaluateNsfw(
 
   // Protect clean drawings/icons while allowing explicit, suggestive, or combined NSFW art through
   if (
-    scores.drawing >= 0.65 &&
-    explicitScore < explicitThreshold &&
     !sexyTriggered &&
-    !combinedTriggered
+    !combinedTriggered &&
+    scores.drawing >= 0.65 &&
+    explicitScore < explicitThreshold
   ) {
     return { matched: false, confidence: 0 };
   }
@@ -102,10 +102,11 @@ function isEligibleAdultFace(
   minAreaRatio: number,
   strictness: number,
 ): boolean {
-  if (face.confidence < faceThreshold || face.boxAreaRatio < minAreaRatio) {
-    return false;
-  }
-  return !(face.age > 0 && face.age < MIN_ADULT_AGE && strictness < 0.85);
+  return (
+    face.confidence >= faceThreshold &&
+    face.boxAreaRatio >= minAreaRatio &&
+    !(face.age > 0 && face.age < MIN_ADULT_AGE && strictness < 0.85)
+  );
 }
 
 // Evaluate detected faces against confidence, area, age, and gender thresholds
@@ -167,7 +168,7 @@ export function evaluatePrediction(
       shouldBlur: true,
       reason: "face",
       confidence: face.confidence,
-      ...(includeRegions ? { regions: face.regions } : {}),
+      ...(includeRegions && { regions: face.regions }),
     };
   }
 

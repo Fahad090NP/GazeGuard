@@ -74,10 +74,12 @@ function findBestTrackMatch(
   for (const [idx, predicted] of predictedBoxes.entries()) {
     if (matchedPrev.has(idx)) continue;
     const score = boxIou(predicted, target);
-    if (score >= bestIou) {
-      bestIou = score;
-      bestIdx = idx;
+    if (score < bestIou) {
+      continue;
     }
+
+    bestIou = score;
+    bestIdx = idx;
   }
   return bestIdx;
 }
@@ -166,16 +168,13 @@ export function buildLoopCacheKey(
   video: HTMLVideoElement,
   frameSrc: string,
 ): string | undefined {
-  if (
-    !frameSrc ||
+  return !frameSrc ||
     !video.loop ||
     !Number.isFinite(video.duration) ||
     video.duration <= 0 ||
     video.duration > MAX_LOOP_DURATION_S
-  ) {
-    return undefined;
-  }
-  return `${frameSrc}@${String(Math.floor(video.currentTime * 4))}`;
+    ? undefined
+    : `${frameSrc}@${String(Math.floor(video.currentTime * 4))}`;
 }
 
 export function isUniformBlackSignature(sig: Uint8Array): boolean {
@@ -338,8 +337,10 @@ export function isPriorityOverVideo(
   if (isAudible !== otherAudible) return otherAudible;
   const areaDiff = other.cachedArea - state.cachedArea;
   const tolerance = Math.max(1, state.cachedArea) * 0.1;
-  if (areaDiff > tolerance) return true;
-  return Math.abs(areaDiff) <= tolerance && other.videoNumId < state.videoNumId;
+  return (
+    areaDiff > tolerance ||
+    (Math.abs(areaDiff) <= tolerance && other.videoNumId < state.videoNumId)
+  );
 }
 
 export function resolveEffectiveFps(
@@ -354,6 +355,18 @@ export function resolveEffectiveFps(
     }
   }
   return maxFps;
+}
+
+// Clear any active timer or requestVideoFrameCallback handle for a video element
+export function cancelScheduledVideoTick(
+  video: HTMLVideoElement,
+  timer: ReturnType<typeof setTimeout> | undefined,
+  rvfcHandle: number | undefined,
+): void {
+  if (timer !== undefined) clearTimeout(timer);
+  if (rvfcHandle === undefined) return;
+  const cancel = (video as Partial<HTMLVideoElement>).cancelVideoFrameCallback;
+  cancel?.call(video, rvfcHandle);
 }
 
 // Exit Picture-in-Picture when a blurred, non-revealed video enters PiP

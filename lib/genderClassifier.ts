@@ -23,8 +23,12 @@ let ortEnvConfigured = false;
 
 // Strip ignored powerPreference on Windows so Chrome does not log crbug.com/369219127 in offscreen.html
 function stripWindowsWebGpuPowerPreference(): void {
-  if (typeof navigator === "undefined" || !("gpu" in navigator)) return;
-  if (!navigator.userAgent.includes("Windows")) return;
+  if (
+    typeof navigator === "undefined" ||
+    !("gpu" in navigator) ||
+    !navigator.userAgent.includes("Windows")
+  )
+    return;
   const gpu = Reflect.get(navigator, "gpu") as
     | {
         requestAdapter?: (
@@ -159,8 +163,9 @@ export function computeSafeEyeRollAngle(
   const rightEye = keypoints?.[1];
   if (!leftEye || !rightEye) return 0;
   const dx = rightEye[0] - leftEye[0];
-  if (dx <= Math.max(2, boxWidth * 0.18)) return 0;
-  return Math.atan2(rightEye[1] - leftEye[1], dx);
+  return dx <= Math.max(2, boxWidth * 0.18)
+    ? 0
+    : Math.atan2(rightEye[1] - leftEye[1], dx);
 }
 
 interface FaceRenderInput {
@@ -259,9 +264,12 @@ function getBatchBuffer(bucket: number): Float32Array {
   return genderBatchBuffer.subarray(0, needed);
 }
 
-function resolveGenderBucket(count: number, useWebGpu: boolean): number {
-  if (!useWebGpu) return count;
-  return [1, 2, 4, 8, 16, 32].find((size) => size >= count) ?? count;
+// Pad WebGPU batch sizes to power-of-two buckets to minimize shader recompilations
+export function padWebGpuBucket(
+  count: number,
+  buckets: readonly number[],
+): number {
+  return buckets.find((size) => size >= count) ?? count;
 }
 
 // Classify a batch of face crops in one ONNX call using bucketed sizes on WebGPU
@@ -270,7 +278,9 @@ export async function classifyFaceBatchGenderAge(
 ): Promise<GenderPrediction[]> {
   if (items.length === 0) return [];
   const session = await getGenderSession();
-  const bucket = resolveGenderBucket(items.length, await hasWebGpu());
+  const bucket = (await hasWebGpu())
+    ? padWebGpuBucket(items.length, [1, 2, 4, 8, 16, 32])
+    : items.length;
   const batchChw = getBatchBuffer(bucket);
   const ctx = getCropSurface();
   const stride = 3 * GENDER_PLANE;
@@ -280,7 +290,7 @@ export async function classifyFaceBatchGenderAge(
       ctx,
       source: item.source,
       box: item.box,
-      ...(item.keypoints ? { keypoints: item.keypoints } : {}),
+      ...(item.keypoints && { keypoints: item.keypoints }),
       target: batchChw,
       baseOffset: idx * stride,
     });

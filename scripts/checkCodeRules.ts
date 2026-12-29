@@ -238,10 +238,10 @@ function checkCommentLine(
   }
   const opensBlock = /[{([,:]$/.test(previous);
   if (
-    line.trim().startsWith("//") &&
-    lineNumber > 1 &&
+    !opensBlock &&
     previous !== "" &&
-    !opensBlock
+    lineNumber > 1 &&
+    line.trimStart().startsWith("//")
   ) {
     issues.push(
       `${file}:${String(lineNumber)}: comment needs a blank line before it`,
@@ -260,7 +260,7 @@ function hasEmptyCatch(lines: string[]): boolean {
     let body = line.slice(bracePos + 1).trim();
     for (
       let cursor = index + 1;
-      cursor < lines.length && body === "";
+      body === "" && cursor < lines.length;
       cursor += 1
     ) {
       body = (lines.at(cursor) ?? "").trim();
@@ -352,6 +352,17 @@ function checkRustLine(
   return issues;
 }
 
+function hasCommentInRange(
+  comments: ReadonlySet<number>,
+  start: number,
+  end: number,
+): boolean {
+  for (let line = start; line <= end; line++) {
+    if (comments.has(line)) return true;
+  }
+  return false;
+}
+
 function checkBlockCoverage(
   file: string,
   lineCount: number,
@@ -363,14 +374,7 @@ function checkBlockCoverage(
   for (let start = 2; start <= lineCount; start += COMMENT_BLOCK) {
     const end = Math.min(start + COMMENT_BLOCK - 1, lineCount);
     if (end - start + 1 < COMMENT_BLOCK) continue;
-    let found = false;
-    for (let line = start; line <= end; line++) {
-      if (comments.has(line)) {
-        found = true;
-        break;
-      }
-    }
-    if (!found) {
+    if (!hasCommentInRange(comments, start, end)) {
       issues.push(
         `${file}:${String(start)}-${String(end)}: no comment in this block`,
       );
@@ -401,8 +405,8 @@ function lineRuleIssues(context: LineContext, lineNumber: number): string[] {
 // Standalone and trailing comments both satisfy comment density requirements
 function hasComment(line: string): boolean {
   return (
-    line.trim().startsWith("//") ||
-    line.trim().startsWith("{/*") ||
+    line.trimStart().startsWith("//") ||
+    line.trimStart().startsWith("{/*") ||
     /\s\/\//.test(line)
   );
 }
@@ -460,7 +464,7 @@ function checkLineFormatting(file: string, lines: string[]): string[] {
     const next = lines.at(index + 1)?.trim() ?? "";
     const rustDocRun =
       file.endsWith(".rs") && curr.startsWith("///") && next.startsWith("///");
-    if (curr.startsWith("//") && next.startsWith("//") && !rustDocRun) {
+    if (!rustDocRun && curr.startsWith("//") && next.startsWith("//")) {
       issues.push(`${file}:${String(index + 1)}: consecutive comment lines`);
     }
   }
@@ -527,11 +531,11 @@ function isShellFile(file: string, ext: string): boolean {
 function classifyFile(file: string): FileKind {
   if (isIgnoredPath(file)) return "ignored";
   const ext = path.extname(file).toLowerCase();
-  const base = path.basename(file);
   if (BANNED_EXTENSIONS.has(ext)) return "banned";
   if (BINARY_EXTENSIONS.has(ext)) return "binary";
   if (SOURCE_EXTENSIONS.has(ext)) return "source";
   if (isShellFile(file, ext)) return "shell";
+  const base = path.basename(file);
   const isText =
     JSON_EXTENSIONS.has(ext) ||
     TEXT_EXTENSIONS.has(ext) ||
@@ -593,7 +597,7 @@ function checkHtmlHeader(file: string, lines: string[]): string[] {
 function checkCssRules(file: string, lines: string[]): string[] {
   const comments = new Set<number>();
   for (const [index, line] of lines.entries()) {
-    if (line.trim().startsWith("/*")) comments.add(index + 1);
+    if (line.trimStart().startsWith("/*")) comments.add(index + 1);
   }
   return [
     ...checkLineCommentHeader(file, lines, "/*", "CSS"),
@@ -677,7 +681,7 @@ function checkShellCommands(file: string, lines: string[]): string[] {
   for (const [index, line] of lines.entries()) {
     if (
       /\b(?:npm|npx|yarn|pnpm)\b/.test(line) &&
-      !line.trim().startsWith("#")
+      !line.trimStart().startsWith("#")
     ) {
       issues.push(
         `${file}:${String(index + 1)}: use Bun instead of Node package managers`,
@@ -744,33 +748,43 @@ const entries = await Promise.all(
 );
 
 // Every tracked file must belong to a known category or be centrally ignored
-const issues = entries.flatMap(([file, kind, text]) => {
-  if (kind === "ignored") return [];
+const issues: string[] = [];
+for (const [file, kind, text] of entries) {
+  if (kind === "ignored") continue;
   if (kind === "unknown") {
-    return [
+    issues.push(
       `${file}: uncategorized tracked file; add its rule in checkCodeRules.ts`,
-    ];
+    );
+    continue;
   }
   if (kind === "banned") {
-    return [
+    issues.push(
       `${file}: banned ${path.extname(file)} extension; use .ts, .tsx, or .rs`,
-    ];
+    );
+    continue;
   }
   if (kind === "binary") {
-    return Bun.file(path.join(ROOT, file)).size === 0
-      ? [`${file}: empty binary asset`]
-      : [];
+    if (Bun.file(path.join(ROOT, file)).size === 0) {
+      issues.push(`${file}: empty binary asset`);
+    }
+    continue;
   }
-  if (kind === "shell") return shellIssues(file, text, shell);
-  if (kind === "text") return commonTextIssues(file, text);
-  return [
+  if (kind === "shell") {
+    issues.push(...shellIssues(file, text, shell));
+    continue;
+  }
+  if (kind === "text") {
+    issues.push(...commonTextIssues(file, text));
+    continue;
+  }
+  issues.push(
     ...structuralIssues(file, text),
     ...(file.endsWith(".rs")
       ? rustBlockCommentIssues(file, text)
       : commentIssues(file, text)),
     ...ruleIssues(file, text),
-  ];
-});
+  );
+}
 
 if (issues.length > 0) {
   console.error(`check:rules found ${String(issues.length)} issue(s):`);

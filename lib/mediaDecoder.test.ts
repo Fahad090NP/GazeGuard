@@ -1,13 +1,14 @@
 // Unit tests for adaptive anonymous CDN fetch caching and offline-failure safety.
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 
 import { fetchMediaBlob, resetAnonOriginsForTest } from "./mediaDecoder.ts";
 
-const originalFetch = globalThis.fetch;
+let fetchSpy: ReturnType<typeof spyOn<typeof globalThis, "fetch">> | undefined;
 
 afterEach(() => {
-  globalThis.fetch = originalFetch;
+  fetchSpy?.mockRestore();
+  fetchSpy = undefined;
   resetAnonOriginsForTest();
 });
 
@@ -17,17 +18,16 @@ describe("fetchMediaBlob", () => {
     const calls: string[] = [];
     let offlinePhase = false;
 
-    globalThis.fetch = ((
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
       _input: string | URL | Request,
       init?: RequestInit,
     ) => {
       const creds = init?.credentials ?? "same-origin";
       calls.push(creds);
-      if (offlinePhase || creds === "include") {
-        return Promise.reject(new TypeError("Failed to fetch"));
-      }
-      return Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
-    }) as typeof fetch;
+      return offlinePhase || creds === "include"
+        ? Promise.reject(new TypeError("Failed to fetch"))
+        : Promise.resolve(new Response(new Uint8Array([1, 2, 3])));
+    }) as typeof fetch);
 
     await fetchMediaBlob("https://cdn.example.com/a.jpg");
     await fetchMediaBlob("https://cdn.example.com/b.jpg");

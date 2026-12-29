@@ -108,7 +108,7 @@ export function getEngineStatus(): EngineStatus {
     status: engineState,
     backend: engineBackend,
     cacheSize: predictionCache.size,
-    ...(engineError ? { error: engineError } : {}),
+    ...(engineError && { error: engineError }),
   };
 }
 
@@ -466,7 +466,7 @@ async function runPersonInference(
 
   const runYolo = await shouldRunYoloStage({
     isVideo,
-    ...(request.videoId ? { videoId: request.videoId } : {}),
+    ...(request.videoId && { videoId: request.videoId }),
     nsfw,
     faceCount: summaries.length,
     settings,
@@ -491,7 +491,7 @@ function resolveScheduleOptions(
   if (request.mediaKind === "video" || request.priority === "video") {
     return {
       priority: PRIORITY_VIDEO,
-      ...(request.videoId ? { coalesceKey: request.videoId } : {}),
+      ...(request.videoId && { coalesceKey: request.videoId }),
       onDropped,
     };
   }

@@ -33,10 +33,10 @@ function decodeBase64(source: string): Uint8Array<ArrayBuffer> {
 }
 
 function isRetryableAuthError(error: unknown): boolean {
-  if (error instanceof DOMException && error.name === "TimeoutError") {
-    return false;
-  }
-  return error instanceof TypeError;
+  return (
+    !(error instanceof DOMException && error.name === "TimeoutError") &&
+    error instanceof TypeError
+  );
 }
 
 function rememberAnonOrigin(origin: string | undefined): void {
@@ -123,7 +123,7 @@ export async function decodeMediaBitmap(
     const commaIdx = sourceUrl.indexOf(",");
     if (commaIdx !== -1 && sourceUrl.slice(0, commaIdx).includes(";base64")) {
       const header = sourceUrl.slice(5, commaIdx);
-      const rawMime = header.split(";")[0];
+      const rawMime = header.split(";", 1)[0];
       const mimeType = rawMime && rawMime.length > 0 ? rawMime : "image/jpeg";
       const bytes = decodeBase64(sourceUrl.slice(commaIdx + 1));
       return decodeCappedBitmap(new Blob([bytes], { type: mimeType }));

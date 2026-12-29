@@ -345,10 +345,9 @@ export async function warmAndDecodeUnique(
   startedAt: number,
 ): Promise<DecodedUniqueItem[]> {
   const [warmupOutcome, decoded] = await Promise.all([
-    warmUpInferenceEngine().then(
-      () => ({ ok: true as const }),
-      (error: unknown) => ({ ok: false as const, error }),
-    ),
+    warmUpInferenceEngine()
+      .then(() => ({ ok: true as const }))
+      .catch((error: unknown) => ({ ok: false as const, error })),
     Promise.allSettled(uniqueToRun.map(({ item }) => decodeMediaBitmap(item))),
   ]);
   if (!warmupOutcome.ok) {

@@ -44,11 +44,11 @@ export function captureImageDataUrl(
   try {
     const { canvas, ctx } = getCaptureSurface();
     const dims = scaledDimensions(naturalWidth, naturalHeight);
-    if (canvas.width !== dims.width || canvas.height !== dims.height) {
+    if (canvas.width === dims.width && canvas.height === dims.height) {
+      ctx.clearRect(0, 0, dims.width, dims.height);
+    } else {
       canvas.width = dims.width;
       canvas.height = dims.height;
-    } else {
-      ctx.clearRect(0, 0, dims.width, dims.height);
     }
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
     return canvas.toDataURL("image/jpeg", 0.78);
@@ -105,8 +105,9 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 async function blobToJpegDataUrl(blob: Blob): Promise<string | undefined> {
   const buffer = await blob.arrayBuffer();
-  if (buffer.byteLength === 0) return undefined;
-  return `data:image/jpeg;base64,${bytesToBase64(new Uint8Array(buffer))}`;
+  return buffer.byteLength === 0
+    ? undefined
+    : `data:image/jpeg;base64,${bytesToBase64(new Uint8Array(buffer))}`;
 }
 
 function getReusableOffscreen(
@@ -136,9 +137,9 @@ export function drawVideoFrameToOffscreen(
   canvas: HTMLCanvasElement,
 ): OffscreenCanvas | undefined {
   if (
+    typeof OffscreenCanvas === "undefined" ||
     video.videoWidth <= 0 ||
-    video.videoHeight <= 0 ||
-    typeof OffscreenCanvas === "undefined"
+    video.videoHeight <= 0
   ) {
     return undefined;
   }
@@ -178,8 +179,9 @@ export async function captureVideoFrameAsync(
   ctx: CanvasRenderingContext2D,
 ): Promise<string | undefined> {
   const offscreen = drawVideoFrameToOffscreen(video, canvas);
-  if (!offscreen) return captureVideoFrameDataUrl(video, canvas, ctx);
-  return encodeOffscreenFrame(offscreen, canvas);
+  return offscreen
+    ? encodeOffscreenFrame(offscreen, canvas)
+    : captureVideoFrameDataUrl(video, canvas, ctx);
 }
 
 // Compute a 16x16 luma fingerprint from a video or already-drawn OffscreenCanvas
@@ -282,6 +284,5 @@ export function buildMediaKey(src: string, element: Element): string {
     const hashIdx = src.indexOf("#");
     return hashIdx === -1 ? src : src.slice(0, hashIdx);
   }
-  if (src) return src;
-  return `${element.tagName.toLowerCase()}:inline`;
+  return src || `${element.tagName.toLowerCase()}:inline`;
 }
