@@ -131,6 +131,7 @@ export function warmUpInferenceEngine(): Promise<void> {
       getGenderSession(),
       getNsfwSession(),
     ]);
+    engineBackend = (await hasWebGpu()) ? "webgpu" : "wasm";
     engineState = "ready";
 
     // Lazy-warm Stage-2 models in the background after core models are ready

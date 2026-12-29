@@ -88,7 +88,11 @@ let ortCreateQueue: Promise<unknown> = Promise.resolve();
 let ortRunQueue: Promise<unknown> = Promise.resolve();
 let webGpuAvailablePromise: Promise<boolean> | undefined;
 
-// Probe WebGPU adapter once so GPU-capable browsers bypass CPU WASM bottlenecks
+interface WebGpuAdapterLike {
+  features?: { has: (feature: string) => boolean };
+}
+
+// Require WebGPU shader-f16 support because all bundled ONNX models use FP16 weights
 export function hasWebGpu(): Promise<boolean> {
   webGpuAvailablePromise ??= (async () => {
     stripWindowsWebGpuPowerPreference();
@@ -96,10 +100,11 @@ export function hasWebGpu(): Promise<boolean> {
     try {
       const gpu = (
         navigator as unknown as {
-          gpu: { requestAdapter: () => Promise<unknown> };
+          gpu: { requestAdapter: () => Promise<WebGpuAdapterLike | undefined> };
         }
       ).gpu;
-      return Boolean(await gpu.requestAdapter());
+      const adapter = await gpu.requestAdapter();
+      return Boolean(adapter?.features?.has("shader-f16"));
     } catch {
       return false;
     }
@@ -107,7 +112,18 @@ export function hasWebGpu(): Promise<boolean> {
   return webGpuAvailablePromise;
 }
 
-// Create an ONNX Runtime session using WebGPU when available, serialized to avoid init races
+function createWithProviders(
+  modelUrl: string,
+  executionProviders: readonly string[],
+): Promise<ort.InferenceSession> {
+  return ort.InferenceSession.create(modelUrl, {
+    executionProviders,
+    graphOptimizationLevel: "all",
+    logSeverityLevel: 3,
+  });
+}
+
+// Create an ONNX session on WebGPU (when f16-capable), falling back cleanly to WASM on any GPU failure
 export function createOrtSession(
   modelPath: string,
 ): Promise<ort.InferenceSession> {
@@ -117,11 +133,14 @@ export function createOrtSession(
     const modelUrl = browser.runtime.getURL(
       modelPath as Parameters<typeof browser.runtime.getURL>[0],
     );
-    return ort.InferenceSession.create(modelUrl, {
-      executionProviders: useWebGpu ? ["webgpu", "wasm"] : ["wasm"],
-      graphOptimizationLevel: "all",
-      logSeverityLevel: 3,
-    });
+    if (!useWebGpu) return createWithProviders(modelUrl, ["wasm"]);
+    try {
+      return await createWithProviders(modelUrl, ["webgpu", "wasm"]);
+    } catch (error: unknown) {
+      console.warn("ort: WebGPU session failed, falling back to WASM", error);
+      webGpuAvailablePromise = Promise.resolve(false);
+      return createWithProviders(modelUrl, ["wasm"]);
+    }
   });
   ortCreateQueue = task.catch((error: unknown) => {
     console.warn("ort: session creation failed", error);
