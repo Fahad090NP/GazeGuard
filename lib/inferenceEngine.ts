@@ -1,5 +1,6 @@
 // Local WebGPU/WASM ORT engine powered by MIT YOLOv9-Wholebody34-T + MobileNetV4 NSFW.
 
+// Centralized imports for ORT classifiers, Wholebody34 detection, scheduling, and caching
 import { evaluateFaces, evaluatePrediction } from "./classifier.ts";
 import { INFERENCE_TIMEOUT_MS, ZERO_NSFW } from "./constants.ts";
 import { hasWebGpu } from "./genderClassifier.ts";
@@ -20,6 +21,7 @@ import {
   detectPersonsYolo,
   getPersonDetectorSession,
   personsToFaceSummaries,
+  YOLO_DECODE_FLOOR,
 } from "./personDetector.ts";
 import {
   buildFlightKey,
@@ -29,6 +31,7 @@ import {
   isCachedPredictionSufficient,
   lookupPersistentDHashDetailed,
   lookupPersistentPrediction,
+  lookupVideoDHash,
   predictionCache,
   STAGE_FACES,
   STAGE_HEAD_FEMALE,
@@ -38,6 +41,7 @@ import {
   STAGE_REGION_BOXES,
   STAGE_YOLO,
   storePrediction,
+  storeVideoDHash,
 } from "./predictionStore.ts";
 import type {
   AnalyzeMediaRequest,
@@ -68,6 +72,9 @@ export const WHOLEBODY_STAGE_MASK =
   STAGE_REGION_BOXES;
 
 export const inFlightRequests = new Map<string, Promise<CachedPrediction>>();
+const VIDEO_NSFW_REGION_INTERVAL = 4;
+const MAX_VIDEO_NSFW_COUNTERS = 64;
+const videoNsfwCounters = new Map<string, number>();
 
 let warmupPromise: Promise<void> | undefined;
 let engineState: "loading" | "ready" | "error" = "loading";
@@ -141,29 +148,51 @@ export async function withInferenceTimeout<T>(
   }
 }
 
-// Detect people and gender in a single pass, short-circuiting NSFW on confirmed full-blur hits
-async function runPersonInference(
+function shouldRunRegionVideoNsfw(
+  videoId: string,
+  hasPersonMatch: boolean,
+): boolean {
+  if (!hasPersonMatch) return true;
+  if (
+    !videoNsfwCounters.has(videoId) &&
+    videoNsfwCounters.size >= MAX_VIDEO_NSFW_COUNTERS
+  ) {
+    const oldest = videoNsfwCounters.keys().next().value;
+    if (oldest !== undefined) videoNsfwCounters.delete(oldest);
+  }
+  const count = (videoNsfwCounters.get(videoId) ?? 0) + 1;
+  videoNsfwCounters.set(videoId, count);
+  return count === 1 || count % VIDEO_NSFW_REGION_INTERVAL === 0;
+}
+
+// Detect people and gender at constant 0.18 floor so cached raw boxes never poison higher strictness
+export async function runSinglePersonInference(
   bitmap: ImageBitmap,
   settings: GazeGuardSettings,
+  isVideo = false,
+  videoId = "default",
 ): Promise<CachedPrediction> {
   const persons = await detectPersonsYolo(
     bitmap,
-    0.03,
+    0.015,
     undefined,
-    resolveYoloThreshold(settings.strictness),
+    YOLO_DECODE_FLOOR,
   );
   const summaries = personsToFaceSummaries(persons);
   let stagesRun = WHOLEBODY_STAGE_MASK;
+  const matchedPerson = evaluateFaces(summaries, settings).matched;
 
-  if (
-    settings.blurMode === "full" &&
-    evaluateFaces(summaries, settings).matched
-  ) {
+  if (matchedPerson && settings.blurMode === "full") {
     return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
   }
 
-  const nsfw = settings.blurNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
-  if (settings.blurNsfw) stagesRun |= STAGE_NSFW;
+  const runNsfw =
+    settings.blurNsfw &&
+    (!isVideo ||
+      settings.blurMode !== "region" ||
+      shouldRunRegionVideoNsfw(videoId, matchedPerson));
+  const nsfw = runNsfw ? await classifyNsfwOnnx(bitmap, isVideo) : ZERO_NSFW;
+  if (runNsfw) stagesRun |= STAGE_NSFW;
   return { raw: { nsfw, faces: summaries }, stagesRun };
 }
 
@@ -184,6 +213,24 @@ function resolveScheduleOptions(
   };
 }
 
+async function tryInferenceDHashHit(
+  request: AnalyzeMediaRequest,
+  dHash: string | undefined,
+  settings: GazeGuardSettings,
+  cacheable: boolean,
+): Promise<CachedPrediction | undefined> {
+  if (!dHash) return undefined;
+  if (!cacheable) return lookupVideoDHash(dHash, settings);
+  const hashHit = await lookupPersistentDHashDetailed(dHash, settings);
+  if (!(
+    hashHit && evaluatePrediction(hashHit.entry.raw, settings).shouldBlur
+  )) {
+    return undefined;
+  }
+  if (hashHit.exact) storePrediction(request.key, hashHit.entry, dHash);
+  return hashHit.entry;
+}
+
 // Run NSFW-only or single-pass Wholebody34 inference using dHash lookup and priority scheduling
 async function runInference(
   request: AnalyzeMediaRequest,
@@ -198,29 +245,30 @@ async function runInference(
     if (bitmapOutcome.status === "fulfilled") bitmapOutcome.value.close();
     throw warmupOutcome.reason;
   }
-  if (bitmapOutcome.status === "rejected") {
-    throw bitmapOutcome.reason;
-  }
+  if (bitmapOutcome.status === "rejected") throw bitmapOutcome.reason;
   const bitmap = bitmapOutcome.value;
+  if (isCancelled()) {
+    bitmap.close();
+    throw new Error("Inference cancelled after timeout");
+  }
   const cacheable = request.mediaKind !== "video";
-  const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
-
-  // Only persist exact dHash hits; near matches return transiently to avoid transitive drift
-  if (dHash) {
-    const hashHit = await lookupPersistentDHashDetailed(dHash, settings);
-    if (hashHit && evaluatePrediction(hashHit.entry.raw, settings).shouldBlur) {
-      bitmap.close();
-      if (hashHit.exact) {
-        storePrediction(request.key, hashHit.entry, dHash);
-      }
-      return hashHit.entry;
-    }
+  const dHash = computeBitmapDHash(bitmap);
+  const dHashHit = await tryInferenceDHashHit(
+    request,
+    dHash,
+    settings,
+    cacheable,
+  );
+  if (dHashHit) {
+    bitmap.close();
+    return dHashHit;
   }
 
   const options = resolveScheduleOptions(request, () => {
     bitmap.close();
   });
 
+  // Close bitmap on timeout or store ephemeral RAM dHash for video vs persistent L2 for images
   return scheduleInference(async () => {
     try {
       if (isCancelled()) {
@@ -228,17 +276,26 @@ async function runInference(
       }
       const needsPeople = settings.blurFemaleFaces || settings.blurMaleFaces;
       const result = needsPeople
-        ? await runPersonInference(bitmap, settings)
+        ? await runSinglePersonInference(
+            bitmap,
+            settings,
+            !cacheable,
+            request.videoId,
+          )
         : {
             raw: {
               nsfw: settings.blurNsfw
-                ? await classifyNsfwOnnx(bitmap)
+                ? await classifyNsfwOnnx(bitmap, !cacheable)
                 : ZERO_NSFW,
               faces: [],
             },
             stagesRun: settings.blurNsfw ? STAGE_NSFW : 0,
           };
-      if (cacheable) storePrediction(request.key, result, dHash);
+      if (cacheable) {
+        storePrediction(request.key, result, dHash);
+      } else if (dHash) {
+        storeVideoDHash(dHash, result);
+      }
       return result;
     } finally {
       bitmap.close();
@@ -336,7 +393,9 @@ export async function analyzeMediaPayload(
   } catch (error) {
     // Return a safe fallback response on decode, timeout, superseded frame, or network errors
     const message = error instanceof Error ? error.message : String(error);
-    console.warn("GazeGuard inference error:", message);
+    if (!message.includes("Superseded by newer video frame")) {
+      console.warn("GazeGuard inference error:", message);
+    }
     return makeErrorResponse(message, startedAt);
   }
 }

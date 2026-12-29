@@ -19,6 +19,22 @@ const pendingQueue: ScheduledTask<unknown>[] = [];
 let running = false;
 let consecutiveVideoRuns = 0;
 const MAX_CONSECUTIVE_VIDEO_RUNS = 2;
+let pumpChannel: MessageChannel | undefined;
+
+function scheduleNextPump(): void {
+  if (typeof MessageChannel === "undefined") {
+    setTimeout(pumpScheduler, 0);
+    return;
+  }
+  if (!pumpChannel) {
+    pumpChannel = new MessageChannel();
+    pumpChannel.port1.addEventListener("message", () => {
+      pumpScheduler();
+    });
+    pumpChannel.port1.start();
+  }
+  pumpChannel.port2.postMessage(undefined);
+}
 
 // Evict an older queued task sharing the same coalesceKey so live video always runs newest frame
 function dropStaleCoalesced(coalesceKey: string): void {
@@ -90,8 +106,8 @@ function pumpScheduler(): void {
     .finally(() => {
       running = false;
 
-      // Yield briefly between tasks so popup messages and IPC stay responsive
-      setTimeout(pumpScheduler, 0);
+      // Yield via MessageChannel so popup IPC stays responsive without 4ms timer clamping
+      scheduleNextPump();
     });
 }
 

@@ -9,9 +9,24 @@ let ortCreateQueue: Promise<unknown> = Promise.resolve();
 let ortRunQueue: Promise<unknown> = Promise.resolve();
 export type WebGpuMode = "f16" | "fp32" | "none";
 let webGpuModePromise: Promise<WebGpuMode> | undefined;
+const sessionResetCallbacks = new Set<() => void>();
 
 interface WebGpuAdapterLike {
   features?: { has: (feature: string) => boolean };
+  isFallbackAdapter?: boolean;
+  info?: { isFallbackAdapter?: boolean };
+}
+
+// Register session caches to invalidate on WebGPU device loss or OOM recovery
+export function registerOrtSessionReset(callback: () => void): void {
+  sessionResetCallbacks.add(callback);
+}
+
+function resetAllOrtSessions(): void {
+  webGpuModePromise = Promise.resolve("none");
+  for (const reset of sessionResetCallbacks) {
+    reset();
+  }
 }
 
 // Strip ignored powerPreference on Windows so Chrome does not log crbug.com/369219127 in offscreen.html
@@ -65,7 +80,11 @@ export function ensureOrtWasmEnv(): void {
   ort.env.logLevel = "error";
 }
 
-// Detect native f16 WebGPU, fp32 WebGPU (via in-memory upcast), or CPU WASM fallback
+function isSoftwareAdapter(adapter: WebGpuAdapterLike): boolean {
+  return Boolean(adapter.isFallbackAdapter ?? adapter.info?.isFallbackAdapter);
+}
+
+// Detect native f16 WebGPU, fp32 WebGPU (excluding software adapters), or CPU WASM fallback
 export function getWebGpuMode(): Promise<WebGpuMode> {
   webGpuModePromise ??= (async (): Promise<WebGpuMode> => {
     stripWindowsWebGpuPowerPreference();
@@ -77,7 +96,7 @@ export function getWebGpuMode(): Promise<WebGpuMode> {
         }
       ).gpu;
       const adapter = await gpu.requestAdapter();
-      if (!adapter) return "none";
+      if (!adapter || isSoftwareAdapter(adapter)) return "none";
       return adapter.features?.has("shader-f16") ? "f16" : "fp32";
     } catch {
       return "none";
@@ -111,7 +130,7 @@ async function loadFp32ModelBytes(modelUrl: string): Promise<Uint8Array> {
   return upcastOnnxFp16ToFp32(new Uint8Array(await response.arrayBuffer()));
 }
 
-// Create an ONNX session on WebGPU (upcasting FP16 models on non-f16 GPUs) or WASM fallback
+// Create an ONNX session on strict WebGPU (no silent fallback) or WASM fallback on GPU error
 export function createOrtSession(
   modelPath: string,
 ): Promise<ort.InferenceSession> {
@@ -130,13 +149,13 @@ export function createOrtSession(
         ? await loadFp32ModelBytes(modelUrl)
         : modelUrl;
     try {
-      return await createWithProviders(source, ["webgpu", "wasm"]);
+      return await createWithProviders(source, ["webgpu"]);
     } catch (error: unknown) {
       console.warn(
         `ort: WebGPU (${mode}) session failed, falling back to WASM`,
         error,
       );
-      webGpuModePromise = Promise.resolve("none");
+      resetAllOrtSessions();
       return createWithProviders(source, ["wasm"]);
     }
   });
@@ -147,20 +166,60 @@ export function createOrtSession(
   return task;
 }
 
-function yieldToExtensionUi(): Promise<void> {
+const macrotaskQueue: (() => void)[] = [];
+let yieldChannel: MessageChannel | undefined;
+
+function getYieldChannel(): MessageChannel | undefined {
+  if (typeof MessageChannel === "undefined") return undefined;
+  if (!yieldChannel) {
+    yieldChannel = new MessageChannel();
+    yieldChannel.port1.addEventListener("message", () => {
+      const next = macrotaskQueue.shift();
+      next?.();
+    });
+    yieldChannel.port1.start();
+  }
+  return yieldChannel;
+}
+
+// Schedule a 0ms macrotask via MessageChannel to avoid Chromium's 4ms nested setTimeout clamp
+export function scheduleMacrotask(callback: () => void): void {
+  const channel = getYieldChannel();
+  if (!channel) {
+    setTimeout(callback, 0);
+    return;
+  }
+  macrotaskQueue.push(callback);
+  channel.port2.postMessage(undefined);
+}
+
+export function yieldToExtensionUi(): Promise<void> {
   return new Promise((resolve) => {
-    setTimeout(resolve, 0);
+    scheduleMacrotask(resolve);
   });
 }
 
-// Serialize all ORT session.run calls and yield on CPU WASM so the popup opens immediately
+function isWebGpuRuntimeError(error: unknown): boolean {
+  const text = error instanceof Error ? error.message : String(error);
+  return /webgpu|device.*lost|out of memory|oom|gpu/i.test(text);
+}
+
+// Serialize ORT session.run calls, yield for popup responsiveness, and recover from GPU loss
 export function runOrtSession(
   session: ort.InferenceSession,
   feeds: Record<string, ort.Tensor>,
 ): Promise<ort.InferenceSession.OnnxValueMapType> {
   const task = ortRunQueue.then(async () => {
-    if ((await getWebGpuMode()) === "none") await yieldToExtensionUi();
-    return session.run(feeds);
+    await yieldToExtensionUi();
+    try {
+      return await session.run(feeds);
+    } catch (error: unknown) {
+      if ((await getWebGpuMode()) !== "none" && isWebGpuRuntimeError(error)) {
+        console.warn("ort: WebGPU runtime failure, resetting to WASM", error);
+        resetAllOrtSessions();
+      }
+      throw error;
+    }
   });
   ortRunQueue = task.catch((error: unknown) => {
     console.warn("ort: session run failed", error);

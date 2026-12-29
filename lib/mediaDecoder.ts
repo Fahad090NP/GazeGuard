@@ -87,7 +87,7 @@ export async function fetchMediaBlob(url: string): Promise<Blob> {
   return anon.blob();
 }
 
-const MAX_DECODED_DIMENSION = 1280;
+const MAX_DECODED_DIMENSION = 768;
 
 // Cap huge 4K/8K bitmaps at 1280px directly from the decoded bitmap (avoids double blob decode)
 async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {

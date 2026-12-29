@@ -21,12 +21,16 @@ export interface CachedPrediction {
 
 const IDB_NAME = "gazeguard-cache-v2";
 const IDB_STORE = "predictions";
-const MODEL_VERSION = "mv4-v2";
+const IDB_VERSION = 2;
+const MODEL_VERSION = "wb34-mv4-v3";
 const IDB_MAX_ENTRIES = 10_000;
 const IDB_HYDRATE_LIMIT = 1500;
 const IDB_TTL_MS = 10 * 24 * 60 * 60 * 1000;
 const IDB_FLUSH_DELAY_MS = 500;
+const IDB_PRUNE_INTERVAL = 50;
+const IDB_MAX_OPEN_FAILURES = 3;
 const DHASH_CACHE_LIMIT = 1000;
+const VIDEO_DHASH_CACHE_LIMIT = 128;
 const DHASH_KEY_PREFIX = "dhash:";
 
 interface StoredPredictionRecord {
@@ -44,6 +48,9 @@ export const predictionCache = new LruCache<string, CachedPrediction>(
 export const dHashCache = new LruCache<string, CachedPrediction>(
   DHASH_CACHE_LIMIT,
 );
+const videoDHashCache = new LruCache<string, CachedPrediction>(
+  VIDEO_DHASH_CACHE_LIMIT,
+);
 
 const pendingIdbWrites = new Map<string, StoredPredictionRecord>();
 let dbPromise: Promise<IDBDatabase | undefined> | undefined;
@@ -51,6 +58,9 @@ let openedDb: IDBDatabase | undefined;
 let flushTimer: ReturnType<typeof setTimeout> | undefined;
 let dHashCanvas: HTMLCanvasElement | undefined;
 let dHashCtx: CanvasRenderingContext2D | undefined;
+let writesSincePrune = 0;
+let idbOpenFailures = 0;
+let idbDisabled = false;
 
 function computeHeadStageMask(settings: GazeGuardSettings): number {
   if (settings.blurFemaleFaces && !settings.blurMaleFaces) {
@@ -84,22 +94,12 @@ export function buildFlightKey(
   return `${key}:${String(computeRequiredStages(settings))}`;
 }
 
-// Reuse a cached prediction when required stages ran, drawings skipped YOLO, or full blur already fired
+// Reuse a cached prediction when required stages ran or full blur already fired
 export function isCachedPredictionSufficient(
   entry: CachedPrediction,
   settings: GazeGuardSettings,
 ): boolean {
-  let needed = computeRequiredStages(settings);
-  const flatDrawingSatisfiesYolo =
-    settings.blurMode === "full" &&
-    settings.strictness < 0.75 &&
-    entry.raw.faces.length === 0 &&
-    entry.raw.nsfw.drawing >= 0.72 &&
-    (entry.stagesRun & (STAGE_FACES | STAGE_NSFW)) ===
-      (STAGE_FACES | STAGE_NSFW);
-  if (flatDrawingSatisfiesYolo) {
-    needed &= ~STAGE_YOLO;
-  }
+  const needed = computeRequiredStages(settings);
   if ((entry.stagesRun & needed) === needed) return true;
   if (settings.blurMode !== "full") return false;
   return evaluatePrediction(entry.raw, settings).shouldBlur;
@@ -270,37 +270,52 @@ function bindDbLifecycle(db: IDBDatabase): void {
   });
 }
 
-// Open extension-origin IndexedDB lazily; returns undefined cleanly outside browser runtimes
+function recordIdbOpenFailure(): void {
+  idbOpenFailures += 1;
+  if (idbOpenFailures >= IDB_MAX_OPEN_FAILURES) {
+    idbDisabled = true;
+    pendingIdbWrites.clear();
+  }
+  dbPromise = undefined;
+}
+
+// Open extension-origin IndexedDB lazily; clear stale v1 records on schema upgrade to v2
 async function openPredictionDb(): Promise<IDBDatabase | undefined> {
-  if (typeof indexedDB === "undefined") return undefined;
+  if (idbDisabled || typeof indexedDB === "undefined") return undefined;
   if (dbPromise) return dbPromise;
 
   const { promise, resolve } = Promise.withResolvers<{ db?: IDBDatabase }>();
   dbPromise = promise.then((entry) => entry.db);
   try {
-    const req = indexedDB.open(IDB_NAME, 1);
-    req.addEventListener("upgradeneeded", () => {
+    const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+    req.addEventListener("upgradeneeded", (event) => {
       const db = req.result;
-      if (db.objectStoreNames.contains(IDB_STORE)) return;
-      const store = db.createObjectStore(IDB_STORE, { keyPath: "key" });
-      store.createIndex("touchedAt", "touchedAt");
+      if (!db.objectStoreNames.contains(IDB_STORE)) {
+        const store = db.createObjectStore(IDB_STORE, { keyPath: "key" });
+        store.createIndex("touchedAt", "touchedAt");
+        return;
+      }
+      if (event.oldVersion < IDB_VERSION && req.transaction) {
+        req.transaction.objectStore(IDB_STORE).clear();
+      }
     });
     req.addEventListener("success", () => {
+      idbOpenFailures = 0;
       bindDbLifecycle(req.result);
       resolve({ db: req.result });
     });
     req.addEventListener("error", () => {
-      dbPromise = undefined;
+      recordIdbOpenFailure();
       resolve({});
     });
     req.addEventListener("blocked", () => {
       console.warn("predictionStore: indexedDB open blocked by another tab");
-      dbPromise = undefined;
+      recordIdbOpenFailure();
       resolve({});
     });
   } catch (error: unknown) {
     console.warn("predictionStore: indexedDB open failed", error);
-    dbPromise = undefined;
+    recordIdbOpenFailure();
     resolve({});
   }
   return dbPromise;
@@ -344,6 +359,7 @@ function requeueFailedWrites(batch: readonly StoredPredictionRecord[]): void {
 
 let idbFlushQueue: Promise<void> = Promise.resolve();
 
+// Drain buffered records into IndexedDB and prune overflow periodically
 async function runSingleIdbFlush(): Promise<void> {
   if (pendingIdbWrites.size === 0) return;
   const batch = pendingIdbWrites.values().toArray();
@@ -351,7 +367,7 @@ async function runSingleIdbFlush(): Promise<void> {
 
   const db = openedDb ?? (await openPredictionDb());
   if (!db) {
-    requeueFailedWrites(batch);
+    if (!idbDisabled) requeueFailedWrites(batch);
     return;
   }
   const done = Promise.withResolvers<boolean>();
@@ -374,7 +390,11 @@ async function runSingleIdbFlush(): Promise<void> {
     for (const record of batch) {
       store.put(record);
     }
-    pruneOverflowIdb(store);
+    writesSincePrune += batch.length;
+    if (writesSincePrune >= IDB_PRUNE_INTERVAL) {
+      writesSincePrune = 0;
+      pruneOverflowIdb(store);
+    }
     await done.promise;
   } catch (error: unknown) {
     console.warn("predictionStore: indexedDB flush failed", error);
@@ -417,7 +437,24 @@ function queueIdbRecord(
   });
 }
 
-// Store a prediction into L1 memory, persistent L1.5 dHash cache, and buffered L2 IndexedDB
+function isProtectiveForDHash(entry: CachedPrediction): boolean {
+  const nsfwMass =
+    entry.raw.nsfw.porn + entry.raw.nsfw.hentai + entry.raw.nsfw.sexy;
+  return entry.raw.faces.length > 0 || nsfwMass >= 0.15;
+}
+
+function resolveProtectiveHash(
+  dHash: string | undefined,
+  merged: CachedPrediction,
+): CachedPrediction | undefined {
+  if (!dHash) return undefined;
+  const candidate = mergeCachedPrediction(dHashCache.get(dHash), merged);
+  if (!isProtectiveForDHash(candidate)) return undefined;
+  dHashCache.set(dHash, candidate);
+  return candidate;
+}
+
+// Store a prediction into L1 memory, protective L1.5 dHash cache, and buffered L2 IndexedDB
 export function storePrediction(
   key: string,
   entry: CachedPrediction,
@@ -425,20 +462,36 @@ export function storePrediction(
 ): void {
   const merged = mergeCachedPrediction(predictionCache.get(key), entry);
   predictionCache.set(key, merged);
-  const mergedHash = dHash
-    ? mergeCachedPrediction(dHashCache.get(dHash), merged)
-    : undefined;
-  if (dHash && mergedHash) dHashCache.set(dHash, mergedHash);
-
-  if (typeof indexedDB === "undefined" || key.startsWith("canvas:")) return;
+  if (
+    idbDisabled ||
+    typeof indexedDB === "undefined" ||
+    key.startsWith("canvas:")
+  ) {
+    resolveProtectiveHash(dHash, merged);
+    return;
+  }
+  const protectiveHash = resolveProtectiveHash(dHash, merged);
   const now = Date.now();
-  if (!key.startsWith("blob:")) {
-    queueIdbRecord(key, merged, now);
-  }
-  if (dHash && mergedHash) {
-    queueIdbRecord(`${DHASH_KEY_PREFIX}${dHash}`, mergedHash, now);
-  }
+  if (!key.startsWith("blob:")) queueIdbRecord(key, merged, now);
+  if (dHash && protectiveHash)
+    queueIdbRecord(`${DHASH_KEY_PREFIX}${dHash}`, protectiveHash, now);
   if (pendingIdbWrites.size > 0) scheduleIdbFlush();
+}
+
+// Store ephemeral video frame predictions in RAM only so IDB stays clean
+export function storeVideoDHash(dHash: string, entry: CachedPrediction): void {
+  const merged = mergeCachedPrediction(videoDHashCache.get(dHash), entry);
+  videoDHashCache.set(dHash, merged);
+}
+
+export function lookupVideoDHash(
+  dHash: string,
+  settings: GazeGuardSettings,
+): CachedPrediction | undefined {
+  const entry = videoDHashCache.get(dHash);
+  return entry && isCachedPredictionSufficient(entry, settings)
+    ? entry
+    : undefined;
 }
 
 // Parse IDB records safely and drop expired or stale model-version entries
@@ -536,37 +589,55 @@ export async function lookupPersistentDHashDetailed(
   dHash: string,
   settings: GazeGuardSettings,
 ): Promise<DHashLookupResult | undefined> {
-  const mem = dHashCache.get(dHash);
-  if (mem !== undefined) {
-    return isCachedPredictionSufficient(mem, settings)
-      ? { entry: mem, exact: true }
-      : undefined;
-  }
-
-  const db = await openPredictionDb();
-  if (db) {
-    const entry = toFreshEntry(
-      await readIdbRecord(db, `${DHASH_KEY_PREFIX}${dHash}`),
-      Date.now(),
-    );
-    if (entry) {
-      dHashCache.set(dHash, entry);
-      return isCachedPredictionSufficient(entry, settings)
-        ? { entry, exact: true }
-        : undefined;
-    }
-  }
-
-  const near = findNearProtectiveDHash(dHash, settings);
-  return near ? { entry: near, exact: false } : undefined;
+  const hits = await lookupPersistentDHashBatch([dHash], settings);
+  return hits.get(dHash);
 }
 
-export async function lookupPersistentDHash(
-  dHash: string,
+async function loadDHashMissesFromIdb(
+  dbMisses: readonly string[],
   settings: GazeGuardSettings,
-): Promise<CachedPrediction | undefined> {
-  const hit = await lookupPersistentDHashDetailed(dHash, settings);
-  return hit?.entry;
+  results: Map<string, DHashLookupResult>,
+): Promise<void> {
+  if (dbMisses.length === 0) return;
+  const db = await openPredictionDb();
+  if (!db) return;
+  const records = await readIdbBatch(
+    db,
+    dbMisses.map((h) => `${DHASH_KEY_PREFIX}${h}`),
+  );
+  const now = Date.now();
+  for (const [idx, dHash] of dbMisses.entries()) {
+    const entry = toFreshEntry(records.at(idx), now);
+    if (!entry) continue;
+    dHashCache.set(dHash, entry);
+    if (isCachedPredictionSufficient(entry, settings))
+      results.set(dHash, { entry, exact: true });
+  }
+}
+
+// Resolve multiple dHash misses in one shared readonly IndexedDB transaction
+export async function lookupPersistentDHashBatch(
+  dHashes: readonly string[],
+  settings: GazeGuardSettings,
+): Promise<Map<string, DHashLookupResult>> {
+  const results = new Map<string, DHashLookupResult>();
+  const dbMisses: string[] = [];
+  for (const dHash of dHashes) {
+    const mem = dHashCache.get(dHash);
+    if (mem === undefined) {
+      dbMisses.push(dHash);
+      continue;
+    }
+    if (isCachedPredictionSufficient(mem, settings))
+      results.set(dHash, { entry: mem, exact: true });
+  }
+  await loadDHashMissesFromIdb(dbMisses, settings, results);
+  for (const dHash of dbMisses) {
+    if (results.has(dHash)) continue;
+    const near = findNearProtectiveDHash(dHash, settings);
+    if (near) results.set(dHash, { entry: near, exact: false });
+  }
+  return results;
 }
 
 // Resolve batch L1/L2 cache reads using a single shared readonly transaction

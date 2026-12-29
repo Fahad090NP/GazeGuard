@@ -88,7 +88,7 @@ describe("stage-bitmask cache sufficiency", () => {
       ),
     ).toBe(true);
 
-    // Clean drawings that intentionally skipped YOLO in full mode still satisfy cache lookups
+    // Clean drawings without YOLO no longer bypass required stage masks
     const cleanDrawing = {
       raw: {
         nsfw: { drawing: 0.9, hentai: 0, neutral: 0.1, porn: 0, sexy: 0 },
@@ -97,7 +97,7 @@ describe("stage-bitmask cache sufficiency", () => {
       stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE | STAGE_NSFW,
     };
     expect(isCachedPredictionSufficient(cleanDrawing, DEFAULT_SETTINGS)).toBe(
-      true,
+      false,
     );
     expect(
       isCachedPredictionSufficient(cleanDrawing, {

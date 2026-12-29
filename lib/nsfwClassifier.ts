@@ -5,8 +5,9 @@ import * as ort from "onnxruntime-web/jspi";
 import { MODEL_INPUT_SIZE, ZERO_NSFW } from "./constants.ts";
 import {
   createOrtSession,
-  hasWebGpu,
+  getWebGpuMode,
   padWebGpuBucket,
+  registerOrtSessionReset,
   runOrtSession,
 } from "./genderClassifier.ts";
 import type { NsfwScores } from "./types.ts";
@@ -15,8 +16,11 @@ const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_STRIDE = 3 * NSFW_PLANE;
 const MULTI_CROP_ASPECT_THRESHOLD = 1.25;
 const LETTERBOX_ASPECT_CEILING = 1.45;
+const VIDEO_FAST_LETTERBOX_CEILING = 1.85;
+const VIDEO_SECOND_PASS_RISK = 0.12;
 const MAX_NSFW_CROPS = 16;
-const MAX_NSFW_BATCH = 16;
+const MAX_NSFW_BATCH_FP16 = 8;
+const MAX_NSFW_BATCH_FP32 = 4;
 
 // Precomputed [0..255] -> [0..1] lookup table removes per-pixel multiplies in hot loops
 const BYTE_TO_UNIT = Float32Array.from({ length: 256 }, (_, i) => i / 255);
@@ -35,14 +39,14 @@ function getNsfwSurface(): CanvasRenderingContext2D {
     if (!ctx) {
       throw new Error("Failed to acquire 2D context for NSFW classifier");
     }
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = "medium";
     nsfwCtx = ctx;
   }
   return nsfwCtx;
 }
 
 function getNsfwBatchBuffer(bucket: number): Float32Array {
-  const capped = Math.min(MAX_NSFW_BATCH, Math.max(1, bucket));
+  const capped = Math.min(MAX_NSFW_BATCH_FP16, Math.max(1, bucket));
   const needed = capped * NSFW_STRIDE;
   if (nsfwBatchBuffer.length < needed) {
     nsfwBatchBuffer = new Float32Array(needed);
@@ -60,6 +64,10 @@ export function getNsfwSession(): Promise<ort.InferenceSession> {
   });
   return nsfwSessionPromise;
 }
+
+registerOrtSessionReset(() => {
+  nsfwSessionPromise = undefined;
+});
 
 export interface NsfwCropWindow {
   sx: number;
@@ -196,17 +204,17 @@ interface PendingCrop {
   ownerIndex: number;
 }
 
-// Run one chunked, bucket-padded ONNX forward pass (max 16 crops, zero WebGPU shader churn)
+// Run one chunked, bucket-padded ONNX forward pass capped to avoid FP32 VRAM churn
 async function runNsfwCropChunk(
   session: ort.InferenceSession,
   items: readonly PendingCrop[],
-  useWebGpu: boolean,
+  gpuMode: "f16" | "fp32" | "none",
 ): Promise<NsfwScores[]> {
   if (items.length === 0) return [];
   const ctx = getNsfwSurface();
-  const bucket = useWebGpu
-    ? padWebGpuBucket(items.length, [1, 2, 4, 8, 16])
-    : items.length;
+  const buckets = gpuMode === "fp32" ? [1, 2, 4] : [1, 2, 4, 8];
+  const bucket =
+    gpuMode === "none" ? items.length : padWebGpuBucket(items.length, buckets);
   const chw = getNsfwBatchBuffer(bucket);
   for (const [idx, item] of items.entries()) {
     renderNsfwCropInto({
@@ -249,10 +257,12 @@ export async function classifyNsfwBatchOnnx(
   bitmaps: readonly (ImageBitmap | HTMLCanvasElement)[],
 ): Promise<NsfwScores[]> {
   if (bitmaps.length === 0) return [];
-  const [session, useWebGpu] = await Promise.all([
+  const [session, gpuMode] = await Promise.all([
     getNsfwSession(),
-    hasWebGpu(),
+    getWebGpuMode(),
   ]);
+  const maxBatch =
+    gpuMode === "fp32" ? MAX_NSFW_BATCH_FP32 : MAX_NSFW_BATCH_FP16;
   const crops: PendingCrop[] = [];
   for (const [ownerIndex, bitmap] of bitmaps.entries()) {
     for (const crop of computeNsfwCropWindows(bitmap.width, bitmap.height)) {
@@ -261,9 +271,9 @@ export async function classifyNsfwBatchOnnx(
   }
 
   const scores: NsfwScores[] = [];
-  for (let start = 0; start < crops.length; start += MAX_NSFW_BATCH) {
-    const chunk = crops.slice(start, start + MAX_NSFW_BATCH);
-    scores.push(...(await runNsfwCropChunk(session, chunk, useWebGpu)));
+  for (let start = 0; start < crops.length; start += maxBatch) {
+    const chunk = crops.slice(start, start + maxBatch);
+    scores.push(...(await runNsfwCropChunk(session, chunk, gpuMode)));
   }
 
   const worstByOwner = Array.from<NsfwScores | undefined>({
@@ -280,10 +290,38 @@ export async function classifyNsfwBatchOnnx(
   return worstByOwner.map((entry = ZERO_NSFW) => entry);
 }
 
-// Classify a single bitmap using one bucketed forward pass across its aspect-covering crops
+// Classify one bitmap; on 16:9/9:16 video run 1 letterboxed crop first and tile only if risky
 export async function classifyNsfwOnnx(
   bitmap: ImageBitmap | HTMLCanvasElement,
+  fastVideo = false,
 ): Promise<NsfwScores> {
+  const short = Math.max(1, Math.min(bitmap.width, bitmap.height));
+  const long = Math.max(1, bitmap.width, bitmap.height);
+  const aspect = long / short;
+  if (
+    fastVideo &&
+    aspect > LETTERBOX_ASPECT_CEILING &&
+    aspect <= VIDEO_FAST_LETTERBOX_CEILING
+  ) {
+    const [session, gpuMode] = await Promise.all([
+      getNsfwSession(),
+      getWebGpuMode(),
+    ]);
+    const letterboxCrop: NsfwCropWindow = {
+      sx: 0,
+      sy: 0,
+      sw: bitmap.width,
+      sh: bitmap.height,
+      letterbox: true,
+    };
+    const [first] = await runNsfwCropChunk(
+      session,
+      [{ bitmap, crop: letterboxCrop, ownerIndex: 0 }],
+      gpuMode,
+    );
+    const risk = first ? first.porn + first.hentai + first.sexy : 0;
+    if (first && risk < VIDEO_SECOND_PASS_RISK) return first;
+  }
   const results = await classifyNsfwBatchOnnx([bitmap]);
   return results.at(0) ?? ZERO_NSFW;
 }

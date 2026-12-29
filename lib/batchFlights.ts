@@ -11,9 +11,10 @@ import {
   buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
+  type DHashLookupResult,
   isCachedPredictionSufficient,
   lookupPersistentBatch,
-  lookupPersistentDHashDetailed,
+  lookupPersistentDHashBatch,
   predictionCache,
   storePrediction,
 } from "./predictionStore.ts";
@@ -187,7 +188,7 @@ export async function resolveAwaitingFlights(
 }
 
 // Fill every duplicate slot sharing the same deduplicated batch key
-export function commitSingleSlot(input: {
+function commitSingleSlot(input: {
   pending: PendingUniqueItem;
   entry: CachedPrediction;
   settings: GazeGuardSettings;
@@ -250,7 +251,42 @@ function settleProtectiveHashHit(input: {
   });
 }
 
-// Collect decoded bitmaps, instantly resolving persistent L1.5/L2 dHash hits without touching ONNX
+function partitionDecodedBitmaps(
+  uniqueToRun: readonly PendingUniqueItem[],
+  decoded: readonly PromiseSettledResult<ImageBitmap>[],
+  results: AnalyzeMediaResponse[],
+  startedAt: number,
+): {
+  pendingBitmaps: {
+    pending: PendingUniqueItem;
+    bitmap: ImageBitmap;
+    cacheable: boolean;
+    dHash: string | undefined;
+  }[];
+  hashesToProbe: string[];
+} {
+  const pendingBitmaps: {
+    pending: PendingUniqueItem;
+    bitmap: ImageBitmap;
+    cacheable: boolean;
+    dHash: string | undefined;
+  }[] = [];
+  const hashesToProbe: string[] = [];
+  for (const [pos, pending] of uniqueToRun.entries()) {
+    const outcome = decoded.at(pos);
+    if (outcome?.status !== "fulfilled") {
+      failDecodeSlot(pending, outcome?.reason, results, startedAt);
+      continue;
+    }
+    const cacheable = pending.item.mediaKind !== "video";
+    const dHash = cacheable ? computeBitmapDHash(outcome.value) : undefined;
+    if (dHash) hashesToProbe.push(dHash);
+    pendingBitmaps.push({ pending, bitmap: outcome.value, cacheable, dHash });
+  }
+  return { pendingBitmaps, hashesToProbe };
+}
+
+// Collect decoded bitmaps, resolving L1.5/L2 dHash hits in one batched transaction
 async function collectDecodedUnique(input: {
   uniqueToRun: readonly PendingUniqueItem[];
   decoded: readonly PromiseSettledResult<ImageBitmap>[];
@@ -258,31 +294,29 @@ async function collectDecodedUnique(input: {
   results: AnalyzeMediaResponse[];
   startedAt: number;
 }): Promise<DecodedUniqueItem[]> {
+  const { pendingBitmaps, hashesToProbe } = partitionDecodedBitmaps(
+    input.uniqueToRun,
+    input.decoded,
+    input.results,
+    input.startedAt,
+  );
+  const hashHits: Map<string, DHashLookupResult> =
+    hashesToProbe.length > 0
+      ? await lookupPersistentDHashBatch(hashesToProbe, input.settings)
+      : new Map<string, DHashLookupResult>();
   const valid: DecodedUniqueItem[] = [];
-  for (const [pos, pending] of input.uniqueToRun.entries()) {
-    const outcome = input.decoded.at(pos);
-    if (outcome?.status !== "fulfilled") {
-      failDecodeSlot(pending, outcome?.reason, input.results, input.startedAt);
-      continue;
-    }
 
-    const bitmap = outcome.value;
-    const cacheable = pending.item.mediaKind !== "video";
-    const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
-    const hashHit = dHash
-      ? await lookupPersistentDHashDetailed(dHash, input.settings)
-      : undefined;
-
-    // Only exact matches may re-key cached predictions; near matches avoid transitive box drift
+  for (const entry of pendingBitmaps) {
+    const hashHit = entry.dHash ? hashHits.get(entry.dHash) : undefined;
     if (
       hashHit &&
       evaluatePrediction(hashHit.entry.raw, input.settings).shouldBlur
     ) {
       settleProtectiveHashHit({
-        pending,
-        bitmap,
-        cacheable,
-        dHash,
+        pending: entry.pending,
+        bitmap: entry.bitmap,
+        cacheable: entry.cacheable,
+        dHash: entry.dHash,
         entry: hashHit.entry,
         exact: hashHit.exact,
         settings: input.settings,
@@ -290,7 +324,11 @@ async function collectDecodedUnique(input: {
       });
       continue;
     }
-    valid.push({ pending, bitmap, dHash });
+    valid.push({
+      pending: entry.pending,
+      bitmap: entry.bitmap,
+      dHash: entry.dHash,
+    });
   }
   return valid;
 }

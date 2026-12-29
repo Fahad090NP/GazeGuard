@@ -13,7 +13,7 @@ import { ZERO_NSFW } from "./constants.ts";
 import {
   analyzeMediaPayload,
   classifyNsfwBatch,
-  resolveYoloThreshold,
+  runSinglePersonInference,
   serializeInference,
   WHOLEBODY_STAGE_MASK,
   withInferenceTimeout,
@@ -23,7 +23,11 @@ import {
   PRIORITY_PREFETCH,
   PRIORITY_VIEWPORT,
 } from "./inferenceScheduler.ts";
-import { detectPersonsYolo, personsToFaceSummaries } from "./personDetector.ts";
+import {
+  detectPersonsYolo,
+  personsToFaceSummaries,
+  YOLO_DECODE_FLOOR,
+} from "./personDetector.ts";
 import { type CachedPrediction, STAGE_NSFW } from "./predictionStore.ts";
 import { groupAtlasPersonsByCell, packAtlas } from "./spatialAtlas.ts";
 import type {
@@ -35,13 +39,13 @@ import type {
 
 const ATLAS_YOLO_MIN_BOX = 0.015;
 
-// Split 4-image high-aspect batches (>=2 wide) into two 1x2 atlases to protect thumbnail pixels
+// Split 4-image ultra-wide batches (>=2 aspect >=2.0) into two 1x2 atlases
 function shouldSplitHighAspectBatch(bitmaps: readonly ImageBitmap[]): boolean {
   if (bitmaps.length !== 4) return false;
   let wideCount = 0;
   for (const bitmap of bitmaps) {
     const aspect = Math.max(1, bitmap.width) / Math.max(1, bitmap.height);
-    if (aspect >= 1.6) wideCount += 1;
+    if (aspect >= 2) wideCount += 1;
   }
   return wideCount >= 2;
 }
@@ -56,7 +60,7 @@ async function runAtlasChunk(
     atlas,
     ATLAS_YOLO_MIN_BOX,
     rgba,
-    resolveYoloThreshold(settings.strictness),
+    YOLO_DECODE_FLOOR,
   );
   const allIndices = new Set(bitmaps.map((_, idx) => idx));
   const personsByCell = groupAtlasPersonsByCell(
@@ -95,34 +99,6 @@ async function runAtlasChunk(
   return entries;
 }
 
-// Skip atlas packing when cache/dHash hits leave a single uncached bitmap
-async function runSingleBitmapFallback(
-  bitmap: ImageBitmap,
-  settings: GazeGuardSettings,
-): Promise<CachedPrediction> {
-  const persons = await detectPersonsYolo(
-    bitmap,
-    0.03,
-    undefined,
-    resolveYoloThreshold(settings.strictness),
-  );
-  const summaries = personsToFaceSummaries(persons);
-  let stagesRun = WHOLEBODY_STAGE_MASK;
-  if (
-    settings.blurMode === "full" &&
-    evaluateFaces(summaries, settings).matched
-  ) {
-    return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
-  }
-  let nsfwScore = ZERO_NSFW;
-  if (settings.blurNsfw) {
-    const nsfwBatch = await classifyNsfwBatch([bitmap]);
-    nsfwScore = nsfwBatch.at(0) ?? ZERO_NSFW;
-    stagesRun |= STAGE_NSFW;
-  }
-  return { raw: { nsfw: nsfwScore, faces: summaries }, stagesRun };
-}
-
 // Run either the lightweight NSFW-only batch or single-pass Spatial Atlas pipeline
 async function runBatchInference(
   valid: readonly DecodedUniqueItem[],
@@ -144,7 +120,7 @@ async function runBatchInference(
 
   const firstBitmap = bitmaps.at(0);
   if (firstBitmap && bitmaps.length === 1) {
-    return [await runSingleBitmapFallback(firstBitmap, settings)];
+    return [await runSinglePersonInference(firstBitmap, settings, false)];
   }
   if (shouldSplitHighAspectBatch(bitmaps)) {
     const firstHalf = await runAtlasChunk(bitmaps.slice(0, 2), settings);

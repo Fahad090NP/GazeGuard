@@ -32,7 +32,7 @@ function getAtlasSurface(): {
     if (!ctx) {
       throw new Error("Failed to acquire 2D context for atlas canvas");
     }
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = "medium";
     atlasCtx = ctx;
   }
   return { canvas: atlasCanvas, ctx: atlasCtx };
@@ -196,14 +196,14 @@ export function computeAtlasLayout(
   return cells;
 }
 
-// Pack bitmaps into the 640x640 atlas and read RGBA once for zero-copy reuse by SCRFD & YOLO
+// Pack bitmaps into the 640x640 atlas and read RGBA once for zero-copy reuse by YOLO
 export function packAtlas(bitmaps: readonly ImageBitmap[]): {
   canvas: HTMLCanvasElement;
   cells: AtlasCell[];
   rgba: Uint8ClampedArray;
 } {
   const { canvas, ctx } = getAtlasSurface();
-  ctx.fillStyle = "#808080";
+  ctx.fillStyle = "#727272";
   ctx.fillRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
 
   const cells = computeAtlasLayout(bitmaps, ATLAS_SIZE);
@@ -299,27 +299,4 @@ export function groupAtlasPersonsByCell(
     );
   }
   return personsByCell;
-}
-
-// Convert a cell-normalized bounding box into full-resolution bitmap pixel coordinates
-export function toBitmapBox(
-  normBox: NormalizedBox,
-  bitmap: ImageBitmap,
-): readonly [number, number, number, number] {
-  return [
-    normBox.x * bitmap.width,
-    normBox.y * bitmap.height,
-    normBox.width * bitmap.width,
-    normBox.height * bitmap.height,
-  ];
-}
-
-// Scale cell-normalized facial landmarks into full-resolution bitmap pixel coordinates
-export function scaleKeypoints(
-  normKeypoints: readonly (readonly [number, number])[],
-  bitmap: ImageBitmap,
-): readonly (readonly [number, number])[] {
-  return normKeypoints.map(
-    ([nx, ny]) => [nx * bitmap.width, ny * bitmap.height] as const,
-  );
 }
