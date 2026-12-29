@@ -63,6 +63,7 @@ import { buildMediaKey } from "@/lib/mediaProcessor.ts"; // Media key helper for
 import {
   isProtectionPaused,
   loadSettings,
+  resolveEffectiveSettings,
   sanitizeSettings,
 } from "@/lib/storage.ts";
 import type { GazeGuardSettings } from "@/lib/types.ts";
@@ -239,7 +240,7 @@ export default defineContentScript({
     // Blur unverified media from frame 0 at document_start before settings/DOM settle
     injectPreloadBlurCss();
 
-    let settings = await loadSettings();
+    let rawSettings = await loadSettings();
     const frameReferrer =
       globalThis.self === globalThis.top ? "" : document.referrer;
     const siteHostnames = resolveSiteHostnames(
@@ -247,6 +248,7 @@ export default defineContentScript({
       frameReferrer,
       getAncestorOriginList(),
     );
+    let settings = resolveEffectiveSettings(rawSettings, siteHostnames);
     const isWhitelistedSite = (list: readonly string[]): boolean =>
       siteHostnames.some((host) => isHostnameWhitelisted(host, list));
 
@@ -729,17 +731,19 @@ export default defineContentScript({
       const delay = Math.min(remaining + 150, 60 * 60 * 1000);
       snoozeTimer = setTimeout(() => {
         snoozeTimer = undefined;
-        applyUpdatedSettings(settings);
+        applyUpdatedSettings(rawSettings);
       }, delay);
     };
 
-    const applyUpdatedSettings = (next: GazeGuardSettings): void => {
+    const applyUpdatedSettings = (nextRaw: GazeGuardSettings): void => {
       const prev = settings;
       const wasActive = isSiteActive();
+      rawSettings = nextRaw;
+      const next = resolveEffectiveSettings(nextRaw, siteHostnames);
       settings = next;
       setContentQueueContext(next, isSiteActive);
-      siteWhitelisted = isWhitelistedSite(next.whitelist);
-      armSnoozeTimer(next);
+      siteWhitelisted = isWhitelistedSite(nextRaw.whitelist);
+      armSnoozeTimer(nextRaw);
       const nowActive = isSiteActive();
       const hasInsufficientStages = reevaluateTrackedElements(
         settings,

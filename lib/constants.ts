@@ -27,11 +27,13 @@ export const DEFAULT_SETTINGS: GazeGuardSettings = {
   blurRadiusPx: 22,
   grayscale: true,
   blurryStart: true,
-  revealOnHover: false,
+  revealImagesOnHover: false,
+  revealVideosOnHover: false,
   hoverDelayMs: 650,
   minMediaSizePx: 40,
   maxVideoFps: 10,
   whitelist: [],
+  siteProfiles: {},
 };
 
 export const DEFAULT_STATS: GazeGuardStats = {

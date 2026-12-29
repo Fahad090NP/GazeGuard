@@ -13,7 +13,8 @@ export const CLASS_REGION_BLUR = "gg-region-blur";
 export const CLASS_REGION_OVERLAY = "gg-blur-region";
 export const CLASS_PENDING = "gg-blur-pending";
 export const CLASS_REVEALED = "gg-revealed";
-export const CLASS_HOVER_ENABLED = "gg-hover-enabled";
+export const CLASS_HOVER_IMG = "gg-hover-img";
+export const CLASS_HOVER_VID = "gg-hover-vid";
 
 export interface PixelRect {
   left: number;
@@ -131,16 +132,26 @@ ${preloadSelector} {
 }
 `
     : "";
-  const hoverRule = settings.revealOnHover
-    ? `
-html.${CLASS_HOVER_ENABLED} .${CLASS_BLUR}:hover,
-:host .${CLASS_BLUR}:hover {
+  const hoverParts: string[] = [];
+  if (settings.revealImagesOnHover) {
+    hoverParts.push(
+      `html.${CLASS_HOVER_IMG} .${CLASS_BLUR}:not(video):hover`,
+      `:host .${CLASS_BLUR}:not(video):hover`,
+    );
+  }
+  if (settings.revealVideosOnHover) {
+    hoverParts.push(`html.${CLASS_HOVER_VID} video.${CLASS_BLUR}:hover`);
+  }
+  const hoverRule =
+    hoverParts.length > 0
+      ? `
+${hoverParts.join(",\n")} {
   filter: none !important;
   clip-path: none !important;
   transition-delay: ${String(settings.hoverDelayMs)}ms !important;
 }
 `
-    : "";
+      : "";
 
   // Omit filter !important on pending/preload so CSS Cascade lets @keyframes clear at 100%
   return `

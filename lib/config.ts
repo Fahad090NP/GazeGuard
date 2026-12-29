@@ -210,7 +210,8 @@ export const TOGGLE_ITEMS: readonly {
   { key: "blurBackgrounds", label: "Backgrounds" },
   { key: "grayscale", label: "Grayscale" },
   { key: "blurryStart", label: "Blurry Start" },
-  { key: "revealOnHover", label: "Hover Reveal" },
+  { key: "revealImagesOnHover", label: "Hover Images" },
+  { key: "revealVideosOnHover", label: "Hover Videos" },
 ];
 
 export const PRESET_LIST: readonly {

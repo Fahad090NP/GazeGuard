@@ -229,7 +229,8 @@ const GAZEGUARD_CLASSES = new Set([
   "gg-blur-region",
   "gg-blur-pending",
   "gg-revealed",
-  "gg-hover-enabled",
+  "gg-hover-img",
+  "gg-hover-vid",
 ]);
 
 // Strip only GazeGuard-managed classes so site gg-* tokens remain untouched

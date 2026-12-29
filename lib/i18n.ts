@@ -71,7 +71,11 @@ export interface LocalizedStrings {
   toggleBackgrounds: string;
   toggleGrayscale: string;
   toggleBlurryStart: string;
-  toggleRevealOnHover: string;
+  toggleRevealImages: string;
+  toggleRevealVideos: string;
+  siteOverride: string;
+  siteDefault: string;
+  clearOverride: string;
 }
 
 // Default English UI strings and control tooltips
@@ -114,6 +118,7 @@ const EN: LocalizedStrings = {
   statAvgLatency: "Avg / Item",
   skippedSites: "Skipped Sites",
   retryEngine: "Engine error — click to retry warmup",
+  // English control labels, tooltips, and per-site override text
   modeFull: "Full Blur (Zero-Leak)",
   modeRegion: "Smart Region",
   styleBlur: "Blur",
@@ -143,7 +148,11 @@ const EN: LocalizedStrings = {
   toggleBackgrounds: "Backgrounds",
   toggleGrayscale: "Grayscale",
   toggleBlurryStart: "Blurry Start",
-  toggleRevealOnHover: "Hover Reveal",
+  toggleRevealImages: "Hover Images",
+  toggleRevealVideos: "Hover Videos",
+  siteOverride: "Site Rules",
+  siteDefault: "Default",
+  clearOverride: "Clear",
 };
 
 // Arabic (RTL) UI translations inheriting English fallback for technical acronyms
@@ -207,7 +216,11 @@ const AR: LocalizedStrings = {
   toggleBackgrounds: "الخلفيات",
   toggleGrayscale: "تدرج رمادي",
   toggleBlurryStart: "تمويه مبدئي",
-  toggleRevealOnHover: "إظهار بالتمرير",
+  toggleRevealImages: "إظهار الصور",
+  toggleRevealVideos: "إظهار الفيديو",
+  siteOverride: "قواعد الموقع",
+  siteDefault: "افتراضي",
+  clearOverride: "مسح",
 };
 
 // Urdu (RTL) UI translations inheriting English fallback for technical acronyms
@@ -270,7 +283,11 @@ const UR: LocalizedStrings = {
   toggleBackgrounds: "پس منظر",
   toggleGrayscale: "گرے اسکیل",
   toggleBlurryStart: "ابتدائی دھندلاپن",
-  toggleRevealOnHover: "ماؤس سے ظاہر",
+  toggleRevealImages: "تصاویر ظاہر",
+  toggleRevealVideos: "ویڈیوز ظاہر",
+  siteOverride: "سائٹ اصول",
+  siteDefault: "ڈیفالٹ",
+  clearOverride: "صاف کریں",
 };
 
 // Turkish UI translations inheriting English fallback for technical acronyms
@@ -318,6 +335,7 @@ const TR: LocalizedStrings = {
   presetModest: "Dengeli",
   presetStrict: "Sıkı",
   presetNsfw: "NSFW",
+  // Localized Turkish control labels and per-site overrides
   labelStrictness: "Hassasiyet",
   labelBlurRadius: "Bulanıklık",
   labelVideoFps: "Video Tarama Hızı",
@@ -333,7 +351,11 @@ const TR: LocalizedStrings = {
   toggleBackgrounds: "Arka Planlar",
   toggleGrayscale: "Gri Ton",
   toggleBlurryStart: "Ön Bulanık",
-  toggleRevealOnHover: "Üzerine Gelince Aç",
+  toggleRevealImages: "Görsel Aç",
+  toggleRevealVideos: "Video Aç",
+  siteOverride: "Site Kuralları",
+  siteDefault: "Varsayılan",
+  clearOverride: "Temizle",
 };
 
 const DICTIONARIES: Record<UiLocale, LocalizedStrings> = {

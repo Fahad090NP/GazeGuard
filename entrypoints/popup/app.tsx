@@ -30,6 +30,7 @@ import type {
   EngineStatus,
   GazeGuardSettings,
   GazeGuardStats,
+  SiteProfile,
 } from "@/lib/types.ts";
 import { cx } from "@/lib/ui.ts";
 import {
@@ -529,6 +530,27 @@ function App(): ReactElement {
       </div>
     );
 
+  // Resolve active-site override controls before rendering cards
+  const siteKey = normalizeHostname(hostname);
+  const currentSiteProfile: SiteProfile | undefined =
+    siteKey && Object.hasOwn(settings.siteProfiles, siteKey)
+      ? Reflect.get(settings.siteProfiles, siteKey)
+      : undefined;
+
+  const updateCurrentSiteProfile = (profile: SiteProfile): void => {
+    if (!siteKey) return;
+    const nextProfiles = { ...settings.siteProfiles };
+    Reflect.set(nextProfiles, siteKey, profile);
+    saveImmediate({ ...settings, siteProfiles: nextProfiles });
+  };
+
+  const clearCurrentSiteProfile = (): void => {
+    if (!siteKey) return;
+    const nextProfiles = { ...settings.siteProfiles };
+    Reflect.deleteProperty(nextProfiles, siteKey);
+    saveImmediate({ ...settings, siteProfiles: nextProfiles });
+  };
+
   // Render dynamic command shortcut summary and local stats reset button
   const resetGlobalStats = (): void => {
     browser.runtime
@@ -567,6 +589,7 @@ function App(): ReactElement {
           tabConnected={tabState.connected}
           rescanDone={rescanFeedback}
           isWhitelisted={isWhitelisted}
+          siteProfile={currentSiteProfile}
           disabled={!hydrated}
           strings={strings}
           onRescan={handleRescanPage}
@@ -577,6 +600,8 @@ function App(): ReactElement {
               whitelist: toggleWhitelistHost(settings.whitelist, hostname),
             });
           }}
+          onUpdateSiteProfile={updateCurrentSiteProfile}
+          onClearSiteProfile={clearCurrentSiteProfile}
         />
       ) : undefined}
 

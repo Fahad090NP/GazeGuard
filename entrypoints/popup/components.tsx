@@ -23,6 +23,7 @@ import type {
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
+  SiteProfile,
 } from "@/lib/types.ts";
 import { cx } from "@/lib/ui.ts";
 
@@ -152,27 +153,100 @@ function renderHostSubtitle(
   return undefined;
 }
 
-// Active-tab host bar with blurred counter, reload/rescan trigger, and Skip Site toggle
+// Compact per-site mode/style/strictness override controls inside ActiveSiteCard
+function SiteRuleControls({
+  profile,
+  disabled,
+  strings,
+  onUpdate,
+  onClear,
+}: Readonly<{
+  profile: SiteProfile | undefined;
+  disabled: boolean;
+  strings: LocalizedStrings;
+  onUpdate: (next: SiteProfile) => void;
+  onClear: () => void;
+}>): ReactElement {
+  const hasOverride = Boolean(profile && Object.keys(profile).length > 0);
+  return (
+    <details className="gg-details" open={hasOverride}>
+      <summary className="gg-summary">
+        {strings.siteOverride}
+        {hasOverride ? " •" : ""}
+      </summary>
+      <div className="gg-site-rule-row">
+        <button
+          type="button"
+          disabled={disabled}
+          aria-pressed={profile?.blurMode === "full"}
+          className={cx(
+            "gg-btn",
+            "gg-btn-compact",
+            profile?.blurMode === "full" && "gg-preset-active",
+          )}
+          onClick={() => {
+            onUpdate({ ...profile, blurMode: "full" });
+          }}
+        >
+          {strings.modeFull}
+        </button>
+        <button
+          type="button"
+          disabled={disabled}
+          aria-pressed={profile?.blurMode === "region"}
+          className={cx(
+            "gg-btn",
+            "gg-btn-compact",
+            profile?.blurMode === "region" && "gg-preset-active",
+          )}
+          onClick={() => {
+            onUpdate({ ...profile, blurMode: "region" });
+          }}
+        >
+          {strings.modeRegion}
+        </button>
+        {hasOverride ? (
+          <button
+            type="button"
+            disabled={disabled}
+            className="gg-btn gg-btn-compact"
+            onClick={onClear}
+          >
+            {strings.clearOverride}
+          </button>
+        ) : undefined}
+      </div>
+    </details>
+  );
+}
+
+// Active-tab host bar with blurred counter, reload/rescan trigger, Skip Site, and per-site rules
 export function ActiveSiteCard({
   host,
   tabBlurred,
   tabConnected,
   rescanDone,
   isWhitelisted,
+  siteProfile,
   disabled,
   strings,
   onRescan,
   onToggleSite,
+  onUpdateSiteProfile,
+  onClearSiteProfile,
 }: Readonly<{
   host: string;
   tabBlurred: number;
   tabConnected: boolean;
   rescanDone: boolean;
   isWhitelisted: boolean;
+  siteProfile: SiteProfile | undefined;
   disabled: boolean;
   strings: LocalizedStrings;
   onRescan: () => void;
   onToggleSite: () => void;
+  onUpdateSiteProfile: (next: SiteProfile) => void;
+  onClearSiteProfile: () => void;
 }>): ReactElement {
   let actionLabel: string = strings.rescanPage;
   if (!tabConnected) {
@@ -210,6 +284,15 @@ export function ActiveSiteCard({
           </button>
         </div>
       </div>
+      {isWhitelisted ? undefined : (
+        <SiteRuleControls
+          profile={siteProfile}
+          disabled={disabled}
+          strings={strings}
+          onUpdate={onUpdateSiteProfile}
+          onClear={onClearSiteProfile}
+        />
+      )}
     </section>
   );
 }
@@ -252,7 +335,7 @@ export function StatsCard({
   );
 }
 
-// Render blur mode, blur style, preset pills, and coupled detection/visual toggles
+// Render blur mode, style, preset pills, and coupled detection/visual toggles
 export function PresetsCard({
   settings,
   disabled,
@@ -283,6 +366,7 @@ export function PresetsCard({
                 settings.blurMode === mode.id && "gg-preset-active",
               )}
               onClick={() => {
+                // Apply blur mode change immediately without resetting presets
                 onImmediateChange({ ...settings, blurMode: mode.id });
               }}
             >
@@ -367,35 +451,19 @@ function getToggleLabel(
   key: BooleanSettingKey,
   strings: LocalizedStrings,
 ): string {
-  switch (key) {
-    case "blurFemaleFaces": {
-      return strings.toggleFemaleFaces;
-    }
-    case "blurMaleFaces": {
-      return strings.toggleMaleFaces;
-    }
-    case "blurNsfw": {
-      return strings.toggleNsfw;
-    }
-    case "blurImages": {
-      return strings.toggleImages;
-    }
-    case "blurVideos": {
-      return strings.toggleVideos;
-    }
-    case "blurBackgrounds": {
-      return strings.toggleBackgrounds;
-    }
-    case "grayscale": {
-      return strings.toggleGrayscale;
-    }
-    case "blurryStart": {
-      return strings.toggleBlurryStart;
-    }
-    case "revealOnHover": {
-      return strings.toggleRevealOnHover;
-    }
-  }
+  const labels = new Map<BooleanSettingKey, string>([
+    ["blurFemaleFaces", strings.toggleFemaleFaces],
+    ["blurMaleFaces", strings.toggleMaleFaces],
+    ["blurNsfw", strings.toggleNsfw],
+    ["blurImages", strings.toggleImages],
+    ["blurVideos", strings.toggleVideos],
+    ["blurBackgrounds", strings.toggleBackgrounds],
+    ["grayscale", strings.toggleGrayscale],
+    ["blurryStart", strings.toggleBlurryStart],
+    ["revealImagesOnHover", strings.toggleRevealImages],
+    ["revealVideosOnHover", strings.toggleRevealVideos],
+  ]);
+  return labels.get(key) ?? key;
 }
 
 // Render two-column feature toggles with coupled disabled states
@@ -449,7 +517,9 @@ function isSliderDisabled(
 ): boolean {
   if (hydrating) return true;
   if (key === "maxVideoFps") return !settings.blurVideos;
-  if (key === "hoverDelayMs") return !settings.revealOnHover;
+  if (key === "hoverDelayMs") {
+    return !settings.revealImagesOnHover && !settings.revealVideosOnHover;
+  }
   if (key === "blurRadiusPx") return settings.blurStyle === "solid";
   if (key === "strictness") {
     return (

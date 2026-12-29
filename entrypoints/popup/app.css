@@ -280,6 +280,13 @@
   margin-top: var(--gg-space-xs);
 }
 
+.gg-site-rule-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--gg-space-xs);
+  padding-top: var(--gg-space-xs);
+}
+
 .gg-whitelist-form {
   display: flex;
   gap: var(--gg-space-sm);

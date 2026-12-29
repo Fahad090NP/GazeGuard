@@ -16,6 +16,7 @@ import type {
   DetectionPreset,
   GazeGuardSettings,
   GazeGuardStats,
+  SiteProfile,
 } from "./types.ts";
 import { normalizeHostname } from "./url.ts";
 
@@ -43,6 +44,7 @@ function sanitizeSlider(
   return sanitizeInt(value, fallback, min, max);
 }
 
+// Reject unknown or invalid preset tokens in persisted sync storage
 function sanitizePreset(value: unknown): DetectionPreset {
   switch (value) {
     case "balanced":
@@ -57,6 +59,7 @@ function sanitizePreset(value: unknown): DetectionPreset {
   }
 }
 
+// Reject unknown blur modes and preserve global default
 function sanitizeBlurMode(value: unknown): BlurMode {
   return value === "region" ? "region" : DEFAULT_SETTINGS.blurMode;
 }
@@ -77,12 +80,59 @@ function sanitizeWhitelist(raw: unknown): string[] {
   return [...unique];
 }
 
+function parseStrictnessOverride(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  const { min, max } = getSliderBounds("strictness");
+  return clampNumber(value, min, max);
+}
+
+function parseSingleSiteProfile(entry: unknown): SiteProfile | undefined {
+  if (typeof entry !== "object" || entry === null) return undefined;
+  const candidate = entry as Partial<SiteProfile>;
+  const profile: SiteProfile = {
+    ...(candidate.blurMode === "full" || candidate.blurMode === "region"
+      ? { blurMode: candidate.blurMode }
+      : {}),
+    ...(candidate.blurStyle === "blur" ||
+    candidate.blurStyle === "darkBlur" ||
+    candidate.blurStyle === "solid"
+      ? { blurStyle: candidate.blurStyle }
+      : {}),
+  };
+  const strictness = parseStrictnessOverride(candidate.strictness);
+  if (strictness !== undefined) profile.strictness = strictness;
+  return Object.keys(profile).length > 0 ? profile : undefined;
+}
+
+function sanitizeSiteProfiles(raw: unknown): Record<string, SiteProfile> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
+  const result: Record<string, SiteProfile> = {};
+  for (const [rawHost, entry] of Object.entries(
+    raw as Record<string, unknown>,
+  )) {
+    const host = normalizeHostname(rawHost);
+    const profile = host ? parseSingleSiteProfile(entry) : undefined;
+    if (host && profile) Reflect.set(result, host, profile);
+  }
+  return result;
+}
+
+function sanitizeSnoozeUntil(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.round(value)
+    : 0;
+}
+
 // Merge partial or persisted settings with safe bounded defaults
 export function sanitizeSettings(raw: unknown): GazeGuardSettings {
   if (typeof raw !== "object" || raw === null) {
-    return { ...DEFAULT_SETTINGS, whitelist: [] };
+    return { ...DEFAULT_SETTINGS, whitelist: [], siteProfiles: {} };
   }
-  const input = raw as Partial<GazeGuardSettings>;
+  const input = raw as Partial<GazeGuardSettings> & {
+    revealOnHover?: unknown;
+  };
+  const legacyReveal =
+    typeof input.revealOnHover === "boolean" ? input.revealOnHover : undefined;
   const rawStrictness =
     typeof input.strictness === "number"
       ? input.strictness
@@ -90,12 +140,7 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
 
   return {
     status: input.status === "paused" ? "paused" : "active",
-    snoozeUntilMs:
-      typeof input.snoozeUntilMs === "number" &&
-      Number.isFinite(input.snoozeUntilMs) &&
-      input.snoozeUntilMs > 0
-        ? Math.round(input.snoozeUntilMs)
-        : 0,
+    snoozeUntilMs: sanitizeSnoozeUntil(input.snoozeUntilMs),
     preset: sanitizePreset(input.preset),
     blurMode: sanitizeBlurMode(input.blurMode),
     blurStyle: sanitizeBlurStyle(input.blurStyle),
@@ -128,9 +173,13 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
     ),
     grayscale: sanitizeBool(input.grayscale, DEFAULT_SETTINGS.grayscale),
     blurryStart: sanitizeBool(input.blurryStart, DEFAULT_SETTINGS.blurryStart),
-    revealOnHover: sanitizeBool(
-      input.revealOnHover,
-      DEFAULT_SETTINGS.revealOnHover,
+    revealImagesOnHover: sanitizeBool(
+      input.revealImagesOnHover,
+      legacyReveal ?? DEFAULT_SETTINGS.revealImagesOnHover,
+    ),
+    revealVideosOnHover: sanitizeBool(
+      input.revealVideosOnHover,
+      legacyReveal ?? DEFAULT_SETTINGS.revealVideosOnHover,
     ),
     hoverDelayMs: sanitizeSlider(
       "hoverDelayMs",
@@ -147,7 +196,8 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
       input.maxVideoFps,
       DEFAULT_SETTINGS.maxVideoFps,
     ),
-    whitelist: sanitizeWhitelist(input.whitelist), // Normalized and deduplicated host entries
+    whitelist: sanitizeWhitelist(input.whitelist),
+    siteProfiles: sanitizeSiteProfiles(input.siteProfiles),
   };
 }
 
@@ -191,6 +241,44 @@ export function toggleWhitelistHost(
     return whitelist.filter((entry) => normalizeHostname(entry) !== normalized);
   }
   return [...whitelist, normalized];
+}
+
+// Resolve the most specific matching per-site profile (exact host or parent domain)
+export function findMatchingSiteProfile(
+  profiles: Readonly<Record<string, SiteProfile>>,
+  hostnames: readonly string[],
+): SiteProfile | undefined {
+  for (const rawHost of hostnames) {
+    const host = normalizeHostname(rawHost);
+    if (!host) continue;
+    let candidate = host;
+    for (let i = 0; i < 8; i += 1) {
+      if (Object.hasOwn(profiles, candidate)) {
+        return Reflect.get(profiles, candidate);
+      }
+      const dot = candidate.indexOf(".");
+      if (dot === -1) break;
+      candidate = candidate.slice(dot + 1);
+    }
+  }
+  return undefined;
+}
+
+// Overlay matching per-site overrides onto global settings cleanly
+export function resolveEffectiveSettings(
+  settings: GazeGuardSettings,
+  hostnames: readonly string[],
+): GazeGuardSettings {
+  const override = findMatchingSiteProfile(settings.siteProfiles, hostnames);
+  if (!override) return settings;
+  return {
+    ...settings,
+    ...(override.blurMode ? { blurMode: override.blurMode } : {}),
+    ...(override.blurStyle ? { blurStyle: override.blurStyle } : {}),
+    ...(override.strictness === undefined
+      ? {}
+      : { strictness: override.strictness }),
+  };
 }
 
 // Check whether protection is manually paused or within an active timed snooze window
@@ -255,35 +343,17 @@ export function getBooleanSetting(
   settings: GazeGuardSettings,
   key: BooleanSettingKey,
 ): boolean {
-  switch (key) {
-    case "blurFemaleFaces": {
-      return settings.blurFemaleFaces;
-    }
-    case "blurMaleFaces": {
-      return settings.blurMaleFaces;
-    }
-    case "blurNsfw": {
-      return settings.blurNsfw;
-    }
-    case "blurImages": {
-      return settings.blurImages;
-    }
-    case "blurVideos": {
-      return settings.blurVideos;
-    }
-    case "blurBackgrounds": {
-      return settings.blurBackgrounds;
-    }
-
-    // Visual and reveal behavior toggles
-    case "grayscale": {
-      return settings.grayscale;
-    }
-    case "blurryStart": {
-      return settings.blurryStart;
-    }
-    case "revealOnHover": {
-      return settings.revealOnHover;
-    }
-  }
+  const map: Record<BooleanSettingKey, boolean> = {
+    blurFemaleFaces: settings.blurFemaleFaces,
+    blurMaleFaces: settings.blurMaleFaces,
+    blurNsfw: settings.blurNsfw,
+    blurImages: settings.blurImages,
+    blurVideos: settings.blurVideos,
+    blurBackgrounds: settings.blurBackgrounds,
+    grayscale: settings.grayscale,
+    blurryStart: settings.blurryStart,
+    revealImagesOnHover: settings.revealImagesOnHover,
+    revealVideosOnHover: settings.revealVideosOnHover,
+  };
+  return Reflect.get(map, key);
 }

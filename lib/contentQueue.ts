@@ -93,11 +93,15 @@ export function bumpQueueGeneration(): void {
   coalescedWaiters.clear();
 }
 
-// Strip UI-only fields and whitelist arrays so IPC envelopes stay tiny during high-FPS bursts
+// Strip UI-only lists and per-site profiles so IPC envelopes stay tiny during high-FPS bursts
 function toInferenceSettings(settings: GazeGuardSettings): GazeGuardSettings {
-  return settings.whitelist.length === 0
-    ? settings
-    : { ...settings, whitelist: [] };
+  if (
+    settings.whitelist.length === 0 &&
+    Object.keys(settings.siteProfiles).length === 0
+  ) {
+    return settings;
+  }
+  return { ...settings, whitelist: [], siteProfiles: {} };
 }
 
 // Wake the offscreen document through background once when direct IPC finds it closed

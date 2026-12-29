@@ -21,7 +21,14 @@ export type BooleanSettingKey =
   | "blurBackgrounds"
   | "grayscale"
   | "blurryStart"
-  | "revealOnHover";
+  | "revealImagesOnHover"
+  | "revealVideosOnHover";
+
+export interface SiteProfile {
+  blurMode?: BlurMode;
+  blurStyle?: BlurStyle;
+  strictness?: number;
+}
 
 // Persistent extension settings synchronized across contexts
 export interface GazeGuardSettings {
@@ -40,11 +47,13 @@ export interface GazeGuardSettings {
   blurRadiusPx: number;
   grayscale: boolean;
   blurryStart: boolean;
-  revealOnHover: boolean;
+  revealImagesOnHover: boolean;
+  revealVideosOnHover: boolean;
   hoverDelayMs: number;
   minMediaSizePx: number;
   maxVideoFps: number;
   whitelist: string[];
+  siteProfiles: Record<string, SiteProfile>;
 }
 
 export interface GazeGuardStats {

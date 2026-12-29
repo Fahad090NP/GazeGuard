@@ -5,7 +5,8 @@ import {
   buildPreloadCssText,
   CLASS_BG_COVER,
   CLASS_BLUR,
-  CLASS_HOVER_ENABLED,
+  CLASS_HOVER_IMG,
+  CLASS_HOVER_VID,
   CLASS_PENDING,
   CLASS_REGION_BLUR,
   CLASS_REGION_OVERLAY,
@@ -68,7 +69,8 @@ let clipAncestorsCache = new WeakMap<MediaElement, HTMLElement[]>();
 let objectFitCache = new WeakMap<MediaElement, OverlayStyleMeta>();
 
 let activeHoverDelayMs = 650;
-let activeRevealOnHover = true;
+let activeRevealImages = false;
+let activeRevealVideos = false;
 let latestCssText = "";
 let trackedAddsSincePrune = 0;
 let syncRafId = 0;
@@ -428,11 +430,19 @@ function attachHoverListeners(element: MediaElement): void {
   element.addEventListener("mouseenter", () => {
     const usesJsHover =
       regionRecords.has(element) || element.classList.contains(CLASS_BG_COVER);
-    if (!activeRevealOnHover || !usesJsHover) return;
+    const hoverAllowed =
+      element instanceof HTMLVideoElement
+        ? activeRevealVideos
+        : activeRevealImages;
+    if (!hoverAllowed || !usesJsHover) return;
     const prevTimer = hoverTimers.get(element);
     if (prevTimer) clearTimeout(prevTimer);
     const timer = setTimeout(() => {
-      if (!activeRevealOnHover || !element.isConnected) return;
+      const stillAllowed =
+        element instanceof HTMLVideoElement
+          ? activeRevealVideos
+          : activeRevealImages;
+      if (!stillAllowed || !element.isConnected) return;
       element.dataset["ggHoverRevealed"] = "true";
       scheduleOverlaySync();
     }, activeHoverDelayMs);
@@ -548,11 +558,13 @@ export function syncBlurStyles(
   activeForSite = true,
 ): void {
   activeHoverDelayMs = settings.hoverDelayMs;
-  activeRevealOnHover = settings.revealOnHover;
+  activeRevealImages = settings.revealImagesOnHover;
+  activeRevealVideos = settings.revealVideosOnHover;
 
   const root = document.documentElement;
   if (root instanceof HTMLElement) {
-    root.classList.toggle(CLASS_HOVER_ENABLED, settings.revealOnHover);
+    root.classList.toggle(CLASS_HOVER_IMG, settings.revealImagesOnHover);
+    root.classList.toggle(CLASS_HOVER_VID, settings.revealVideosOnHover);
 
     latestCssText = buildBlurCss(settings, activeForSite);
     syncStyleElement(document.querySelector("head") ?? root, latestCssText);
@@ -742,7 +754,11 @@ function reevaluateElement(
     clearRegionOverlays(element);
     return false;
   }
-  if (!settings.revealOnHover && element.dataset["ggHoverRevealed"]) {
+  const hoverEnabledForEl =
+    element instanceof HTMLVideoElement
+      ? settings.revealVideosOnHover
+      : settings.revealImagesOnHover;
+  if (!hoverEnabledForEl && element.dataset["ggHoverRevealed"]) {
     delete element.dataset["ggHoverRevealed"];
   }
   if (!activeForSite || !isMediaTypeEnabled(element, settings)) {

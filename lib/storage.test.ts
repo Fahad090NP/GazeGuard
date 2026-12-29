@@ -7,6 +7,7 @@ import { detectUiLocale, isRtlLocale } from "./i18n.ts";
 import {
   applyPreset,
   isProtectionPaused,
+  resolveEffectiveSettings,
   sanitizeSettings,
   toggleWhitelistHost,
 } from "./storage.ts";
@@ -84,7 +85,31 @@ describe("sanitizeSettings", () => {
   it("falls back to default settings on invalid input", () => {
     const result = sanitizeSettings("invalid");
 
-    expect(result).toEqual({ ...DEFAULT_SETTINGS, whitelist: [] });
+    expect(result).toEqual({
+      ...DEFAULT_SETTINGS,
+      whitelist: [],
+      siteProfiles: {},
+    });
+  });
+
+  it("migrates legacy revealOnHover and resolves per-site profile overrides", () => {
+    const migrated = sanitizeSettings({ revealOnHover: true });
+    expect(migrated.revealImagesOnHover).toBe(true);
+    expect(migrated.revealVideosOnHover).toBe(true);
+
+    const withProfile = sanitizeSettings({
+      siteProfiles: {
+        "WWW.Example.com": { blurMode: "region", strictness: 0.9 },
+      },
+    });
+    const effective = resolveEffectiveSettings(withProfile, [
+      "sub.example.com",
+    ]);
+    expect(effective.blurMode).toBe("region");
+    expect(effective.strictness).toBeCloseTo(0.9, 5);
+    expect(resolveEffectiveSettings(withProfile, ["other.org"]).blurMode).toBe(
+      "full",
+    );
   });
 });
 
