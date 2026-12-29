@@ -11,15 +11,16 @@ Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, 
 - **Real-Time Video Engine**: Uses `requestVideoFrameCallback`, adaptive latency pacing, off-main-thread `OffscreenCanvas` JPEG capture,
   single-readback frame-diff skipping, short-loop caching, and DRM poster fallback.
 - **Flexible Privacy Controls**: Full Blur (zero-leak) or Smart Region overlays, three styles (`Blur`, `Dark Blur`, `Solid Cover`),
-  text-safe background covers, Shadow DOM, `<svg><image>`, iframe support, and per-site whitelisting.
+  text-safe background covers, Shadow DOM, `<svg><image>`, iframe support, separate image/video hover-reveal, timed snooze (`5m/15m/1h`),
+  live tab badge counts, per-site mode overrides & whitelisting, live light/dark themes, and 4 languages (`en`, `ar`, `ur`, `tr` with RTL).
 
-## Models
+## Models (FP16 Local Bundle — 16.1 MB Total)
 
-- `det_500m.onnx`: SCRFD-500M face detector with 5-point landmarks (`384`/`480`/`640` dynamic sizing).
-- `genderage.onnx`: InsightFace fast gender and age classifier (`96x96`, batched).
-- `gender_head.onnx`: MobileNetV4 FairFace head and upper-body gender classifier (`224x224`, dynamic batch).
-- `nsfw_mobilenetv4.onnx`: 5-class MobileNetV4 NSFW classifier with multi-crop full-axis coverage.
-- `yolov10n.onnx`: NMS-free YOLOv10n person detector (`640x640`) for headless/profile body coverage and Smart Region boxes.
+- `det_500m.onnx`: SCRFD-500M FP16 face detector with 5-point landmarks (`480`/`640` dynamic sizing, `1.22 MB`).
+- `genderage.onnx`: InsightFace FP16 fast gender and age classifier (`96x96`, dynamic batch output, `0.79 MB`).
+- `gender_head.onnx`: MobileNetV4 FairFace FP16 head and upper-body gender classifier (`224x224`, dynamic batch, `4.77 MB`).
+- `nsfw_mobilenetv4.onnx`: 5-class FP16 dynamic-batch MobileNetV4 NSFW classifier (`[B,3,224,224]`, multi-crop full-axis coverage, `4.78 MB`).
+- `yolov10n.onnx`: NMS-free FP16 YOLOv10n person detector (`640x640`, `4.52 MB`) for headless/profile body coverage and Smart Region boxes.
 
 ## Requirements & Installation
 

@@ -38,7 +38,11 @@ import {
 } from "./inferenceScheduler.ts";
 import { clamp01 } from "./math.ts";
 import { decodeMediaBitmap } from "./mediaDecoder.ts";
-import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
+import {
+  classifyNsfwBatchOnnx,
+  classifyNsfwOnnx,
+  getNsfwSession,
+} from "./nsfwClassifier.ts";
 import {
   detectPersonsYolo,
   getPersonDetectorSession,
@@ -192,16 +196,11 @@ export function resolveYoloThreshold(strictness: number): number {
   return Math.max(0.22, 0.36 - strictness * 0.14);
 }
 
-// Classify multiple bitmaps sequentially on the shared MobileNetV4 ONNX session
-export async function classifyNsfwBatch(
+// Classify multiple bitmaps and all their crops in a single batched MobileNetV4 pass
+export function classifyNsfwBatch(
   bitmaps: readonly ImageBitmap[],
-  strictness?: number,
 ): Promise<NsfwScores[]> {
-  const scores: NsfwScores[] = [];
-  for (const bitmap of bitmaps) {
-    scores.push(await classifyNsfwOnnx(bitmap, strictness));
-  }
-  return scores;
+  return classifyNsfwBatchOnnx(bitmaps);
 }
 
 interface FaceStageResult {
@@ -449,9 +448,7 @@ async function runPersonInference(
     return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
   }
 
-  const nsfw = settings.blurNsfw
-    ? await classifyNsfwOnnx(bitmap, settings.strictness)
-    : ZERO_NSFW;
+  const nsfw = settings.blurNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
   if (settings.blurNsfw) stagesRun |= STAGE_NSFW;
 
   const runYolo = await shouldRunYoloStage({
@@ -539,7 +536,7 @@ async function runInference(
         : {
             raw: {
               nsfw: settings.blurNsfw
-                ? await classifyNsfwOnnx(bitmap, settings.strictness)
+                ? await classifyNsfwOnnx(bitmap)
                 : ZERO_NSFW,
               faces: [],
             },

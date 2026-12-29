@@ -43,12 +43,12 @@ async function verifyModelShape(check: ModelCheck): Promise<number> {
 
 describe("bundled ONNX model inference smoke", () => {
   it("runs NSFW MobileNetV4, SCRFD, GenderAge, Head MobileNetV4, and YOLOv10n cleanly", async () => {
-    // Verify single-image NSFW [3,224,224] -> [1,5] and SCRFD 640x640 -> 9 outputs
+    // Verify batched NSFW [4,3,224,224] -> [4,5] and SCRFD 640x640 -> 9 outputs
     await verifyModelShape({
       file: "nsfw_mobilenetv4.onnx",
-      inputShape: [3, 224, 224],
+      inputShape: [4, 3, 224, 224],
       fillValue: 0.5,
-      expectedOutDims: [1, 5],
+      expectedOutDims: [4, 5],
     });
     const scrfdOutputs = await verifyModelShape({
       file: "det_500m.onnx",

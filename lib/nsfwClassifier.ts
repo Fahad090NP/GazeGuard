@@ -1,17 +1,17 @@
-// MobileNetV4 ONNX NSFW classifier with aspect-aware multi-crop coverage on wide/tall media.
+// Batched MobileNetV4 FP16 ONNX NSFW classifier with aspect-aware multi-crop coverage.
 
 import * as ort from "onnxruntime-web/webgpu";
 
-import { evaluateNsfw } from "./classifier.ts";
 import { MODEL_INPUT_SIZE, ZERO_NSFW } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 import type { NsfwScores } from "./types.ts";
 
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
+const NSFW_STRIDE = 3 * NSFW_PLANE;
 const NSFW_INV_255 = 1 / 255;
 const MULTI_CROP_ASPECT_THRESHOLD = 1.25;
 const MAX_NSFW_CROPS = 16;
-const nsfwChwBuffer = new Float32Array(3 * NSFW_PLANE);
+let nsfwBatchBuffer = new Float32Array(4 * NSFW_STRIDE);
 
 let nsfwSessionPromise: Promise<ort.InferenceSession> | undefined;
 let nsfwCanvas: HTMLCanvasElement | undefined;
@@ -32,7 +32,15 @@ function getNsfwSurface(): CanvasRenderingContext2D {
   return nsfwCtx;
 }
 
-// Lazily load and cache the local MobileNetV4 NSFW ONNX session
+function getNsfwBatchBuffer(count: number): Float32Array {
+  const needed = count * NSFW_STRIDE;
+  if (nsfwBatchBuffer.length < needed) {
+    nsfwBatchBuffer = new Float32Array(needed);
+  }
+  return nsfwBatchBuffer.subarray(0, needed);
+}
+
+// Lazily load and cache the local FP16 dynamic-batch MobileNetV4 NSFW ONNX session
 export function getNsfwSession(): Promise<ort.InferenceSession> {
   nsfwSessionPromise ??= createOrtSession(
     "/models/nsfw_mobilenetv4.onnx",
@@ -69,8 +77,6 @@ export function computeNsfwCropWindows(
 
   const horizontal = srcW >= srcH;
   const count = Math.min(MAX_NSFW_CROPS, Math.ceil(aspect));
-
-  // Extreme panoramas compress along the long axis so every pixel stays classified
   const along = Math.max(short, long / count);
   const crossOffset = horizontal ? (srcH - short) / 2 : (srcW - short) / 2;
   const step = (long - along) / (count - 1);
@@ -87,14 +93,15 @@ export function computeNsfwCropWindows(
   return windows;
 }
 
-// Build a [3, 224, 224] RGB tensor in [0, 1] because the ONNX graph embeds ImageNet normalization
-function buildNsfwCropTensor(
-  bitmap: ImageBitmap | HTMLCanvasElement,
-  crop: NsfwCropWindow,
-): ort.Tensor {
-  const ctx = getNsfwSurface();
-
-  // Fill neutral gray so transparent PNG/WebP alpha never turns solid black or leaks previous crops
+// Fill neutral gray before each crop so transparent PNG/WebP alpha never turns black or bleeds
+function renderNsfwCropInto(input: {
+  ctx: CanvasRenderingContext2D;
+  bitmap: ImageBitmap | HTMLCanvasElement;
+  crop: NsfwCropWindow;
+  target: Float32Array;
+  baseOffset: number;
+}): void {
+  const { ctx, bitmap, crop, target, baseOffset } = input;
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   ctx.drawImage(
@@ -109,33 +116,27 @@ function buildNsfwCropTensor(
     MODEL_INPUT_SIZE,
   );
 
+  // Convert RGBA canvas bytes into CHW [0..1] floats expected by the ONNX graph
   const { data } = ctx.getImageData(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
-  const chw = nsfwChwBuffer;
-
   let offset = 0;
   for (let i = 0; i < NSFW_PLANE; i += 1) {
-    chw[i + 0] = (data[offset + 0] ?? 0) * NSFW_INV_255;
-    chw[NSFW_PLANE + i] = (data[offset + 1] ?? 0) * NSFW_INV_255;
-    chw[NSFW_PLANE * 2 + i] = (data[offset + 2] ?? 0) * NSFW_INV_255;
+    target[baseOffset + i] = (data[offset + 0] ?? 0) * NSFW_INV_255;
+    target[baseOffset + NSFW_PLANE + i] =
+      (data[offset + 1] ?? 0) * NSFW_INV_255;
+    target[baseOffset + NSFW_PLANE * 2 + i] =
+      (data[offset + 2] ?? 0) * NSFW_INV_255;
     offset += 4;
   }
-
-  return new ort.Tensor("float32", chw, [
-    3,
-    MODEL_INPUT_SIZE,
-    MODEL_INPUT_SIZE,
-  ]);
 }
 
-function softmaxNsfwLogits(logits: Float32Array): NsfwScores {
-  const l0 = logits.at(0) ?? 0;
-  const l1 = logits.at(1) ?? 0;
-  const l2 = logits.at(2) ?? 0;
-  const l3 = logits.at(3) ?? 0;
-  const l4 = logits.at(4) ?? 0;
+function softmaxNsfwLogits(logits: Float32Array, base: number): NsfwScores {
+  const l0 = logits.at(base + 0) ?? 0;
+  const l1 = logits.at(base + 1) ?? 0;
+  const l2 = logits.at(base + 2) ?? 0;
+  const l3 = logits.at(base + 3) ?? 0;
+  const l4 = logits.at(base + 4) ?? 0;
   const maxLogit = Math.max(l0, l1, l2, l3, l4);
 
-  // Exponentiate relative to max logit for numerical stability
   const e0 = Math.exp(l0 - maxLogit);
   const e1 = Math.exp(l1 - maxLogit);
   const e2 = Math.exp(l2 - maxLogit);
@@ -156,13 +157,37 @@ function nsfwRiskScore(scores: NsfwScores): number {
   return scores.porn * 1.4 + scores.hentai * 1.4 + scores.sexy;
 }
 
-async function runSingleNsfwCrop(
+interface PendingCrop {
+  bitmap: ImageBitmap | HTMLCanvasElement;
+  crop: NsfwCropWindow;
+  ownerIndex: number;
+}
+
+// Run one batched ONNX forward pass over all supplied image crops simultaneously
+async function runNsfwCropBatch(
   session: ort.InferenceSession,
-  bitmap: ImageBitmap | HTMLCanvasElement,
-  crop: NsfwCropWindow,
-): Promise<NsfwScores> {
+  items: readonly PendingCrop[],
+): Promise<NsfwScores[]> {
+  if (items.length === 0) return [];
+  const ctx = getNsfwSurface();
+  const chw = getNsfwBatchBuffer(items.length);
+  for (const [idx, item] of items.entries()) {
+    renderNsfwCropInto({
+      ctx,
+      bitmap: item.bitmap,
+      crop: item.crop,
+      target: chw,
+      baseOffset: idx * NSFW_STRIDE,
+    });
+  }
+
   const inputName = session.inputNames[0] ?? "input";
-  const tensor = buildNsfwCropTensor(bitmap, crop);
+  const tensor = new ort.Tensor("float32", chw, [
+    items.length,
+    3,
+    MODEL_INPUT_SIZE,
+    MODEL_INPUT_SIZE,
+  ]);
   let outputTensor: ort.Tensor | undefined;
 
   try {
@@ -171,33 +196,46 @@ async function runSingleNsfwCrop(
     if (!outputTensor) {
       throw new Error("NSFW ONNX session returned no output tensor");
     }
-    return softmaxNsfwLogits(outputTensor.data as Float32Array);
+    const logits = outputTensor.data as Float32Array;
+    return items.map((_, idx) => softmaxNsfwLogits(logits, idx * 5));
   } finally {
     outputTensor?.dispose();
     tensor.dispose();
   }
 }
 
-// Classify a bitmap using worst-case risk across aspect-covering crops so outer thirds never leak
-export async function classifyNsfwOnnx(
-  bitmap: ImageBitmap | HTMLCanvasElement,
-  strictness?: number,
-): Promise<NsfwScores> {
+// Classify multiple bitmaps and all their aspect-covering crops in batched forward passes
+export async function classifyNsfwBatchOnnx(
+  bitmaps: readonly (ImageBitmap | HTMLCanvasElement)[],
+): Promise<NsfwScores[]> {
+  if (bitmaps.length === 0) return [];
   const session = await getNsfwSession();
-  const crops = computeNsfwCropWindows(bitmap.width, bitmap.height);
-  let worst: NsfwScores | undefined;
-
-  for (const crop of crops) {
-    const scores = await runSingleNsfwCrop(session, bitmap, crop);
-    if (!worst || nsfwRiskScore(scores) > nsfwRiskScore(worst)) {
-      worst = scores;
+  const crops: PendingCrop[] = [];
+  for (const [ownerIndex, bitmap] of bitmaps.entries()) {
+    for (const crop of computeNsfwCropWindows(bitmap.width, bitmap.height)) {
+      crops.push({ bitmap, crop, ownerIndex });
     }
-
-    // Early-exit remaining crops once active policy or high explicit confidence already triggers
-    const policyHit =
-      strictness !== undefined && evaluateNsfw(scores, strictness).matched;
-    if (policyHit || scores.porn + scores.hentai >= 0.45) break;
   }
 
-  return worst ?? ZERO_NSFW;
+  const scores = await runNsfwCropBatch(session, crops);
+  const worstByOwner = Array.from<NsfwScores | undefined>({
+    length: bitmaps.length,
+  });
+  for (const [idx, item] of crops.entries()) {
+    const score = scores.at(idx);
+    if (!score) continue;
+    const prev = worstByOwner.at(item.ownerIndex);
+    if (!prev || nsfwRiskScore(score) > nsfwRiskScore(prev)) {
+      worstByOwner.splice(item.ownerIndex, 1, score);
+    }
+  }
+  return worstByOwner.map((entry) => entry ?? ZERO_NSFW);
+}
+
+// Classify a single bitmap using one batched forward pass across all its aspect-covering crops
+export async function classifyNsfwOnnx(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+): Promise<NsfwScores> {
+  const results = await classifyNsfwBatchOnnx([bitmap]);
+  return results.at(0) ?? ZERO_NSFW;
 }

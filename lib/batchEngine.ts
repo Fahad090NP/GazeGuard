@@ -397,7 +397,7 @@ async function resolveBatchCells(input: {
 
   // Run NSFW only for cells not already confirmed by face policy
   const nsfwResults = input.settings.blurNsfw
-    ? await classifyNsfwBatch(uncertainBitmaps, input.settings.strictness)
+    ? await classifyNsfwBatch(uncertainBitmaps)
     : uncertainBitmaps.map(() => ZERO_NSFW);
 
   const needYoloIndices: number[] = [];
@@ -478,7 +478,7 @@ async function runSingleBitmapFallback(
   }
 
   const nsfw = settings.blurNsfw
-    ? await classifyNsfwBatch([bitmap], settings.strictness)
+    ? await classifyNsfwBatch([bitmap])
     : [ZERO_NSFW];
   const nsfwScore = nsfw.at(0) ?? ZERO_NSFW;
   if (settings.blurNsfw) stagesRun |= STAGE_NSFW;
@@ -529,7 +529,7 @@ async function runBatchInference(
 
   if (!needsPeople) {
     const nsfwScores = settings.blurNsfw
-      ? await classifyNsfwBatch(bitmaps, settings.strictness)
+      ? await classifyNsfwBatch(bitmaps)
       : bitmaps.map(() => ZERO_NSFW);
     const mask = settings.blurNsfw ? STAGE_NSFW : 0;
     return nsfwScores.map((nsfw) => ({
