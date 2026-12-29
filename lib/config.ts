@@ -95,47 +95,6 @@ export const OVERLAY_TOKENS = {
   darkRegionTint: "rgba(15, 23, 42, 0.56)",
 } as const;
 
-export const UI_TEXT = {
-  appName: "GazeGuard",
-  statusActive: "Active",
-  statusPaused: "Paused",
-  statusWhitelisted: "Whitelisted",
-  engineWebGpu: "WebGPU",
-  engineWasm: "WASM",
-  engineLoading: "Warming",
-  engineError: "Error",
-  pause: "Pause",
-  resume: "Resume",
-  skipSite: "Skip Site",
-  enableHere: "Enable Here",
-  rescanPage: "Re-scan",
-  rescanDone: "Done",
-  reloadTab: "Reload",
-  reloadHint: "Reload tab to activate",
-  pausedBanner: "Protection is paused — media is not being blurred.",
-  resetStats: "Reset Stats",
-  resetDefaults: "Reset Defaults",
-  resetDone: "Reset!",
-  addSite: "Add",
-  addSitePlaceholder: "example.com",
-  siteAlreadyAdded: "Already in skipped sites",
-  siteInvalid: "Enter a valid domain (e.g. example.com)",
-  pageBlurred: "blurred here",
-  shortcuts: "Alt+G: Pause • Alt+Click: Reveal",
-  customPreset: "Custom",
-  advancedTuning: "Advanced Tuning",
-  remove: "Remove",
-  statScanned: "Scanned",
-  statBlurred: "Blurred",
-  statCache: "Cache",
-  statAvgLatency: "Avg / Item",
-  skippedSites: "Skipped Sites",
-  menuToggleSite: "Toggle GazeGuard on this site",
-  menuToggleMode: "Switch Blur Mode (Full / Region)",
-  menuTogglePause: "Pause / Resume GazeGuard",
-  menuRevealMedia: "Reveal / Hide this media",
-} as const;
-
 // Single control descriptor table drives both popup sliders and storage sanitization
 export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
   {
@@ -199,17 +158,18 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
 export const TOGGLE_ITEMS: readonly {
   key: BooleanSettingKey;
   label: string;
+  resetsPreset: boolean;
 }[] = [
-  { key: "blurFemaleFaces", label: "Female Faces" },
-  { key: "blurMaleFaces", label: "Male Faces" },
-  { key: "blurNsfw", label: "NSFW" },
-  { key: "blurImages", label: "Images" },
-  { key: "blurVideos", label: "Videos" },
-  { key: "blurBackgrounds", label: "Backgrounds" },
-  { key: "grayscale", label: "Grayscale" },
-  { key: "blurryStart", label: "Blurry Start" },
-  { key: "revealImagesOnHover", label: "Hover Images" },
-  { key: "revealVideosOnHover", label: "Hover Videos" },
+  { key: "blurFemaleFaces", label: "Women", resetsPreset: true },
+  { key: "blurMaleFaces", label: "Men", resetsPreset: true },
+  { key: "blurNsfw", label: "NSFW", resetsPreset: true },
+  { key: "blurImages", label: "Images", resetsPreset: false },
+  { key: "blurVideos", label: "Videos", resetsPreset: false },
+  { key: "blurBackgrounds", label: "Backgrounds", resetsPreset: false },
+  { key: "grayscale", label: "Grayscale", resetsPreset: false },
+  { key: "blurryStart", label: "Blurry Start", resetsPreset: true },
+  { key: "revealImagesOnHover", label: "Hover Images", resetsPreset: false },
+  { key: "revealVideosOnHover", label: "Hover Videos", resetsPreset: false },
 ];
 
 export const PRESET_LIST: readonly {

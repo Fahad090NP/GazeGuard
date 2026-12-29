@@ -45,16 +45,34 @@ export function isHostnameWhitelisted(
   });
 }
 
-const VALID_LABEL_PATTERN = /^[a-z0-9-]+$/;
-const VALID_IPV6_PATTERN = /^\[[0-9a-f:]+\]$/;
+function isValidDomainLabel(label: string): boolean {
+  return (
+    label.length > 0 &&
+    label.length <= 63 &&
+    !label.startsWith("-") &&
+    !label.endsWith("-") &&
+    /^[a-z0-9-]+$/.test(label)
+  );
+}
+
+function isValidIpv6Literal(host: string): boolean {
+  if (!host.startsWith("[") || !host.endsWith("]")) return false;
+  const inner = host.slice(1, -1);
+  if (!inner.includes(":") || inner.includes(":::")) return false;
+  const groups = inner.split(":");
+  return (
+    groups.length >= 3 &&
+    groups.length <= 8 &&
+    groups.every((g) => g.length <= 4 && /^[0-9a-f]*$/.test(g))
+  );
+}
 
 // Accept normalized public domains, IPv4 addresses, and bracketed IPv6 literals
 export function isValidWhitelistHost(host: string): boolean {
-  if (VALID_IPV6_PATTERN.test(host)) return true;
+  if (isValidIpv6Literal(host)) return true;
   const labels = host.split(".");
   return (
-    labels.length >= 2 &&
-    labels.every((label) => VALID_LABEL_PATTERN.test(label))
+    labels.length >= 2 && labels.every((label) => isValidDomainLabel(label))
   );
 }
 

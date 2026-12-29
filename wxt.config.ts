@@ -28,7 +28,7 @@ export default defineConfig({
     description:
       "Privacy-first local AI filter that blurs women, faces, and NSFW content in images and videos—100% offline, zero tracking.",
     minimum_chrome_version: "137",
-    permissions: ["storage", "offscreen", "contextMenus"],
+    permissions: ["storage", "offscreen", "contextMenus", "alarms"],
     host_permissions: ["*://*/*"],
     commands: {
       "toggle-pause": {

@@ -168,8 +168,15 @@ function SiteRuleControls({
   onClear: () => void;
 }>): ReactElement {
   const hasOverride = Boolean(profile && Object.keys(profile).length > 0);
+  const [open, setOpen] = useState(hasOverride);
   return (
-    <details className="gg-details" open={hasOverride}>
+    <details
+      className="gg-details"
+      open={open}
+      onToggle={(event) => {
+        setOpen(event.currentTarget.open);
+      }}
+    >
       <summary className="gg-summary">
         {strings.siteOverride}
         {hasOverride ? " •" : ""}
@@ -269,7 +276,7 @@ export function ActiveSiteCard({
             type="button"
             className="gg-btn gg-btn-compact"
             disabled={disabled}
-            aria-live="polite"
+            aria-live="polite" // Announce rescan completion to assistive tech
             onClick={onRescan}
           >
             {actionLabel}
@@ -286,6 +293,7 @@ export function ActiveSiteCard({
       </div>
       {isWhitelisted ? undefined : (
         <SiteRuleControls
+          key={host}
           profile={siteProfile}
           disabled={disabled}
           strings={strings}
@@ -307,7 +315,7 @@ export function StatsCard({
 }>): ReactElement {
   const cacheRate =
     stats.scanned > 0
-      ? `${String(Math.round((stats.cacheHits / stats.scanned) * 100))}%`
+      ? `${String(Math.min(100, Math.round((stats.cacheHits / stats.scanned) * 100)))}%`
       : "0%";
   const latencyLabel =
     stats.scanned > 0 && stats.avgLatencyMs === 0
@@ -466,6 +474,19 @@ function getToggleLabel(
   return labels.get(key) ?? key;
 }
 
+function isToggleDisabled(
+  key: BooleanSettingKey,
+  settings: GazeGuardSettings,
+  disabled: boolean,
+): boolean {
+  if (disabled) return true;
+  if (key === "blurBackgrounds" || key === "revealImagesOnHover") {
+    return !settings.blurImages;
+  }
+  if (key === "revealVideosOnHover") return !settings.blurVideos;
+  return key === "grayscale" && settings.blurStyle === "solid";
+}
+
 // Render two-column feature toggles with coupled disabled states
 function ToggleGrid({
   settings,
@@ -481,10 +502,7 @@ function ToggleGrid({
   return (
     <div className="gg-grid">
       {TOGGLE_ITEMS.map((item) => {
-        const isDisabled =
-          disabled ||
-          (item.key === "blurBackgrounds" && !settings.blurImages) ||
-          (item.key === "grayscale" && settings.blurStyle === "solid");
+        const isDisabled = isToggleDisabled(item.key, settings, disabled);
         const tip =
           item.key === "blurryStart" ? strings.tipBlurryStart : undefined;
         return (
@@ -509,6 +527,12 @@ function ToggleGrid({
   );
 }
 
+function hasAnyDetectionEnabled(settings: GazeGuardSettings): boolean {
+  return (
+    settings.blurFemaleFaces || settings.blurMaleFaces || settings.blurNsfw
+  );
+}
+
 // Disable sliders whose backing feature or blur style is inactive
 function isSliderDisabled(
   key: SliderDescriptor["key"],
@@ -521,12 +545,10 @@ function isSliderDisabled(
     return !settings.revealImagesOnHover && !settings.revealVideosOnHover;
   }
   if (key === "blurRadiusPx") return settings.blurStyle === "solid";
-  if (key === "strictness") {
-    return (
-      !settings.blurFemaleFaces && !settings.blurMaleFaces && !settings.blurNsfw
-    );
+  if (key === "minMediaSizePx") {
+    return !settings.blurImages && !settings.blurVideos;
   }
-  return false;
+  return !hasAnyDetectionEnabled(settings);
 }
 
 // Render slider groups from the canonical descriptor table with coupled disabled states

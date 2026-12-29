@@ -1,11 +1,13 @@
 // Background service worker managing offscreen lifecycle, per-tab badges, stats, and menus.
 
-import { BADGE_COLORS, UI_TEXT } from "@/lib/config.ts";
+import { BADGE_COLORS } from "@/lib/config.ts";
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
+import { detectUiLocale, getUiStrings } from "@/lib/i18n.ts";
 import {
   isProtectionPaused,
   loadSettings,
   loadStats,
+  sanitizeSettings,
   saveSettings,
   saveStats,
   toggleWhitelistHost,
@@ -28,6 +30,8 @@ const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
 const MENU_TOGGLE_MODE = "gazeguard-toggle-mode";
 const MENU_REVEAL_MEDIA = "gazeguard-reveal-media";
+const SNOOZE_ALARM_NAME = "gazeguard-snooze-resume";
+const TAB_COUNTS_SESSION_KEY = "gazeguard:tabBlurredCounts";
 const EWMA_WARM_THRESHOLD = 20;
 
 let offscreenCreating: Promise<void> | undefined;
@@ -39,8 +43,39 @@ let settingsGeneration = 0;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
 let statsWriteQueue: Promise<void> = Promise.resolve();
 let settingsWriteQueue: Promise<void> = Promise.resolve();
+let menuQueue: Promise<void> = Promise.resolve();
 const tabBlurredCounts = new Map<number, number>();
-let snoozeResumeTimer: ReturnType<typeof setTimeout> | undefined;
+let tabCountsLoaded: Promise<void> | undefined;
+
+function ensureTabCountsLoaded(): Promise<void> {
+  tabCountsLoaded ??= browser.storage.session
+    .get(TAB_COUNTS_SESSION_KEY)
+    .then((result) => {
+      const raw = Reflect.get(result, TAB_COUNTS_SESSION_KEY) as
+        Record<string, unknown> | undefined;
+      if (!raw || typeof raw !== "object") return;
+      for (const [k, v] of Object.entries(raw)) {
+        const id = Number.parseInt(k, 10);
+        if (typeof v === "number" && v >= 0 && Number.isSafeInteger(id)) {
+          tabBlurredCounts.set(id, v);
+        }
+      }
+    })
+    .catch((error: unknown) => {
+      console.warn("background: session tab count restore failed", error);
+    });
+  return tabCountsLoaded;
+}
+
+function persistTabCounts(): void {
+  const payload: Record<string, number> = {};
+  for (const [tabId, count] of tabBlurredCounts) {
+    if (count > 0) Reflect.set(payload, String(tabId), count);
+  }
+  trackTask("persistTabCounts", () =>
+    browser.storage.session.set({ [TAB_COUNTS_SESSION_KEY]: payload }),
+  );
+}
 
 interface StatsDelta {
   scanned: number;
@@ -115,6 +150,17 @@ async function ensureOffscreenDocument(forceVerify = false): Promise<void> {
           justification:
             "Decode image blobs via createImageBitmap/canvas and run local WebGPU/WASM vision models for media filtering.",
         })
+        .catch(async (error: unknown) => {
+          // Tolerate benign single-document race when another wake beat createDocument
+          const detail = error instanceof Error ? error.message : String(error);
+          if (
+            /single offscreen document/i.test(detail) &&
+            (await hasOffscreenDocument())
+          ) {
+            return;
+          }
+          throw error;
+        })
         .finally(() => {
           offscreenCreating = undefined;
         });
@@ -136,6 +182,7 @@ async function sendToOffscreen<T>(
   settings?: GazeGuardSettings,
 ): Promise<T | undefined> {
   await ensureOffscreenDocument();
+  const attempted = offscreenReady;
   try {
     const response = await browser.runtime.sendMessage<unknown, T | undefined>({
       target: "offscreen",
@@ -149,8 +196,10 @@ async function sendToOffscreen<T>(
       console.warn("background: offscreen message failed, recreating", error);
     }
   }
-  offscreenReady = undefined;
-  offscreenEstablished = false;
+  if (offscreenReady === attempted) {
+    offscreenReady = undefined;
+    offscreenEstablished = false;
+  }
   await ensureOffscreenDocument(true);
   return browser.runtime.sendMessage<unknown, T | undefined>({
     target: "offscreen",
@@ -202,18 +251,17 @@ function mutateSettings(
 }
 
 function scheduleSnoozeResume(settings: GazeGuardSettings): void {
-  if (snoozeResumeTimer !== undefined) {
-    clearTimeout(snoozeResumeTimer);
-    snoozeResumeTimer = undefined;
-  }
   const remaining = settings.snoozeUntilMs - Date.now();
-  if (remaining <= 0) return;
-  snoozeResumeTimer = setTimeout(
-    () => {
-      snoozeResumeTimer = undefined;
-      trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
-    },
-    Math.min(remaining + 200, 65 * 60 * 1000),
+  if (remaining <= 0 || settings.status !== "active") {
+    trackTask("clearSnoozeAlarm", () =>
+      browser.alarms.clear(SNOOZE_ALARM_NAME),
+    );
+    return;
+  }
+  trackTask("createSnoozeAlarm", () =>
+    browser.alarms.create(SNOOZE_ALARM_NAME, {
+      when: Date.now() + remaining + 200,
+    }),
   );
 }
 
@@ -317,6 +365,7 @@ async function updateActionBadge(
   tabId?: number,
   knownUrl?: string,
 ): Promise<void> {
+  await ensureTabCountsLoaded();
   const settings = await getSettings();
   if (isProtectionPaused(settings)) {
     await applyTabBadge(tabId, "OFF", BADGE_COLORS.paused);
@@ -344,6 +393,11 @@ async function updateActionBadge(
 
 // Refresh every active tab's badge when global settings or whitelist change
 async function refreshActiveTabBadges(): Promise<void> {
+  await ensureTabCountsLoaded();
+  const settings = await getSettings();
+  if (!isProtectionPaused(settings)) {
+    await applyTabBadge(undefined, "", BADGE_COLORS.active);
+  }
   const activeTabs = await browser.tabs.query({ active: true });
   if (activeTabs.length === 0) {
     await updateActionBadge();
@@ -356,36 +410,40 @@ async function refreshActiveTabBadges(): Promise<void> {
 
 const WEB_DOCUMENT_PATTERNS = ["*://*/*"];
 
-// Register HTTP(S)-only right-click menus for reveal, whitelist, blur mode, and pause controls
+// Register localized HTTP(S)-only right-click menus serialized to avoid duplicate-ID races
 function registerContextMenus(): void {
-  trackTask("registerContextMenus", () =>
-    browser.contextMenus.removeAll().then(() => {
+  const strings = getUiStrings(detectUiLocale());
+  menuQueue = menuQueue
+    .then(async () => {
+      await browser.contextMenus.removeAll();
       browser.contextMenus.create({
         id: MENU_REVEAL_MEDIA,
-        title: UI_TEXT.menuRevealMedia,
+        title: strings.menuRevealMedia,
         contexts: ["image", "video", "page"],
         documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_SITE,
-        title: UI_TEXT.menuToggleSite,
+        title: strings.menuToggleSite,
         contexts: ["page", "image", "video"],
         documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_MODE,
-        title: UI_TEXT.menuToggleMode,
+        title: strings.menuToggleMode,
         contexts: ["page", "image", "video"],
         documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
       browser.contextMenus.create({
         id: MENU_TOGGLE_PAUSE,
-        title: UI_TEXT.menuTogglePause,
+        title: strings.menuTogglePause,
         contexts: ["page", "image", "video"],
         documentUrlPatterns: WEB_DOCUMENT_PATTERNS,
       });
-    }),
-  );
+    })
+    .catch((error: unknown) => {
+      console.warn("background: registerContextMenus failed", error);
+    });
 }
 
 async function toggleSiteWhitelist(
@@ -438,7 +496,6 @@ async function handleContextMenuClick(input: {
       status: isProtectionPaused(current) ? "active" : "paused",
       snoozeUntilMs: 0,
     }));
-    await refreshActiveTabBadges();
     return;
   }
   if (input.menuItemId === MENU_TOGGLE_MODE) {
@@ -461,7 +518,6 @@ async function handleCommand(command: string): Promise<void> {
       status: isProtectionPaused(current) ? "active" : "paused",
       snoozeUntilMs: 0,
     }));
-    await refreshActiveTabBadges();
     return;
   }
   if (command === "toggle-blur-mode") {
@@ -491,23 +547,60 @@ const HANDLED_MESSAGE_TYPES = new Set([
   "resetStats",
 ]);
 
-// Query current offscreen engine status, defaulting to loading while warming up
+// Query current offscreen engine status, surfacing startup/IPC errors explicitly
 async function fetchEngineStatus(): Promise<EngineStatus> {
-  const status = await sendToOffscreen<EngineStatus>({
-    type: "getEngineStatus",
-  });
-  return status ?? { status: "loading", backend: "wasm", cacheSize: 0 };
+  try {
+    const status = await sendToOffscreen<EngineStatus>({
+      type: "getEngineStatus",
+    });
+    return status ?? { status: "loading", backend: "wasm", cacheSize: 0 };
+  } catch (error: unknown) {
+    return {
+      status: "error",
+      backend: "wasm",
+      cacheSize: 0,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
-async function handleStatsReadOrReset(reset: boolean): Promise<GazeGuardStats> {
-  await statsWriteQueue;
-  if (reset) {
-    cachedStats = { ...DEFAULT_STATS };
-    await saveStats(cachedStats);
-    return cachedStats;
+async function notifyOffscreenStats(
+  type: "flushStats" | "resetStats",
+): Promise<void> {
+  if (!(await hasOffscreenDocument())) return;
+  try {
+    await browser.runtime.sendMessage({
+      target: "offscreen",
+      payload: { type },
+    });
+  } catch (error: unknown) {
+    console.warn(`background: offscreen ${type} failed`, error);
   }
-  cachedStats ??= await loadStats();
-  return cachedStats;
+}
+
+function handleStatsReadOrReset(reset: boolean): Promise<GazeGuardStats> {
+  const { promise, resolve, reject } = Promise.withResolvers<GazeGuardStats>();
+  statsWriteQueue = statsWriteQueue
+    .then(async () => {
+      if (reset) {
+        if (statsFlushTimer !== undefined) {
+          clearTimeout(statsFlushTimer);
+          statsFlushTimer = undefined;
+        }
+        await notifyOffscreenStats("resetStats"); // Drop buffered deltas before zeroing persisted counters
+        cachedStats = { ...DEFAULT_STATS };
+        await saveStats(cachedStats);
+        resolve(cachedStats);
+        return;
+      }
+      await notifyOffscreenStats("flushStats");
+      cachedStats ??= await loadStats();
+      resolve(cachedStats);
+    })
+    .catch((error: unknown) => {
+      reject(error);
+    });
+  return promise;
 }
 
 // Route background lifecycle, warmup retry, stats, and fallback analysis IPC messages
@@ -545,6 +638,7 @@ function handleReportBlurredCount(sender: unknown, count: unknown): void {
   const safeCount = Math.max(0, Math.round(count));
   if (tabBlurredCounts.get(senderTabId) === safeCount) return;
   tabBlurredCounts.set(senderTabId, safeCount);
+  persistTabCounts();
   trackTask("updateActionBadge", () => updateActionBadge(senderTabId));
 }
 
@@ -562,14 +656,26 @@ export default defineBackground(() => {
 
   browser.runtime.onInstalled.addListener(() => {
     registerContextMenus();
-    trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
+    trackTask("armSnooze", async () => {
+      scheduleSnoozeResume(await getSettings());
+      await refreshActiveTabBadges();
+    });
     startOffscreen();
   });
 
   browser.runtime.onStartup.addListener(() => {
     registerContextMenus();
-    trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
+    trackTask("armSnooze", async () => {
+      scheduleSnoozeResume(await getSettings());
+      await refreshActiveTabBadges();
+    });
     startOffscreen();
+  });
+
+  browser.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === SNOOZE_ALARM_NAME) {
+      trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
+    }
   });
 
   // Handle context menu actions and global keyboard shortcuts
@@ -594,11 +700,13 @@ export default defineBackground(() => {
 
   browser.tabs.onRemoved.addListener((tabId) => {
     tabBlurredCounts.delete(tabId);
+    persistTabCounts();
   });
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading") {
       tabBlurredCounts.delete(tabId);
+      persistTabCounts();
     }
     if (changeInfo.url || changeInfo.status === "loading") {
       trackTask("updateActionBadge", () =>
@@ -607,13 +715,19 @@ export default defineBackground(() => {
     }
   });
 
-  browser.runtime.onSuspend.addListener(flushStatsNow);
-
   browser.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
       return;
     }
     settingsGeneration += 1;
+    const change = Reflect.get(changes, SETTINGS_STORAGE_KEY) as
+      { newValue?: unknown } | undefined;
+    if (change?.newValue !== undefined) {
+      cachedSettings = sanitizeSettings(change.newValue);
+      scheduleSnoozeResume(cachedSettings);
+      trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
+      return;
+    }
     cachedSettings = undefined;
     trackTask("refreshActiveTabBadges", async () => {
       scheduleSnoozeResume(await getSettings());

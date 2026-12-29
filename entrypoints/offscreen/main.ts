@@ -24,19 +24,22 @@ import type {
   LookupCacheBatchResponse,
 } from "@/lib/types.ts";
 
+type OffscreenWorkPayload =
+  AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest;
+
 interface OffscreenEnvelope {
   target?: string;
   payload?:
-    | AnalyzeMediaRequest
-    | AnalyzeBatchRequest
-    | LookupCacheBatchRequest
+    | OffscreenWorkPayload
     | { type: "pingOffscreen" }
     | { type: "getEngineStatus" }
-    | { type: "retryWarmup" };
+    | { type: "retryWarmup" }
+    | { type: "flushStats" }
+    | { type: "resetStats" };
   settings?: GazeGuardSettings;
 }
 
-const STATS_FLUSH_MS = 2500;
+const STATS_FLUSH_MS = 1000; // Flush buffered counters promptly so popup stats stay fresh
 const STATS_FLUSH_COUNT = 20;
 
 let pendingScanned = 0;
@@ -46,13 +49,24 @@ let pendingUncached = 0;
 let pendingLatencySum = 0;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
 
-// Flush buffered offscreen inference metrics to the background worker in one IPC message
-function flushStatsDelta(): void {
+function resetPendingStats(): void {
   if (statsFlushTimer !== undefined) {
     clearTimeout(statsFlushTimer);
     statsFlushTimer = undefined;
   }
-  if (pendingScanned === 0) return;
+  pendingScanned = 0;
+  pendingBlurred = 0;
+  pendingCacheHits = 0;
+  pendingUncached = 0;
+  pendingLatencySum = 0;
+}
+
+// Flush buffered offscreen inference metrics to the background worker in one IPC message
+function flushStatsDelta(): void {
+  if (pendingScanned === 0) {
+    resetPendingStats();
+    return;
+  }
 
   const delta = {
     type: "recordStatsDelta" as const,
@@ -62,11 +76,7 @@ function flushStatsDelta(): void {
     uncachedCount: pendingUncached,
     latencySumMs: pendingLatencySum,
   };
-  pendingScanned = 0;
-  pendingBlurred = 0;
-  pendingCacheHits = 0;
-  pendingUncached = 0;
-  pendingLatencySum = 0;
+  resetPendingStats();
 
   browser.runtime.sendMessage(delta).catch((error: unknown) => {
     console.warn("offscreen: stats delta flush failed", error);
@@ -116,7 +126,7 @@ function bufferCacheProbeStats(
 
 // Dispatch bulk cache probes immediately without awaiting ONNX model warmup
 async function handlePayload(
-  request: AnalyzeMediaRequest | AnalyzeBatchRequest | LookupCacheBatchRequest,
+  request: OffscreenWorkPayload,
   settings: GazeGuardSettings = DEFAULT_SETTINGS,
 ): Promise<
   AnalyzeMediaResponse | AnalyzeBatchResponse | LookupCacheBatchResponse
@@ -188,6 +198,34 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) flushOnUnload();
 });
 
+function handleControlMessage(
+  type: string,
+  sendResponse: (response: unknown) => void,
+): boolean {
+  if (type === "pingOffscreen" || type === "flushStats") {
+    if (type === "flushStats") flushStatsDelta();
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (type === "resetStats") {
+    resetPendingStats(); // Clear pending counters when user resets stats
+    sendResponse({ ok: true });
+    return true;
+  }
+  if (type === "getEngineStatus") {
+    sendResponse(getEngineStatus());
+    return true;
+  }
+  if (type === "retryWarmup") {
+    retryInferenceWarmup().catch((error: unknown) => {
+      console.error("GazeGuard offscreen retry warmup failed", error);
+    });
+    sendResponse(getEngineStatus());
+    return true;
+  }
+  return false;
+}
+
 // Register listener immediately so early cache probes and media batches resolve cleanly during warmup
 browser.runtime.onMessage.addListener(
   (
@@ -198,29 +236,15 @@ browser.runtime.onMessage.addListener(
     const senderId = (sender as { id?: string } | undefined)?.id;
     if (senderId && senderId !== browser.runtime.id) return false;
     const envelope = message as OffscreenEnvelope | undefined;
-    if (envelope?.target !== "offscreen" || !envelope.payload) {
+    if (
+      envelope?.target !== "offscreen" ||
+      !envelope.payload ||
+      handleControlMessage(envelope.payload.type, sendResponse)
+    ) {
       return false;
     }
 
-    if (envelope.payload.type === "pingOffscreen") {
-      sendResponse({ ok: true });
-      return false;
-    }
-
-    if (envelope.payload.type === "getEngineStatus") {
-      sendResponse(getEngineStatus());
-      return false;
-    }
-
-    if (envelope.payload.type === "retryWarmup") {
-      retryInferenceWarmup().catch((error: unknown) => {
-        console.error("GazeGuard offscreen retry warmup failed", error);
-      });
-      sendResponse(getEngineStatus());
-      return false;
-    }
-
-    const payload = envelope.payload;
+    const payload = envelope.payload as OffscreenWorkPayload;
     handlePayload(payload, envelope.settings)
       .then((result) => {
         sendResponse(result);

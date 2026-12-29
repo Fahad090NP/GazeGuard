@@ -4,7 +4,7 @@
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
-import { UI_TEXT } from "@/lib/config.ts";
+import { TOGGLE_ITEMS } from "@/lib/config.ts";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_STATS,
@@ -18,11 +18,13 @@ import {
 } from "@/lib/i18n.ts";
 import {
   type BooleanSettingKey,
+  findMatchingSiteProfile,
   getBooleanSetting,
   isProtectionPaused,
   isValidStats,
   loadSettings,
   loadStats,
+  sanitizeSettings,
   saveSettings,
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
@@ -129,17 +131,23 @@ function useEngineStatus(): {
   retry: () => void;
 } {
   const [engine, setEngine] = useState<EngineStatus | undefined>();
+  const inFlightRef = useRef(false);
   const engineStatus = engine?.status;
 
   useEffect(() => {
     let active = true;
     const poll = (): void => {
+      if (inFlightRef.current) return;
+      inFlightRef.current = true;
       browser.runtime
         .sendMessage<{ type: string }, unknown>({ type: "getEngineStatus" })
         .then((res) => {
           if (active && isEngineStatus(res)) setEngine(res);
         })
-        .catch(logFailure("getEngineStatus"));
+        .catch(logFailure("getEngineStatus"))
+        .finally(() => {
+          inFlightRef.current = false;
+        });
     };
     poll();
     if (engineStatus !== undefined && engineStatus !== "loading") {
@@ -176,7 +184,10 @@ function useEngineStatus(): {
 
 // Query browser keyboard shortcut bindings dynamically from the manifest commands API
 function useShortcutSummary(strings: LocalizedStrings): string {
-  const [summary, setSummary] = useState<string>(UI_TEXT.shortcuts);
+  const revealHint = `Alt+Click: ${strings.shortcutReveal}`;
+  const [summary, setSummary] = useState<string>(
+    `Alt+G: ${strings.shortcutPause} • ${revealHint}`,
+  );
   useEffect(() => {
     browser.commands
       .getAll()
@@ -190,10 +201,11 @@ function useShortcutSummary(strings: LocalizedStrings): string {
         if (mode?.shortcut) {
           parts.push(`${mode.shortcut}: ${strings.shortcutMode}`);
         }
-        if (parts.length > 0) setSummary(parts.join(" • "));
+        parts.push(revealHint);
+        setSummary(parts.join(" • "));
       })
       .catch(logFailure("commands.getAll"));
-  }, [strings.shortcutMode, strings.shortcutPause]);
+  }, [revealHint, strings.shortcutMode, strings.shortcutPause]);
   return summary;
 }
 
@@ -262,6 +274,43 @@ function formatSnoozeTime(ms: number, locale: string): string {
   });
 }
 
+function pollTabProbe(
+  tabId: number,
+  isAlive: () => boolean,
+  onState: (next: TabProbeResult) => void,
+): void {
+  probeActiveTab(tabId)
+    .then((nextRes) => {
+      if (isAlive()) onState(nextRes);
+    })
+    .catch(logFailure("probeActiveTab"));
+}
+
+function startActiveTabProbe(
+  tabId: number,
+  isAlive: () => boolean,
+  onState: (next: TabProbeResult) => void,
+): () => void {
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  probeActiveTab(tabId)
+    .then((first) => {
+      if (!isAlive()) return;
+      onState(first);
+      if (first.connected) return;
+      retryTimer = setTimeout(() => {
+        pollTabProbe(tabId, isAlive, onState);
+      }, 250);
+    })
+    .catch(logFailure("probeActiveTab"));
+  const interval = setInterval(() => {
+    pollTabProbe(tabId, isAlive, onState);
+  }, 1500);
+  return () => {
+    clearTimeout(retryTimer);
+    clearInterval(interval);
+  };
+}
+
 // Render the GazeGuard popup control panel with i18n, RTL, timed snooze, and live sync
 function App(): ReactElement {
   const locale = detectUiLocale();
@@ -296,6 +345,7 @@ function App(): ReactElement {
     undefined,
   );
   const pendingDraftRef = useRef<GazeGuardSettings | undefined>(undefined);
+  const localWritesRef = useRef(0);
 
   // Keep popup countdown state live while a timed snooze window is active
   useEffect(() => {
@@ -306,7 +356,7 @@ function App(): ReactElement {
       () => {
         setNowMs(Date.now());
       },
-      Math.min(remaining + 100, 60 * 60 * 1000),
+      Math.min(remaining + 200, 65 * 60 * 1000),
     );
     return () => {
       clearTimeout(timer);
@@ -314,29 +364,33 @@ function App(): ReactElement {
   }, [settings.status, settings.snoozeUntilMs]);
 
   useEffect(() => {
+    let active = true;
+    let stopProbe: (() => void) | undefined;
+
     // Hydrate persisted settings, global stats, and active-tab blur counts on mount
     loadSettings()
       .then((loaded) => {
-        setSettings(loaded);
+        if (active) setSettings(loaded);
       })
       .catch(logFailure("loadSettings"))
       .finally(() => {
         hydratedRef.current = true;
-        setHydrated(true);
+        if (active) setHydrated(true);
       });
 
     browser.runtime
       .sendMessage<{ type: string }, unknown>({ type: "getStats" })
       .then((res) => {
-        if (isValidStats(res)) setStats(res);
+        if (active && isValidStats(res)) setStats(res);
       })
       .catch(logFailure("getStats"));
 
     fetchActiveTab()
-      .then(async (info) => {
+      .then((info) => {
+        if (!active) return;
         setActiveTab(info);
         if (info.tabId === undefined || !info.hostname) return;
-        setTabState(await probeActiveTab(info.tabId));
+        stopProbe = startActiveTabProbe(info.tabId, () => active, setTabState);
       })
       .catch(logFailure("fetchActiveTab"));
 
@@ -344,16 +398,30 @@ function App(): ReactElement {
       changes: Record<string, unknown>,
       areaName: string,
     ): void => {
-      if (
-        areaName === "sync" &&
-        Reflect.has(changes, SETTINGS_STORAGE_KEY) &&
-        saveTimerRef.current === undefined
-      ) {
-        // Hydrate persisted settings, global stats, and active-tab blur counts on mount
-        loadSettings().then(setSettings).catch(logFailure("loadSettings"));
+      if (areaName === "sync" && Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
+        if (localWritesRef.current > 0) {
+          localWritesRef.current -= 1; // Skip self-echo from this popup's own save
+          return;
+        }
+        if (saveTimerRef.current !== undefined) return;
+        const change = Reflect.get(changes, SETTINGS_STORAGE_KEY) as
+          { newValue?: unknown } | undefined;
+        if (change?.newValue !== undefined) {
+          setSettings(sanitizeSettings(change.newValue));
+          return;
+        }
+        loadSettings()
+          .then((loaded) => {
+            if (active) setSettings(loaded);
+          })
+          .catch(logFailure("loadSettings"));
       }
       if (areaName === "local" && Reflect.has(changes, STATS_STORAGE_KEY)) {
-        loadStats().then(setStats).catch(logFailure("loadStats"));
+        loadStats()
+          .then((loaded) => {
+            if (active) setStats(loaded);
+          })
+          .catch(logFailure("loadStats"));
       }
     };
 
@@ -363,11 +431,10 @@ function App(): ReactElement {
         saveTimerRef.current = undefined;
       }
       const draft = pendingDraftRef.current;
-      if (!draft) {
-        return;
-      }
+      if (!draft) return;
 
       pendingDraftRef.current = undefined;
+      localWritesRef.current += 1;
       saveSettings(draft).catch(logFailure("saveSettings"));
     };
 
@@ -375,6 +442,8 @@ function App(): ReactElement {
     browser.storage.onChanged.addListener(handleStorageChange);
     globalThis.addEventListener("pagehide", flushPendingDraft);
     return () => {
+      active = false;
+      stopProbe?.();
       flushPendingDraft();
       clearTimeout(rescanTimerRef.current);
       clearTimeout(reprobeTimerRef.current);
@@ -394,6 +463,7 @@ function App(): ReactElement {
     pendingDraftRef.current = undefined;
     setNowMs(Date.now());
     setSettings(next);
+    localWritesRef.current += 1;
     saveSettings(next).catch(logFailure("saveSettings"));
   };
 
@@ -408,13 +478,20 @@ function App(): ReactElement {
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = undefined;
       pendingDraftRef.current = undefined;
+      localWritesRef.current += 1;
       saveSettings(next).catch(logFailure("saveSettings"));
-    }, 100);
+    }, 280);
   };
 
   const toggleBoolean = (key: BooleanSettingKey): void => {
     const current = getBooleanSetting(settings, key);
-    saveImmediate({ ...settings, preset: "custom", [key]: !current });
+    const resetsPreset =
+      TOGGLE_ITEMS.find((item) => item.key === key)?.resetsPreset ?? false;
+    saveImmediate({
+      ...settings,
+      ...(resetsPreset && { preset: "custom" }),
+      [key]: !current,
+    });
   };
 
   const handleAddWhitelist = (
@@ -502,6 +579,7 @@ function App(): ReactElement {
         <button
           type="button"
           disabled={!hydrated}
+          aria-label={strings.snoozeLabel5m}
           className="gg-btn gg-btn-compact"
           onClick={() => {
             handleSnooze(5);
@@ -512,6 +590,7 @@ function App(): ReactElement {
         <button
           type="button"
           disabled={!hydrated}
+          aria-label={strings.snoozeLabel15m}
           className="gg-btn gg-btn-compact"
           onClick={() => {
             handleSnooze(15);
@@ -522,6 +601,7 @@ function App(): ReactElement {
         <button
           type="button"
           disabled={!hydrated}
+          aria-label={strings.snoozeLabel1h}
           className="gg-btn gg-btn-compact"
           onClick={() => {
             handleSnooze(60);
@@ -534,10 +614,9 @@ function App(): ReactElement {
 
   // Resolve active-site override controls before rendering cards
   const siteKey = normalizeHostname(hostname);
-  const currentSiteProfile: SiteProfile | undefined =
-    siteKey && Object.hasOwn(settings.siteProfiles, siteKey)
-      ? Reflect.get(settings.siteProfiles, siteKey)
-      : undefined;
+  const currentSiteProfile = findMatchingSiteProfile(settings.siteProfiles, [
+    hostname,
+  ]);
 
   const updateCurrentSiteProfile = (profile: SiteProfile): void => {
     if (!siteKey) return;
@@ -631,8 +710,12 @@ function App(): ReactElement {
         strings={strings}
         onSlideChange={saveDebounced}
         onResetDefaults={() => {
-          // Reset tuning defaults while preserving the user's skipped sites list
-          saveImmediate({ ...DEFAULT_SETTINGS, whitelist: settings.whitelist });
+          // Reset tuning defaults while preserving skipped sites and per-site rules
+          saveImmediate({
+            ...DEFAULT_SETTINGS,
+            whitelist: settings.whitelist,
+            siteProfiles: settings.siteProfiles,
+          });
           setResetFeedback(true);
           clearTimeout(resetTimerRef.current);
           resetTimerRef.current = setTimeout(() => {

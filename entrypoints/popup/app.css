@@ -10,6 +10,7 @@
 /* Header branding, status and engine pills, and primary action button */
 .gg-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--gg-space-md);
@@ -17,7 +18,9 @@
 
 .gg-brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  min-width: 0;
   gap: var(--gg-space-sm);
 }
 

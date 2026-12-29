@@ -17,6 +17,9 @@ export interface LocalizedStrings {
   snooze5m: string;
   snooze15m: string;
   snooze1h: string;
+  snoozeLabel5m: string;
+  snoozeLabel15m: string;
+  snoozeLabel1h: string;
   skipSite: string;
   enableHere: string;
   rescanPage: string;
@@ -63,6 +66,11 @@ export interface LocalizedStrings {
   tipVideoFps: string;
   shortcutPause: string;
   shortcutMode: string;
+  shortcutReveal: string;
+  menuToggleSite: string;
+  menuToggleMode: string;
+  menuTogglePause: string;
+  menuRevealMedia: string;
   toggleFemaleFaces: string;
   toggleMaleFaces: string;
   toggleNsfw: string;
@@ -93,6 +101,9 @@ const EN: LocalizedStrings = {
   snooze5m: "5m",
   snooze15m: "15m",
   snooze1h: "1h",
+  snoozeLabel5m: "Snooze protection for 5 minutes",
+  snoozeLabel15m: "Snooze protection for 15 minutes",
+  snoozeLabel1h: "Snooze protection for 1 hour",
   skipSite: "Skip Site",
   enableHere: "Enable Here",
   rescanPage: "Re-scan",
@@ -140,8 +151,13 @@ const EN: LocalizedStrings = {
   tipVideoFps: "Maximum video frames analyzed per second.",
   shortcutPause: "Pause",
   shortcutMode: "Mode",
-  toggleFemaleFaces: "Female Faces",
-  toggleMaleFaces: "Male Faces",
+  shortcutReveal: "Reveal",
+  menuToggleSite: "Toggle GazeGuard on this site",
+  menuToggleMode: "Switch Blur Mode (Full / Region)",
+  menuTogglePause: "Pause / Resume GazeGuard",
+  menuRevealMedia: "Reveal / Hide this media",
+  toggleFemaleFaces: "Women",
+  toggleMaleFaces: "Men",
   toggleNsfw: "NSFW",
   toggleImages: "Images",
   toggleVideos: "Videos",
@@ -168,6 +184,9 @@ const AR: LocalizedStrings = {
   snooze5m: "5د",
   snooze15m: "15د",
   snooze1h: "1س",
+  snoozeLabel5m: "تأجيل الحماية 5 دقائق",
+  snoozeLabel15m: "تأجيل الحماية 15 دقيقة",
+  snoozeLabel1h: "تأجيل الحماية ساعة واحدة",
   skipSite: "تخطي الموقع",
   enableHere: "تفعيل هنا",
   rescanPage: "إعادة فحص",
@@ -205,11 +224,22 @@ const AR: LocalizedStrings = {
   labelVideoFps: "معدل فحص الفيديو",
   labelHoverDelay: "تأخير الإظهار عند التمرير",
   labelMinSize: "أقل حجم للوسائط",
+  tipModeFull: "يموه الصورة أو الفيديو بالكامل لأقصى حماية.",
+  tipModeRegion: "يموه الأشخاص فقط بينما يموه المحتوى غير اللائق بالكامل.",
+  tipStrictness: "القيم الأعلى تكتشف الحالات الحدية بدقة أكبر.",
+  tipBlurryStart: "يبقي الوسائط الجديدة مموهة حتى ينتهي الفحص المحلي.",
+  tipMinSize: "يتجاهل الأيقونات الصغيرة الأقل من هذا الحجم.",
+  tipVideoFps: "الحد الأقصى لإطارات الفيديو المفحوصة في الثانية.",
   shortcutPause: "إيقاف",
   shortcutMode: "الوضع",
+  shortcutReveal: "إظهار",
+  menuToggleSite: "تفعيل/تعطيل GazeGuard على هذا الموقع",
+  menuToggleMode: "تبديل وضع التمويه (كامل / ذكي)",
+  menuTogglePause: "إيقاف / استئناف GazeGuard",
+  menuRevealMedia: "إظهار / إخفاء هذه الوسائط",
   // Localized Arabic action and detection labels
-  toggleFemaleFaces: "وجوه النساء",
-  toggleMaleFaces: "وجوه الرجال",
+  toggleFemaleFaces: "النساء",
+  toggleMaleFaces: "الرجال",
   toggleNsfw: "محتوى غير لائق",
   toggleImages: "الصور",
   toggleVideos: "الفيديو",
@@ -236,6 +266,9 @@ const UR: LocalizedStrings = {
   snooze5m: "5م",
   snooze15m: "15م",
   snooze1h: "1گھ",
+  snoozeLabel5m: "5 منٹ کے لیے حفاظت مؤخر کریں",
+  snoozeLabel15m: "15 منٹ کے لیے حفاظت مؤخر کریں",
+  snoozeLabel1h: "1 گھنٹے کے لیے حفاظت مؤخر کریں",
   skipSite: "سائٹ چھوڑیں",
   enableHere: "یہاں فعال کریں",
   rescanPage: "دوبارہ اسکین",
@@ -273,10 +306,23 @@ const UR: LocalizedStrings = {
   labelVideoFps: "ویڈیو اسکین ریٹ",
   labelHoverDelay: "ماؤس ظاہر تاخیر",
   labelMinSize: "کم از کم سائز",
+  tipModeFull:
+    "زیادہ سے زیادہ حفاظت کے لیے پوری تصویر یا ویڈیو دھندلی کرتا ہے۔",
+  tipModeRegion:
+    "صرف پہچانے گئے افراد دھندلے کرتا ہے، نازیبا مواد مکمل دھندلا۔",
+  tipStrictness: "زیادہ قدر مشکوک چہروں اور مواد کو زیادہ پکڑتی ہے۔",
+  tipBlurryStart: "اسکین مکمل ہونے تک نئی تصاویر اور ویڈیوز دھندلی رکھتا ہے۔",
+  tipMinSize: "اس سائز سے چھوٹے آئیکنز اور تھمب نیل چھوڑ دیتا ہے۔",
+  tipVideoFps: "فی سیکنڈ ویڈیو فریمز کے تجزیے کی زیادہ سے زیادہ تعداد۔",
   shortcutPause: "وقفہ",
   shortcutMode: "موڈ",
-  toggleFemaleFaces: "خواتین کے چہرے",
-  toggleMaleFaces: "مردوں کے چہرے",
+  shortcutReveal: "ظاہر",
+  menuToggleSite: "اس سائٹ پر GazeGuard چلائیں/روکیں",
+  menuToggleMode: "بلر موڈ بدلیں (مکمل / اسمارٹ)",
+  menuTogglePause: "GazeGuard وقفہ / بحال کریں",
+  menuRevealMedia: "اس میڈیا کو دکھائیں / چھپائیں",
+  toggleFemaleFaces: "خواتین",
+  toggleMaleFaces: "مرد",
   toggleNsfw: "نازیبا مواد",
   toggleImages: "تصاویر",
   toggleVideos: "ویڈیوز",
@@ -303,6 +349,9 @@ const TR: LocalizedStrings = {
   snooze5m: "5dk",
   snooze15m: "15dk",
   snooze1h: "1sa",
+  snoozeLabel5m: "Korumayı 5 dakika ertele",
+  snoozeLabel15m: "Korumayı 15 dakika ertele",
+  snoozeLabel1h: "Korumayı 1 saat ertele",
   skipSite: "Siteyi Atla",
   enableHere: "Burada Aç",
   rescanPage: "Yeniden Tara",
@@ -341,10 +390,22 @@ const TR: LocalizedStrings = {
   labelVideoFps: "Video Tarama Hızı",
   labelHoverDelay: "Üzerine Gelme Gecikmesi",
   labelMinSize: "Min Medya Boyutu",
+  tipModeFull: "Maksimum koruma için tüm görsel veya videoyu bulanıklaştırır.",
+  tipModeRegion:
+    "Sadece tespit edilen kişileri bulanıklaştırır, NSFW tam bulanık.",
+  tipStrictness: "Yüksek değerler sınırda kalan içerikleri daha sıkı yakalar.",
+  tipBlurryStart: "Yerel tarama bitene kadar yeni medyayı bulanık tutar.",
+  tipMinSize: "Bu piksel boyutunun altındaki simgeleri atlar.",
+  tipVideoFps: "Saniyede analiz edilen maksimum video karesi.",
   shortcutPause: "Duraklat",
   shortcutMode: "Mod",
-  toggleFemaleFaces: "Kadın Yüzleri",
-  toggleMaleFaces: "Erkek Yüzleri",
+  shortcutReveal: "Göster",
+  menuToggleSite: "Bu sitede GazeGuard'ı aç/kapat",
+  menuToggleMode: "Bulanıklık Modunu Değiştir (Tam / Akıllı)",
+  menuTogglePause: "GazeGuard'ı Duraklat / Devam Et",
+  menuRevealMedia: "Bu medyayı göster / gizle",
+  toggleFemaleFaces: "Kadınlar",
+  toggleMaleFaces: "Erkekler",
   toggleNsfw: "NSFW",
   toggleImages: "Görseller",
   toggleVideos: "Videolar",

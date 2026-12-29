@@ -31,6 +31,10 @@ describe("normalizeHostname", () => {
     expect(isValidWhitelistHost("[2001:db8::1]")).toBe(true);
     expect(isValidWhitelistHost("foo bar.com")).toBe(false);
     expect(isValidWhitelistHost("a..b.com")).toBe(false);
+    expect(isValidWhitelistHost("-bad.com")).toBe(false);
+    expect(isValidWhitelistHost("bad-.com")).toBe(false);
+    expect(isValidWhitelistHost("[:]")).toBe(false);
+    expect(isValidWhitelistHost("[:::]")).toBe(false);
     expect(isValidWhitelistHost("localhost")).toBe(false);
     expect(safeHostname("chrome://extensions")).toBe("");
     expect(safeHostname("about:blank")).toBe("");
@@ -76,9 +80,31 @@ describe("sanitizeSettings", () => {
     const invalidMode = sanitizeSettings({
       blurMode: "unknown",
       blurStyle: "neon",
+      strictness: NaN,
+      blurRadiusPx: Infinity,
     });
     expect(invalidMode.blurMode).toBe("full");
     expect(invalidMode.blurStyle).toBe("blur");
+    expect(invalidMode.strictness).toBe(DEFAULT_SETTINGS.strictness);
+    expect(invalidMode.blurRadiusPx).toBe(DEFAULT_SETTINGS.blurRadiusPx);
+
+    // Enforce bounded whitelist (200) and siteProfiles (80) caps
+    const manyHosts = Array.from(
+      { length: 220 },
+      (_, idx) => `site${String(idx)}.example.com`,
+    );
+    const manyProfiles = Object.fromEntries(
+      Array.from({ length: 95 }, (_, idx) => [
+        `p${String(idx)}.example.com`,
+        { blurMode: "region" },
+      ]),
+    );
+    const capped = sanitizeSettings({
+      whitelist: manyHosts,
+      siteProfiles: manyProfiles,
+    });
+    expect(capped.whitelist).toHaveLength(200);
+    expect(Object.keys(capped.siteProfiles)).toHaveLength(80);
   });
 
   // Ensure invalid payloads fall back safely to default
@@ -129,6 +155,9 @@ describe("presets and whitelist toggling", () => {
     const removed = toggleWhitelistHost(added, "youtube.com");
 
     expect(removed).toEqual([]);
+
+    // Removing a subdomain also removes the matching parent domain entry
+    expect(toggleWhitelistHost(["example.com"], "sub.example.com")).toEqual([]);
   });
 
   it("evaluates timed snooze windows and RTL locale detection cleanly", () => {

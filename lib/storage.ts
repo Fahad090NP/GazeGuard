@@ -18,7 +18,10 @@ import type {
   GazeGuardStats,
   SiteProfile,
 } from "./types.ts";
-import { normalizeHostname } from "./url.ts";
+import { isHostnameWhitelisted, normalizeHostname } from "./url.ts";
+
+const MAX_WHITELIST_ENTRIES = 200;
+const MAX_SITE_PROFILES = 80;
 
 // Reject non-boolean persisted values while preserving known defaults
 function sanitizeBool(value: unknown, fallback: boolean): boolean {
@@ -31,7 +34,10 @@ function sanitizeInt(
   min: number,
   max: number,
 ): number {
-  const numeric = typeof value === "number" ? Math.round(value) : fallback;
+  const numeric =
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.round(value)
+      : fallback;
   return clampNumber(numeric, min, max);
 }
 
@@ -74,6 +80,7 @@ function sanitizeWhitelist(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const unique = new Set<string>();
   for (const item of raw) {
+    if (unique.size >= MAX_WHITELIST_ENTRIES) break;
     if (typeof item !== "string") continue;
     const normalized = normalizeHostname(item);
     if (normalized) unique.add(normalized);
@@ -106,12 +113,16 @@ function parseSingleSiteProfile(entry: unknown): SiteProfile | undefined {
 function sanitizeSiteProfiles(raw: unknown): Record<string, SiteProfile> {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return {};
   const result: Record<string, SiteProfile> = {};
+  let count = 0;
   for (const [rawHost, entry] of Object.entries(
     raw as Record<string, unknown>,
   )) {
+    if (count >= MAX_SITE_PROFILES) break;
     const host = normalizeHostname(rawHost);
     const profile = host ? parseSingleSiteProfile(entry) : undefined;
-    if (host && profile) Reflect.set(result, host, profile);
+    if (!host || !profile) continue;
+    Reflect.set(result, host, profile);
+    count += 1;
   }
   return result;
 }
@@ -133,7 +144,7 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
   const legacyReveal =
     typeof input.revealOnHover === "boolean" ? input.revealOnHover : undefined;
   const rawStrictness =
-    typeof input.strictness === "number"
+    typeof input.strictness === "number" && Number.isFinite(input.strictness)
       ? input.strictness
       : DEFAULT_SETTINGS.strictness;
 
@@ -216,7 +227,7 @@ function getPresetOverride(
   }
 }
 
-export function applyPreset(
+export function applyPreset( // Overlay preset defaults and stamp the active preset id
   current: GazeGuardSettings,
   preset: Exclude<DetectionPreset, "custom">,
 ): GazeGuardSettings {
@@ -233,12 +244,14 @@ export function toggleWhitelistHost(
 ): string[] {
   const normalized = normalizeHostname(hostname);
   if (!normalized) return [...whitelist];
-  const exists = whitelist.some(
-    (entry) => normalizeHostname(entry) === normalized,
-  );
-  return exists
-    ? whitelist.filter((entry) => normalizeHostname(entry) !== normalized)
-    : [...whitelist, normalized];
+  if (isHostnameWhitelisted(normalized, whitelist)) {
+    return whitelist.filter((entry) => {
+      const clean = normalizeHostname(entry);
+      return !(clean === normalized || normalized.endsWith(`.${clean}`));
+    });
+  }
+  if (whitelist.length >= MAX_WHITELIST_ENTRIES) return [...whitelist];
+  return [...whitelist, normalized];
 }
 
 // Walk up parent domains (up to 8 labels) to find the closest per-site override
