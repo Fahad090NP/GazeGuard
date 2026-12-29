@@ -363,6 +363,41 @@ function renderPresetButtons(
   );
 }
 
+function getToggleLabel(
+  key: BooleanSettingKey,
+  strings: LocalizedStrings,
+): string {
+  switch (key) {
+    case "blurFemaleFaces": {
+      return strings.toggleFemaleFaces;
+    }
+    case "blurMaleFaces": {
+      return strings.toggleMaleFaces;
+    }
+    case "blurNsfw": {
+      return strings.toggleNsfw;
+    }
+    case "blurImages": {
+      return strings.toggleImages;
+    }
+    case "blurVideos": {
+      return strings.toggleVideos;
+    }
+    case "blurBackgrounds": {
+      return strings.toggleBackgrounds;
+    }
+    case "grayscale": {
+      return strings.toggleGrayscale;
+    }
+    case "blurryStart": {
+      return strings.toggleBlurryStart;
+    }
+    case "revealOnHover": {
+      return strings.toggleRevealOnHover;
+    }
+  }
+}
+
 // Render two-column feature toggles with coupled disabled states
 function ToggleGrid({
   settings,
@@ -398,7 +433,7 @@ function ToggleGrid({
                 onToggle(item.key);
               }}
             />
-            <span>{item.label}</span>
+            <span>{getToggleLabel(item.key, strings)}</span>
           </label>
         );
       })}
@@ -406,6 +441,7 @@ function ToggleGrid({
   );
 }
 
+// Disable sliders whose backing feature or blur style is inactive
 function isSliderDisabled(
   key: SliderDescriptor["key"],
   settings: GazeGuardSettings,
@@ -486,6 +522,7 @@ function SliderGroupCard({
   );
 }
 
+// Wrapper for core detection and blur-radius sliders
 export function SlidersCard({
   settings,
   hydrating,
@@ -585,6 +622,8 @@ export function WhitelistCard({
           className="gg-input"
           onChange={(event) => {
             setDraft(event.target.value);
+
+            // Clear inline validation hint immediately as the user edits the domain draft
             if (feedback) setFeedback("");
           }}
         />

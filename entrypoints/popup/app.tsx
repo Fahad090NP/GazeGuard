@@ -174,7 +174,7 @@ function useEngineStatus(): {
 }
 
 // Query browser keyboard shortcut bindings dynamically from the manifest commands API
-function useShortcutSummary(): string {
+function useShortcutSummary(strings: LocalizedStrings): string {
   const [summary, setSummary] = useState<string>(UI_TEXT.shortcuts);
   useEffect(() => {
     browser.commands
@@ -183,12 +183,16 @@ function useShortcutSummary(): string {
         const pause = commands.find((cmd) => cmd.name === "toggle-pause");
         const mode = commands.find((cmd) => cmd.name === "toggle-blur-mode");
         const parts: string[] = [];
-        if (pause?.shortcut) parts.push(`${pause.shortcut}: Pause`);
-        if (mode?.shortcut) parts.push(`${mode.shortcut}: Mode`);
+        if (pause?.shortcut) {
+          parts.push(`${pause.shortcut}: ${strings.shortcutPause}`);
+        }
+        if (mode?.shortcut) {
+          parts.push(`${mode.shortcut}: ${strings.shortcutMode}`);
+        }
         if (parts.length > 0) setSummary(parts.join(" • "));
       })
       .catch(logFailure("commands.getAll"));
-  }, []);
+  }, [strings.shortcutMode, strings.shortcutPause]);
   return summary;
 }
 
@@ -212,6 +216,7 @@ function PopupHeader({
   onRetryEngine: () => void;
   onTogglePause: () => void;
 }>): ReactElement {
+  // Render popup status pills, clickable engine retry, and Pause/Resume button
   return (
     <header className="gg-header">
       <div className="gg-brand">
@@ -260,7 +265,7 @@ function formatSnoozeTime(ms: number, locale: string): string {
 function App(): ReactElement {
   const locale = detectUiLocale();
   const strings = getUiStrings(locale);
-  const shortcutSummary = useShortcutSummary();
+  const shortcutSummary = useShortcutSummary(strings);
   const [settings, setSettings] = useState<GazeGuardSettings>(DEFAULT_SETTINGS);
   const [hydrated, setHydrated] = useState(false);
   const [stats, setStats] = useState<GazeGuardStats>(DEFAULT_STATS);
@@ -291,7 +296,24 @@ function App(): ReactElement {
   );
   const pendingDraftRef = useRef<GazeGuardSettings | undefined>(undefined);
 
+  // Keep popup countdown state live while a timed snooze window is active
   useEffect(() => {
+    if (settings.status !== "active" || settings.snoozeUntilMs <= 0) return;
+    const remaining = settings.snoozeUntilMs - Date.now();
+    if (remaining <= 0) return;
+    const timer = setTimeout(
+      () => {
+        setNowMs(Date.now());
+      },
+      Math.min(remaining + 100, 60 * 60 * 1000),
+    );
+    return () => {
+      clearTimeout(timer);
+    };
+  }, [settings.status, settings.snoozeUntilMs]);
+
+  useEffect(() => {
+    // Hydrate persisted settings, global stats, and active-tab blur counts on mount
     loadSettings()
       .then((loaded) => {
         setSettings(loaded);
@@ -326,6 +348,7 @@ function App(): ReactElement {
         Reflect.has(changes, SETTINGS_STORAGE_KEY) &&
         saveTimerRef.current === undefined
       ) {
+        // Hydrate persisted settings, global stats, and active-tab blur counts on mount
         loadSettings().then(setSettings).catch(logFailure("loadSettings"));
       }
       if (areaName === "local" && Reflect.has(changes, STATS_STORAGE_KEY)) {
@@ -458,6 +481,54 @@ function App(): ReactElement {
   const statusLabel = resolveStatusLabel(isPaused, isWhitelisted, strings);
   const visibleTabBlurred = isInactiveHere ? 0 : tabState.blurred;
 
+  // Render timed snooze controls when active or snooze countdown banner when paused
+  const renderSnoozeOrBanner = (): ReactElement =>
+    isPaused ? (
+      <div className="gg-banner-paused" role="status">
+        {isSnoozed ? (
+          <>
+            {strings.snoozedBanner}{" "}
+            <bdi>{formatSnoozeTime(settings.snoozeUntilMs, locale)}</bdi>
+          </>
+        ) : (
+          strings.pausedBanner
+        )}
+      </div>
+    ) : (
+      <div className="gg-snooze-row">
+        <button
+          type="button"
+          disabled={!hydrated}
+          className="gg-btn gg-btn-compact"
+          onClick={() => {
+            handleSnooze(5);
+          }}
+        >
+          {strings.snooze5m}
+        </button>
+        <button
+          type="button"
+          disabled={!hydrated}
+          className="gg-btn gg-btn-compact"
+          onClick={() => {
+            handleSnooze(15);
+          }}
+        >
+          {strings.snooze15m}
+        </button>
+        <button
+          type="button"
+          disabled={!hydrated}
+          className="gg-btn gg-btn-compact"
+          onClick={() => {
+            handleSnooze(60);
+          }}
+        >
+          {strings.snooze1h}
+        </button>
+      </div>
+    );
+
   // Render dynamic command shortcut summary and local stats reset button
   const resetGlobalStats = (): void => {
     browser.runtime
@@ -487,51 +558,7 @@ function App(): ReactElement {
         }}
       />
 
-      {isPaused ? (
-        <div className="gg-banner-paused" role="status">
-          {isSnoozed ? (
-            <>
-              {strings.snoozedBanner}{" "}
-              <bdi>{formatSnoozeTime(settings.snoozeUntilMs, locale)}</bdi>
-            </>
-          ) : (
-            strings.pausedBanner
-          )}
-        </div>
-      ) : (
-        <div className="gg-snooze-row">
-          <button
-            type="button"
-            disabled={!hydrated}
-            className="gg-btn gg-btn-compact"
-            onClick={() => {
-              handleSnooze(5);
-            }}
-          >
-            {strings.snooze5m}
-          </button>
-          <button
-            type="button"
-            disabled={!hydrated}
-            className="gg-btn gg-btn-compact"
-            onClick={() => {
-              handleSnooze(15);
-            }}
-          >
-            {strings.snooze15m}
-          </button>
-          <button
-            type="button"
-            disabled={!hydrated}
-            className="gg-btn gg-btn-compact"
-            onClick={() => {
-              handleSnooze(60);
-            }}
-          >
-            {strings.snooze1h}
-          </button>
-        </div>
-      )}
+      {renderSnoozeOrBanner()}
 
       {hostname ? (
         <ActiveSiteCard

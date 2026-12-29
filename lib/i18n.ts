@@ -61,6 +61,17 @@ export interface LocalizedStrings {
   tipBlurryStart: string;
   tipMinSize: string;
   tipVideoFps: string;
+  shortcutPause: string;
+  shortcutMode: string;
+  toggleFemaleFaces: string;
+  toggleMaleFaces: string;
+  toggleNsfw: string;
+  toggleImages: string;
+  toggleVideos: string;
+  toggleBackgrounds: string;
+  toggleGrayscale: string;
+  toggleBlurryStart: string;
+  toggleRevealOnHover: string;
 }
 
 // Default English UI strings and control tooltips
@@ -122,6 +133,17 @@ const EN: LocalizedStrings = {
   tipBlurryStart: "Keeps new media blurred until local AI finishes scanning.",
   tipMinSize: "Skips small icons and thumbnails below this pixel size.",
   tipVideoFps: "Maximum video frames analyzed per second.",
+  shortcutPause: "Pause",
+  shortcutMode: "Mode",
+  toggleFemaleFaces: "Female Faces",
+  toggleMaleFaces: "Male Faces",
+  toggleNsfw: "NSFW",
+  toggleImages: "Images",
+  toggleVideos: "Videos",
+  toggleBackgrounds: "Backgrounds",
+  toggleGrayscale: "Grayscale",
+  toggleBlurryStart: "Blurry Start",
+  toggleRevealOnHover: "Hover Reveal",
 };
 
 // Arabic (RTL) UI translations inheriting English fallback for technical acronyms
@@ -174,6 +196,18 @@ const AR: LocalizedStrings = {
   labelVideoFps: "معدل فحص الفيديو",
   labelHoverDelay: "تأخير الإظهار عند التمرير",
   labelMinSize: "أقل حجم للوسائط",
+  shortcutPause: "إيقاف",
+  shortcutMode: "الوضع",
+  // Localized Arabic action and detection labels
+  toggleFemaleFaces: "وجوه النساء",
+  toggleMaleFaces: "وجوه الرجال",
+  toggleNsfw: "محتوى غير لائق",
+  toggleImages: "الصور",
+  toggleVideos: "الفيديو",
+  toggleBackgrounds: "الخلفيات",
+  toggleGrayscale: "تدرج رمادي",
+  toggleBlurryStart: "تمويه مبدئي",
+  toggleRevealOnHover: "إظهار بالتمرير",
 };
 
 // Urdu (RTL) UI translations inheriting English fallback for technical acronyms
@@ -226,6 +260,17 @@ const UR: LocalizedStrings = {
   labelVideoFps: "ویڈیو اسکین ریٹ",
   labelHoverDelay: "ماؤس ظاہر تاخیر",
   labelMinSize: "کم از کم سائز",
+  shortcutPause: "وقفہ",
+  shortcutMode: "موڈ",
+  toggleFemaleFaces: "خواتین کے چہرے",
+  toggleMaleFaces: "مردوں کے چہرے",
+  toggleNsfw: "نازیبا مواد",
+  toggleImages: "تصاویر",
+  toggleVideos: "ویڈیوز",
+  toggleBackgrounds: "پس منظر",
+  toggleGrayscale: "گرے اسکیل",
+  toggleBlurryStart: "ابتدائی دھندلاپن",
+  toggleRevealOnHover: "ماؤس سے ظاہر",
 };
 
 // Turkish UI translations inheriting English fallback for technical acronyms
@@ -278,6 +323,17 @@ const TR: LocalizedStrings = {
   labelVideoFps: "Video Tarama Hızı",
   labelHoverDelay: "Üzerine Gelme Gecikmesi",
   labelMinSize: "Min Medya Boyutu",
+  shortcutPause: "Duraklat",
+  shortcutMode: "Mod",
+  toggleFemaleFaces: "Kadın Yüzleri",
+  toggleMaleFaces: "Erkek Yüzleri",
+  toggleNsfw: "NSFW",
+  toggleImages: "Görseller",
+  toggleVideos: "Videolar",
+  toggleBackgrounds: "Arka Planlar",
+  toggleGrayscale: "Gri Ton",
+  toggleBlurryStart: "Ön Bulanık",
+  toggleRevealOnHover: "Üzerine Gelince Aç",
 };
 
 const DICTIONARIES: Record<UiLocale, LocalizedStrings> = {
