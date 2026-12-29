@@ -66,8 +66,12 @@ function isAmbiguousFemaleFallback(
     return false;
   }
 
-  // Continuously widen the near-50/50 ambiguity band from 0.06 at 0.50 to 0.16 at 1.00
-  const ambiguousLimit = 0.06 + (settings.strictness - 0.5) * 0.2;
+  // Widen ambiguity band smoothly (0.06 at 0.50, 0.24 at 0.85, 0.44 at 1.00) to avoid misses
+  const baseLimit = 0.06 + (settings.strictness - 0.5) * 0.2;
+  const ambiguousLimit =
+    settings.strictness >= 0.85
+      ? baseLimit + (settings.strictness - 0.85) * 1.9
+      : baseLimit;
   return face.gender === "unknown" || face.genderScore < ambiguousLimit;
 }
 

@@ -86,15 +86,13 @@ export const LIGHT_THEME_OVERRIDES: Readonly<Record<string, string>> = {
 export const OVERLAY_TOKENS = {
   failsafeDuration: "6.5s",
   overlayZIndex: "2147483645",
-  regionRadius: "10px",
-  solidRadius: "10px",
+  regionRadius: "3px",
+  solidRadius: "3px",
   solidSurface: DESIGN_TOKENS["--gg-color-bg"],
   bgCoverGradient:
     "linear-gradient(135deg, rgba(148, 163, 184, 0.34), rgba(100, 116, 139, 0.42))",
   regionTint: "rgba(15, 23, 42, 0.3)",
   darkRegionTint: "rgba(15, 23, 42, 0.56)",
-  regionMask:
-    "radial-gradient(ellipse 100% 100% at 50% 50%, #000 95%, transparent 100%)",
 } as const;
 
 export const UI_TEXT = {

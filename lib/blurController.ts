@@ -15,8 +15,11 @@ import {
   computeVisibleClipRect,
   ensureRootNode,
   extractOverlayStyleMeta,
+  findBlurredTarget,
+  hasBlurClass,
   insetPixelRect,
   inspectAncestorMeta,
+  isBlurredNode,
   mergeOverlappingRegions,
   type OverlayStyleMeta,
   type PixelRect,
@@ -26,12 +29,7 @@ import {
   syncOverlayNodes,
 } from "./blurStyles.ts";
 import { evaluatePrediction } from "./classifier.ts";
-import {
-  getShadowRoot,
-  isDirectMediaElement,
-  isSvgImageElement,
-  type MediaElement,
-} from "./domScanner.ts";
+import { isDirectMediaElement, type MediaElement } from "./domScanner.ts";
 import {
   type CachedPrediction,
   isCachedPredictionSufficient,
@@ -49,6 +47,7 @@ export {
   CLASS_BG_COVER,
   CLASS_REGION_OVERLAY,
   computeRenderedContentBox,
+  findBlurredTarget,
   mergeOverlappingRegions,
   OVERLAY_ROOT_ATTR,
   OVERLAY_ROOT_ID,
@@ -72,7 +71,6 @@ const trackedShadowRoots = new Set<ShadowRoot>();
 const regionRecords = new Map<MediaElement, RegionRecord>();
 const overlayRoots = new Map<string, HTMLDivElement>();
 const fullscreenFallbackVideos = new Set<HTMLVideoElement>();
-const hoverAttached = new WeakSet<MediaElement>();
 const hoverTimers = new WeakMap<MediaElement, ReturnType<typeof setTimeout>>();
 let ancestorMetaCache = new WeakMap<MediaElement, AncestorMeta>();
 let objectFitCache = new WeakMap<MediaElement, OverlayStyleMeta>();
@@ -80,6 +78,8 @@ let objectFitCache = new WeakMap<MediaElement, OverlayStyleMeta>();
 let activeHoverDelayMs = 650;
 let activeRevealImages = false;
 let activeRevealVideos = false;
+let activeHoverElement: MediaElement | undefined;
+let lastPointerCheckMs = 0;
 let latestCssText = "";
 let trackedAddsSincePrune = 0;
 let syncRafId = 0;
@@ -372,6 +372,67 @@ function handleResizeChange(entries?: readonly ResizeObserverEntry[]): void {
   scheduleOverlaySync();
 }
 
+function clearActiveHover(element: MediaElement): void {
+  const prevTimer = hoverTimers.get(element);
+  if (prevTimer) clearTimeout(prevTimer);
+  hoverTimers.delete(element);
+  if (activeHoverElement === element) activeHoverElement = undefined;
+  if (!element.dataset["ggHoverRevealed"]) return;
+  delete element.dataset["ggHoverRevealed"];
+  scheduleOverlaySync();
+}
+
+function armHoverReveal(element: MediaElement): void {
+  const hoverAllowed =
+    element instanceof HTMLVideoElement
+      ? activeRevealVideos
+      : activeRevealImages;
+  if (
+    !hoverAllowed ||
+    activeHoverElement === element ||
+    !hasBlurClass(element)
+  ) {
+    return;
+  }
+  if (activeHoverElement) clearActiveHover(activeHoverElement);
+  activeHoverElement = element;
+  const prevTimer = hoverTimers.get(element);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    const stillAllowed =
+      element instanceof HTMLVideoElement
+        ? activeRevealVideos
+        : activeRevealImages;
+    if (
+      !stillAllowed ||
+      activeHoverElement !== element ||
+      !element.isConnected
+    ) {
+      return;
+    }
+    element.dataset["ggHoverRevealed"] = "true";
+    scheduleOverlaySync();
+  }, activeHoverDelayMs);
+  hoverTimers.set(element, timer);
+}
+
+// Fall back to throttled document hit-testing so hover-reveal works behind Google click-shields
+function handleDocumentPointerMove(event: PointerEvent): void {
+  if (!activeRevealImages && !activeRevealVideos) {
+    if (activeHoverElement) clearActiveHover(activeHoverElement);
+    return;
+  }
+  const now = performance.now();
+  if (now - lastPointerCheckMs < 16) return;
+  lastPointerCheckMs = now;
+  const hit = findBlurredTarget(event);
+  if (hit) {
+    armHoverReveal(hit);
+    return;
+  }
+  if (activeHoverElement) clearActiveHover(activeHoverElement);
+}
+
 function ensureOverlayListeners(): void {
   if (listenersAttached) return;
   listenersAttached = true;
@@ -387,11 +448,15 @@ function ensureOverlayListeners(): void {
     { passive: true },
   );
   document.addEventListener("fullscreenchange", handleFullscreenChange);
+  document.addEventListener("pointermove", handleDocumentPointerMove, {
+    passive: true,
+  });
   resizeObserver = new ResizeObserver((entries) => {
     handleResizeChange(entries);
   });
 }
 
+// Remove overlays, prune empty z-layered roots, and reset element region markers
 function clearRegionOverlays(element: MediaElement): void {
   const existing = regionRecords.get(element);
   if (existing) {
@@ -407,46 +472,6 @@ function clearRegionOverlays(element: MediaElement): void {
   resizeObserver?.unobserve(element);
   element.classList.remove(CLASS_REGION_BLUR);
   delete element.dataset["ggHoverRevealed"];
-}
-
-// Delay hover-reveal on region overlays and text-safe background covers, re-hiding on leave
-function attachHoverListeners(element: MediaElement): void {
-  if (hoverAttached.has(element)) return;
-  hoverAttached.add(element);
-
-  element.addEventListener("mouseenter", () => {
-    const usesJsHover =
-      regionRecords.has(element) || element.classList.contains(CLASS_BG_COVER);
-    const hoverAllowed =
-      element instanceof HTMLVideoElement
-        ? activeRevealVideos
-        : activeRevealImages;
-    if (!hoverAllowed || !usesJsHover) return;
-    const prevTimer = hoverTimers.get(element);
-    if (prevTimer) clearTimeout(prevTimer);
-    const timer = setTimeout(() => {
-      const stillAllowed =
-        element instanceof HTMLVideoElement
-          ? activeRevealVideos
-          : activeRevealImages;
-      if (!stillAllowed || !element.isConnected) return;
-      element.dataset["ggHoverRevealed"] = "true";
-      scheduleOverlaySync();
-    }, activeHoverDelayMs);
-    hoverTimers.set(element, timer);
-  });
-
-  element.addEventListener("mouseleave", () => {
-    const prevTimer = hoverTimers.get(element);
-    if (prevTimer) clearTimeout(prevTimer);
-    hoverTimers.delete(element);
-    if (!element.dataset["ggHoverRevealed"]) {
-      return;
-    }
-
-    delete element.dataset["ggHoverRevealed"];
-    scheduleOverlaySync();
-  });
 }
 
 function mountElementOverlays(
@@ -497,7 +522,6 @@ function applyRegionOverlays(
     element.classList.add(CLASS_BLUR);
   }
   resizeObserver?.observe(element);
-  attachHoverListeners(element);
   scheduleOverlaySync();
 }
 
@@ -554,6 +578,7 @@ export function syncBlurStyles(
   activeHoverDelayMs = settings.hoverDelayMs;
   activeRevealImages = settings.revealImagesOnHover;
   activeRevealVideos = settings.revealVideosOnHover;
+  if (activeRevealImages || activeRevealVideos) ensureOverlayListeners();
 
   const root = document.documentElement;
   if (root instanceof HTMLElement) {
@@ -663,57 +688,10 @@ export function applyDecision(
   if (shouldUseBackgroundCover(element)) {
     element.classList.remove(CLASS_BLUR);
     element.classList.add(CLASS_BG_COVER);
-    attachHoverListeners(element);
     return;
   }
   element.classList.remove(CLASS_BG_COVER);
   element.classList.add(CLASS_BLUR);
-}
-
-// Check active blur classes without narrowing typed MediaElement values to never
-function hasBlurClass(node: MediaElement): boolean {
-  return (
-    node.classList.contains(CLASS_BLUR) ||
-    node.classList.contains(CLASS_BG_COVER) ||
-    node.classList.contains(CLASS_REGION_BLUR)
-  );
-}
-
-function isBlurredNode(node: unknown): node is MediaElement {
-  return (
-    (node instanceof HTMLElement || isSvgImageElement(node)) &&
-    hasBlurClass(node)
-  );
-}
-
-// Drill through hit-tested elements and nested shadow roots to locate media behind click-shields
-function findBlurredAtPoint(
-  root: Document | ShadowRoot,
-  x: number,
-  y: number,
-  depth = 0,
-): MediaElement | undefined {
-  if (depth > 4 || typeof root.elementsFromPoint !== "function") {
-    return undefined;
-  }
-  for (const el of root.elementsFromPoint(x, y)) {
-    if (isBlurredNode(el)) return el;
-    const shadow = getShadowRoot(el);
-    if (!shadow) continue;
-    const nested = findBlurredAtPoint(shadow, x, y, depth + 1);
-    if (nested) return nested;
-  }
-  return undefined;
-}
-
-// Find the closest blurred element along composedPath or behind transparent click-shields
-export function findBlurredTarget(event: Event): MediaElement | undefined {
-  for (const node of event.composedPath()) {
-    if (isBlurredNode(node)) return node;
-  }
-  return event instanceof MouseEvent
-    ? findBlurredAtPoint(document, event.clientX, event.clientY)
-    : undefined;
 }
 
 export function toggleManualReveal(element: MediaElement): boolean {
@@ -786,6 +764,9 @@ export function reevaluateTrackedElements(
   activeForSite: boolean,
 ): boolean {
   syncBlurStyles(settings, activeForSite);
+  if (settings.revealImagesOnHover || settings.revealVideosOnHover) {
+    ensureOverlayListeners();
+  }
   let needsRescan = false;
   for (const element of trackedElements) {
     if (reevaluateElement(element, settings, activeForSite)) {

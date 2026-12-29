@@ -2,6 +2,11 @@
 
 import { OVERLAY_TOKENS } from "./config.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";
+import {
+  getShadowRoot,
+  isSvgImageElement,
+  type MediaElement,
+} from "./domScanner.ts";
 import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 
 export const STYLE_ID = "gazeguard-style";
@@ -103,9 +108,7 @@ function buildRegionOverlayBody(
   border-radius: ${OVERLAY_TOKENS.regionRadius} !important;
   backdrop-filter: ${blurFilter} !important;
   -webkit-backdrop-filter: ${blurFilter} !important;
-  background: ${tint} !important;
-  -webkit-mask-image: ${OVERLAY_TOKENS.regionMask} !important;
-  mask-image: ${OVERLAY_TOKENS.regionMask} !important;`;
+  background: ${tint} !important;`;
 }
 
 // Generate CSS rules where @keyframes owns pending/preload filter so the 6.5s failsafe always fires
@@ -171,6 +174,11 @@ ${pendingRule}
 }
 .${CLASS_BG_COVER}:not(.${CLASS_REVEALED}):not([data-gg-hover-revealed="true"]) {
   background-image: ${bgCoverValue} !important;
+}
+.${CLASS_BLUR}[data-gg-hover-revealed="true"] {
+  filter: none !important;
+  clip-path: none !important;
+  transition-delay: 0ms !important;
 }
 .${CLASS_REVEALED} {
   filter: none !important;
@@ -669,4 +677,50 @@ export function syncOverlayNodes(
     previous.at(index)?.remove();
   }
   return overlays;
+}
+
+// Check active blur classes without narrowing typed MediaElement values to never
+export function hasBlurClass(node: MediaElement): boolean {
+  return (
+    node.classList.contains(CLASS_BLUR) ||
+    node.classList.contains(CLASS_BG_COVER) ||
+    node.classList.contains(CLASS_REGION_BLUR)
+  );
+}
+
+export function isBlurredNode(node: unknown): node is MediaElement {
+  return (
+    (node instanceof HTMLElement || isSvgImageElement(node)) &&
+    hasBlurClass(node)
+  );
+}
+
+// Drill through hit-tested elements and nested shadow roots to locate media behind click-shields
+function findBlurredAtPoint(
+  root: Document | ShadowRoot,
+  x: number,
+  y: number,
+  depth = 0,
+): MediaElement | undefined {
+  if (depth > 4 || typeof root.elementsFromPoint !== "function") {
+    return undefined;
+  }
+  for (const el of root.elementsFromPoint(x, y)) {
+    if (isBlurredNode(el)) return el;
+    const shadow = getShadowRoot(el);
+    if (!shadow) continue;
+    const nested = findBlurredAtPoint(shadow, x, y, depth + 1);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+// Find the closest blurred element along composedPath or behind transparent click-shields
+export function findBlurredTarget(event: Event): MediaElement | undefined {
+  for (const node of event.composedPath()) {
+    if (isBlurredNode(node)) return node;
+  }
+  return event instanceof MouseEvent
+    ? findBlurredAtPoint(document, event.clientX, event.clientY)
+    : undefined;
 }

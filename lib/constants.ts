@@ -25,12 +25,12 @@ export const DEFAULT_SETTINGS: GazeGuardSettings = {
   blurNsfw: true,
   strictness: 0.6,
   blurRadiusPx: 22,
-  grayscale: true,
+  grayscale: false,
   blurryStart: true,
   revealImagesOnHover: false,
   revealVideosOnHover: false,
   hoverDelayMs: 650,
-  minMediaSizePx: 40,
+  minMediaSizePx: 24,
   maxVideoFps: 10,
   whitelist: [],
   siteProfiles: {},
@@ -62,7 +62,7 @@ export const PRESET_OVERRIDES: Record<
     blurNsfw: true,
     strictness: 0.6,
     blurryStart: true,
-    minMediaSizePx: 40,
+    minMediaSizePx: 24,
   },
   strict: {
     blurFemaleFaces: true,
@@ -70,7 +70,7 @@ export const PRESET_OVERRIDES: Record<
     blurNsfw: true,
     strictness: 0.8,
     blurryStart: true,
-    minMediaSizePx: 28,
+    minMediaSizePx: 16,
   },
   nsfwOnly: {
     blurFemaleFaces: false,
@@ -78,7 +78,7 @@ export const PRESET_OVERRIDES: Record<
     blurNsfw: true,
     strictness: 0.6,
     blurryStart: false,
-    minMediaSizePx: 48,
+    minMediaSizePx: 32,
   },
 };
 

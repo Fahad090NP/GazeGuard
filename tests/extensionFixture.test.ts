@@ -46,7 +46,7 @@ describe("mediaFixture integration", () => {
     expect(
       extractBackgroundUrl('url("https://cdn.example.com/banner.jpg")'),
     ).toBe("https://cdn.example.com/banner.jpg");
-    expect(isEligibleDimensions(24, 24, DEFAULT_SETTINGS.minMediaSizePx)).toBe(
+    expect(isEligibleDimensions(16, 16, DEFAULT_SETTINGS.minMediaSizePx)).toBe(
       false,
     );
     expect(

@@ -71,7 +71,7 @@ describe("requiresVisibleRescan", () => {
     expect(
       requiresVisibleRescan(
         DEFAULT_SETTINGS,
-        { ...DEFAULT_SETTINGS, minMediaSizePx: 24 },
+        { ...DEFAULT_SETTINGS, minMediaSizePx: 16 },
         true,
         true,
       ),

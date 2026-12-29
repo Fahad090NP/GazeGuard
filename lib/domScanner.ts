@@ -368,20 +368,18 @@ export function isEligibleDimensions(
   return width > 0 && height > 0 && width >= minSizePx && height >= minSizePx;
 }
 
-// Skip small decorative icons and glyphs without exempting large aria-hidden thumbnails or avatars
+// Skip only tiny decorative icons so small thumbnails/avatars inside chips and links still get judged
 export function isDecorativeUiElement(
   element: Element,
   width: number,
   height: number,
 ): boolean {
   const maxDim = Math.max(width, height);
-  if (maxDim <= 64 && element.getAttribute("aria-hidden") === "true") {
-    return true;
-  }
-  if (maxDim <= 32 && element.closest("button, [role='button'], nav, header")) {
-    return true;
-  }
-  return false;
+  return (
+    (maxDim <= 24 && element.getAttribute("aria-hidden") === "true") ||
+    (maxDim <= 20 &&
+      Boolean(element.closest("button, [role='button'], nav, header")))
+  );
 }
 
 export function isDirectMediaElement(
