@@ -25,13 +25,13 @@ import {
   getQuickElementSignature,
   handleMissingStaticPayload,
   isGazeGuardOverlayNode,
+  isIgnorableClassChange,
   isUnloadedZeroImage,
   readUnderlyingBackgroundImage,
   readUnderlyingBackgroundImages,
   requiresVisibleRescan,
   resolveMediaMutationTarget,
   type StaticPayload,
-  stripGazeGuardClasses,
 } from "@/lib/contentMedia.ts";
 import {
   bumpQueueGeneration,
@@ -478,10 +478,10 @@ export default defineContentScript({
       ) {
         return;
       }
-      checkBackgroundElement(target);
+      scheduleClassCheck(target);
     };
 
-    // Ignore class mutations caused solely by GazeGuard toggling its own gg-* classes
+    // Ignore class mutations caused solely by GazeGuard or YouTube player chrome
     const handleClassMutation = (
       target: HTMLElement,
       oldValue: MutationRecord["oldValue"],
@@ -489,13 +489,7 @@ export default defineContentScript({
       if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
       const curClass =
         typeof target.className === "string" ? target.className : "";
-      if (
-        typeof oldValue === "string" &&
-        (oldValue.includes("gg-") || curClass.includes("gg-")) &&
-        stripGazeGuardClasses(oldValue) === stripGazeGuardClasses(curClass)
-      ) {
-        return;
-      }
+      if (isIgnorableClassChange(curClass, oldValue)) return;
       if (
         CONTAINER_BG_TAGS.has(target.tagName) ||
         hasScannedSignature(target)

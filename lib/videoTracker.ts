@@ -3,6 +3,7 @@
 import {
   applyDecision,
   clearBlur,
+  clearRegionOverlays,
   markPendingBlur,
   resetElementBlurState,
 } from "./blurController.ts";
@@ -34,9 +35,9 @@ import {
   evaluateBlackFrameStreak,
   exitPiPIfBlurredVideo,
   isDrmProtectedVideo,
-  isPausedWithPosterCovered,
   isScrollAffectingVideo,
   isVideoFrameStale,
+  isVideoInactiveState,
   resolveEffectiveFps,
   updateVideoTracks,
   type VideoTrack,
@@ -71,7 +72,7 @@ const TRACK_RECHECK_INTERVAL_MS = 1400;
 const SCROLL_SETTLE_MS = 140;
 const SECONDARY_VIDEO_MAX_FPS = 3;
 const MAX_LOOP_CACHE_ENTRIES = 64;
-const MAX_TAINT_FAILURES = 2;
+const MAX_TAINT_FAILURES = 6;
 const MAX_BLACK_FRAME_STREAK = 3;
 
 // Track per-video sampling, rVFC handle, epoch cancellation, cached area, and temporal state
@@ -144,28 +145,35 @@ function resolveNegativeThreshold(state: VideoState): number {
   return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 2 : 3;
 }
 
+function applyPositiveFrame(
+  state: VideoState,
+  response: AnalyzeMediaResponse,
+  dtMs: number,
+): void {
+  state.positiveStreak += 1;
+  state.negativeStreak = 0;
+  const regions = response.decision.regions;
+  if (regions && regions.length > 0)
+    state.tracks = updateVideoTracks(state.tracks, regions, dtMs);
+  if (state.positiveStreak < VIDEO_POSITIVE_THRESHOLD) return;
+  state.isBlurred = true;
+  const decision =
+    regions && regions.length > 0 && state.tracks.length > 0
+      ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
+      : response.decision;
+  applyDecision(state.video, decision, response.raw, response.stagesRun);
+  exitPiPIfBlurred(state);
+}
+
 // Clear clean unblurred videos immediately while holding blurred videos across transient drops
 function applyTemporalDecision(
   state: VideoState,
   shouldBlurFrame: boolean,
   response: AnalyzeMediaResponse,
+  dtMs = 200,
 ): void {
   if (shouldBlurFrame) {
-    state.positiveStreak += 1;
-    state.negativeStreak = 0;
-    const regions = response.decision.regions;
-    if (regions && regions.length > 0) {
-      state.tracks = updateVideoTracks(state.tracks, regions);
-    }
-    if (state.positiveStreak >= VIDEO_POSITIVE_THRESHOLD) {
-      state.isBlurred = true;
-      const decision =
-        regions && regions.length > 0 && state.tracks.length > 0
-          ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
-          : response.decision;
-      applyDecision(state.video, decision, response.raw, response.stagesRun);
-      exitPiPIfBlurred(state);
-    }
+    applyPositiveFrame(state, response, dtMs);
     return;
   }
 
@@ -293,12 +301,13 @@ function canSkipUnchangedFrame(
   if (handleBlackFrameCheck(state)) return true;
   if (!state.lastResponse || !state.hasPrevSig) return false;
 
+  // Flush old tracks and overlays immediately on scene cuts so stale boxes never lag into the next shot
   const stats = computeFrameDiffStats(state.prevSig, state.currSig);
   if (
     stats.meanDiff >= SCENE_CUT_MEAN ||
     stats.maxBlockDiff >= SCENE_CUT_BLOCK
   ) {
-    // Flush old tracks immediately on scene cuts so stale boxes never lag into the next shot
+    if (state.tracks.length > 0) clearRegionOverlays(state.video);
     state.tracks = [];
     state.negativeStreak = 0;
     return false;
@@ -358,6 +367,8 @@ function applySampleResult(
   now: number,
   loopKey?: string,
 ): void {
+  const dtMs =
+    state.lastAnalyzedMs > 0 ? Math.max(16, now - state.lastAnalyzedMs) : 200;
   state.initialSampled = true;
   state.lastAnalyzedMs = now;
   const settings = state.options.getSettings();
@@ -375,7 +386,7 @@ function applySampleResult(
       stagesRun: response.stagesRun ?? 0,
     });
   }
-  applyTemporalDecision(state, effective.decision.shouldBlur, effective);
+  applyTemporalDecision(state, effective.decision.shouldBlur, effective, dtMs);
 }
 
 function tryApplyLoopCacheHit(
@@ -442,6 +453,8 @@ async function analyzeCapturedFrame(input: {
     response.ok &&
     isVideoFrameStillValid(state, frameSrc, epoch)
   )) {
+    // Advance timestamp on stale drops so slow playback never stalls in a drop loop
+    if (stale) state.lastAnalyzedMs = now;
     return;
   }
 
@@ -463,28 +476,12 @@ function shouldBypassCapture(state: VideoState, frameSrc: string): boolean {
   return true;
 }
 
-function isForcedEncodeTick(state: VideoState, now: number): boolean {
-  if (!state.lastResponse || !state.hasPrevSig) return true;
-  const recheck =
-    state.tracks.length > 0
-      ? TRACK_RECHECK_INTERVAL_MS
-      : FRAME_RECHECK_INTERVAL_MS;
-  return (
-    now - state.lastAnalyzedMs >= recheck ||
-    (state.isBlurred &&
-      state.negativeStreak > 0 &&
-      !state.lastResponse.decision.shouldBlur)
-  );
-}
-
-// Draw video once onto OffscreenCanvas when encoding is expected to skip duplicate GPU decode
+// Draw video once onto OffscreenCanvas and derive the 16x16 signature from it (zero double readback)
 async function captureSamplePayload(
   state: VideoState,
   now: number,
 ): Promise<{ dataUrl?: string; skipped: boolean }> {
-  const offscreen = isForcedEncodeTick(state, now)
-    ? drawVideoFrameToOffscreen(state.video, state.canvas)
-    : undefined;
+  const offscreen = drawVideoFrameToOffscreen(state.video, state.canvas);
   if (canSkipUnchangedFrame(state, now, offscreen ?? state.video)) {
     return { skipped: true };
   }
@@ -542,24 +539,9 @@ interface TickPlan {
   shouldSample: boolean;
 }
 
-function isVideoInactive(
-  state: VideoState,
-  settings: GazeGuardSettings,
-): boolean {
-  const { video } = state;
-  return (
-    Boolean(state.taintedSrc && state.taintedSrc === currentVideoSrc(video)) ||
-    !state.visible ||
-    video.ended ||
-    video.readyState < 2 ||
-    isPausedWithPosterCovered(video, settings.blurImages) ||
-    (video.paused && state.initialSampled)
-  );
-}
-
 // Schedule next tick using adaptive latency interval and scroll-container gating
 function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
-  if (isVideoInactive(state, settings)) {
+  if (isVideoInactiveState(state, settings.blurImages)) {
     return { nextDelay: IDLE_CHECK_MS, shouldSample: false };
   }
   if (isScrollAffectingVideo(state.video)) {
@@ -576,6 +558,8 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
     ),
   );
   const baseInterval = 1000 / targetFps;
+
+  // Scale interval with EWMA latency while capping at 2.5s so slow GPUs stay responsive
   const adaptiveInterval =
     state.ewmaLatencyMs > 0
       ? Math.min(2500, Math.max(baseInterval, state.ewmaLatencyMs * 1.5))
@@ -654,6 +638,9 @@ function resetForNewVideoSource(state: VideoState): void {
 function attachVideoListeners(state: VideoState): void {
   const { video } = state;
   const triggerImmediateSample = (): void => {
+    if (state.initialSampled && performance.now() - state.lastSampleMs < 250) {
+      return;
+    }
     state.initialSampled = false;
     state.hasPrevSig = false;
     state.captureFailures = 0;
@@ -699,6 +686,9 @@ export function resetVideoForRescan(video: HTMLVideoElement): void {
   state.epoch += 1;
   state.loopCache.clear();
   state.blackFrameStreak = 0;
+  state.isBlurred = false;
+  state.positiveStreak = 0;
+  state.negativeStreak = 0;
   state.hasPrevSig = false;
   state.hasCurrSig = false;
   state.initialSampled = false;

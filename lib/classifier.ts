@@ -25,7 +25,7 @@ export function evaluateNsfw(
 
   // Catch combined suggestive + explicit probability mass with a strictness-scaled neutral ceiling
   const combinedNsfw = explicitScore + scores.sexy;
-  const combinedThreshold = Math.max(0.34, 0.78 - strictness * 0.45);
+  const combinedThreshold = Math.max(0.26, 0.78 - strictness * 0.52);
   const neutralCeiling = Math.max(0.32, 0.65 - strictness * 0.3);
   const combinedTriggered =
     combinedNsfw >= combinedThreshold && scores.neutral < neutralCeiling;

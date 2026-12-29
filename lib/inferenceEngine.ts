@@ -405,6 +405,28 @@ function shouldSkipRegionYoloOnCpu(input: {
   return input.isVideo || hasLargeFace || input.bitmapMaxDim <= 180;
 }
 
+function shouldRunRegionYolo(
+  input: {
+    isVideo: boolean;
+    videoId?: string;
+    bitmapMaxDim: number;
+    summaries: readonly DetectedFaceSummary[];
+    settings: GazeGuardSettings;
+  },
+  useWebGpu: boolean,
+): boolean {
+  if (useWebGpu) return true;
+  if (shouldSkipRegionYoloOnCpu(input)) return false;
+
+  // Pace heavy CPU YOLO on clean video frames too so Smart Region never collapses to 0.4 FPS
+  return (
+    !input.isVideo ||
+    bumpVideoYoloCounter(input.videoId ?? "default") %
+      CPU_VIDEO_YOLO_INTERVAL ===
+      0
+  );
+}
+
 async function shouldRunYoloStage(input: {
   isVideo: boolean;
   videoId?: string;
@@ -422,7 +444,7 @@ async function shouldRunYoloStage(input: {
   }
   const useWebGpu = await hasWebGpu();
   if (input.settings.blurMode === "region") {
-    return useWebGpu || !shouldSkipRegionYoloOnCpu(input);
+    return shouldRunRegionYolo(input, useWebGpu);
   }
   if (
     input.settings.strictness < 0.45 ||

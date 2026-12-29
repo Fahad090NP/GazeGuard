@@ -393,6 +393,27 @@ export function isDirectMediaElement(
   );
 }
 
+// Roles representing interactive player or navigation chrome rather than background media
+const UI_CHROME_ROLES = new Set([
+  "progressbar",
+  "slider",
+  "tooltip",
+  "menuitem",
+  "tab",
+  "tablist",
+  "toolbar",
+  "scrollbar",
+]);
+
+function isPlayerChromeElement(el: HTMLElement): boolean {
+  const role = el.getAttribute("role");
+  if (role && UI_CHROME_ROLES.has(role)) return true;
+  const cls = typeof el.className === "string" ? el.className : "";
+
+  // Keep storyboard preview tooltip background eligible while skipping controls/progress bars
+  return cls.includes("ytp-") && !cls.includes("ytp-tooltip-bg");
+}
+
 // Detect elements likely to carry a CSS background image without forcing layout or style recalc
 export function hasBackgroundCandidate(el: HTMLElement): boolean {
   if (el.style.backgroundImage) {
@@ -406,7 +427,7 @@ export function hasBackgroundCandidate(el: HTMLElement): boolean {
   ) {
     return true;
   }
-  if (NON_MEDIA_TAGS.has(el.tagName)) return false;
+  if (NON_MEDIA_TAGS.has(el.tagName) || isPlayerChromeElement(el)) return false;
   return (
     CONTAINER_BG_TAGS.has(el.tagName) &&
     el.classList.length > 0 &&

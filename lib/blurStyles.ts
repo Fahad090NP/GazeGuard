@@ -146,7 +146,10 @@ ${preloadSelector} {
     );
   }
   if (settings.revealVideosOnHover) {
-    hoverParts.push(`html.${CLASS_HOVER_VID} video.${CLASS_BLUR}:hover`);
+    hoverParts.push(
+      `html.${CLASS_HOVER_VID} video.${CLASS_BLUR}:hover`,
+      `:host video.${CLASS_BLUR}:hover`,
+    );
   }
   const hoverRule =
     hoverParts.length > 0
@@ -159,7 +162,7 @@ ${hoverParts.join(",\n")} {
 `
       : "";
 
-  // Omit filter !important on pending/preload so CSS Cascade lets @keyframes clear at 100%
+  // Omit filter !important on pending/preload for 6.5s failsafe; drop clip-path on live <video>
   return `
 @keyframes gg-pending-failsafe {
   0%, 94% { filter: ${blurFilter}; }
@@ -169,6 +172,9 @@ ${preloadRule}
 ${pendingRule}
 .${CLASS_BLUR} {
   filter: ${blurFilter} !important;
+  transition: filter 0.16s ease !important;
+}
+.${CLASS_BLUR}:not(video) {
   clip-path: inset(0) !important;
   transition: filter 0.16s ease, clip-path 0.16s ease !important;
 }

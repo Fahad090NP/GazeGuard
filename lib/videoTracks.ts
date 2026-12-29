@@ -6,12 +6,13 @@ import type { NormalizedBox } from "./types.ts";
 const TRACK_MATCH_IOU = 0.2;
 const TRACK_STATIONARY_IOU = 0.85;
 const TRACK_SMOOTH_IOU = 0.5;
-const TRACK_MAX_MISSED = 2;
-const TRACK_STATIONARY_ALPHA = 0.28;
+const TRACK_MAX_MISSED = 1;
+const TRACK_STATIONARY_ALPHA = 0.3;
 const TRACK_MOVING_ALPHA = 0.72;
-const TRACK_JUMP_ALPHA = 0.32;
+const TRACK_JUMP_ALPHA = 0.88;
 const VELOCITY_EMA = 0.5;
 const MAX_VELOCITY = 0.22;
+const BASE_DT_MS = 200;
 
 export interface VideoTrack {
   box: NormalizedBox;
@@ -89,14 +90,16 @@ function resolveTrackAlpha(iou: number): number {
   return iou >= TRACK_SMOOTH_IOU ? TRACK_MOVING_ALPHA : TRACK_JUMP_ALPHA;
 }
 
-function advanceMatchedTrack(
-  matched: VideoTrack,
-  predicted: NormalizedBox,
-  rawRegion: NormalizedBox,
-  padded: NormalizedBox,
-): VideoTrack {
-  const dx = padded.x - matched.box.x;
-  const dy = padded.y - matched.box.y;
+function advanceMatchedTrack(input: {
+  matched: VideoTrack;
+  predicted: NormalizedBox;
+  rawRegion: NormalizedBox;
+  padded: NormalizedBox;
+  dtScale: number;
+}): VideoTrack {
+  const { matched, predicted, rawRegion, padded, dtScale } = input;
+  const dx = (padded.x - matched.box.x) / dtScale;
+  const dy = (padded.y - matched.box.y) / dtScale;
   const vx = clampVelocity(
     (matched.vx ?? 0) * (1 - VELOCITY_EMA) + dx * VELOCITY_EMA,
   );
@@ -129,11 +132,13 @@ function carryForwardUnmatched(
   return carried;
 }
 
-// Match incoming regions to velocity-predicted tracks: damp stationary jitter, follow real motion
+// Match incoming regions to velocity-predicted tracks: damp stationary jitter, snap fast motion
 export function updateVideoTracks(
   prevTracks: readonly VideoTrack[],
   regions: readonly NormalizedBox[],
+  dtMs = BASE_DT_MS,
 ): VideoTrack[] {
+  const dtScale = Math.max(0.25, Math.min(3, dtMs / BASE_DT_MS));
   const predictedBoxes = prevTracks.map((track) => predictBoxPosition(track));
   const matchedPrev = new Set<number>();
   const nextTracks: VideoTrack[] = [];
@@ -146,7 +151,13 @@ export function updateVideoTracks(
     if (matched && predicted) {
       matchedPrev.add(bestIdx);
       nextTracks.push(
-        advanceMatchedTrack(matched, predicted, rawRegion, padded),
+        advanceMatchedTrack({
+          matched,
+          predicted,
+          rawRegion,
+          padded,
+          dtScale,
+        }),
       );
     } else {
       nextTracks.push({ box: padded, missed: 0, vx: 0, vy: 0 });
@@ -309,6 +320,27 @@ export function isPausedWithPosterCovered(
     video.paused &&
     video.currentTime === 0 &&
     Boolean(video.poster)
+  );
+}
+
+// Skip sampling when offscreen, ended, DRM-tainted, paused with poster covered, or already sampled
+export function isVideoInactiveState(
+  state: {
+    video: HTMLVideoElement;
+    visible: boolean;
+    taintedSrc: string | undefined;
+    initialSampled: boolean;
+  },
+  blurImages: boolean,
+): boolean {
+  const { video } = state;
+  return (
+    Boolean(state.taintedSrc && state.taintedSrc === currentVideoSrc(video)) ||
+    !state.visible ||
+    video.ended ||
+    video.readyState < 2 ||
+    isPausedWithPosterCovered(video, blurImages) ||
+    (video.paused && state.initialSampled)
   );
 }
 

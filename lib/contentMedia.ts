@@ -310,6 +310,19 @@ export function stripGazeGuardClasses(className: string): string {
     .join(" ");
 }
 
+// Skip YouTube player chrome class ticks and changes affecting only GazeGuard gg-* tokens
+export function isIgnorableClassChange(
+  curClass: string,
+  oldValue: MutationRecord["oldValue"],
+): boolean {
+  return (
+    (curClass.includes("ytp-") && !curClass.includes("ytp-tooltip-bg")) ||
+    (typeof oldValue === "string" &&
+      (oldValue.includes("gg-") || curClass.includes("gg-")) &&
+      stripGazeGuardClasses(oldValue) === stripGazeGuardClasses(curClass))
+  );
+}
+
 function extractBackgroundPayload(
   element: HTMLElement,
   settings: GazeGuardSettings,
@@ -511,7 +524,7 @@ export function isUnloadedZeroImage(
   );
 }
 
-// Keep empty-src lazy images unchecked while clearing skippable SVG and inline backgrounds
+// Keep empty-src lazy images unchecked while marking container/SVG/inline misses checked
 export function handleMissingStaticPayload(
   element: MediaElement,
   markChecked: (el: MediaElement) => void,
@@ -521,13 +534,8 @@ export function handleMissingStaticPayload(
     if (src && element.complete) markChecked(element);
     return;
   }
-  if (element instanceof HTMLCanvasElement || isSvgImageElement(element)) {
-    markChecked(element);
-    return;
-  }
-  if (element.style.backgroundImage) {
-    markChecked(element);
-  }
+  if (element instanceof HTMLVideoElement) return;
+  markChecked(element);
 }
 
 // Re-arm pending blur or clear signatures on mutated images inside content script

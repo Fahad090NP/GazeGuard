@@ -550,7 +550,7 @@ async function runSingleBitmapFallback(
   return { raw, stagesRun };
 }
 
-// Split 4-image high-aspect batches into two 1x2 atlases for 3.16x more pixels per cell
+// Split 4-image high-aspect batches (>=2 wide) into two 1x2 atlases to protect thumbnail pixels
 function shouldSplitHighAspectBatch(bitmaps: readonly ImageBitmap[]): boolean {
   if (bitmaps.length !== 4) return false;
   let wideCount = 0;
@@ -558,7 +558,7 @@ function shouldSplitHighAspectBatch(bitmaps: readonly ImageBitmap[]): boolean {
     const aspect = Math.max(1, bitmap.width) / Math.max(1, bitmap.height);
     if (aspect >= 1.6) wideCount += 1;
   }
-  return wideCount >= 3;
+  return wideCount >= 2;
 }
 
 async function runAtlasChunk(

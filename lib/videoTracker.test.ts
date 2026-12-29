@@ -23,40 +23,37 @@ describe("updateVideoTracks", () => {
     expect(t2[0]?.missed).toBe(0);
     expect(t2[0]?.box.x).toBeGreaterThan(0.18);
 
-    // Keep track alive on brief occlusion for up to 2 missed frames, then evict cleanly
+    // Keep track alive on brief occlusion for 1 missed frame, then evict promptly
     const t3 = updateVideoTracks(t2, []);
     expect(t3).toHaveLength(1);
     expect(t3[0]?.missed).toBe(1);
 
     const t4 = updateVideoTracks(t3, []);
-    expect(t4).toHaveLength(1);
-    expect(t4[0]?.missed).toBe(2);
-
-    const t5 = updateVideoTracks(t4, []);
-    expect(t5).toHaveLength(0);
+    expect(t4).toHaveLength(0);
   });
 
-  it("damps sudden box jumps while tracking smooth motion closely", () => {
+  it("snaps fast motion while damping stationary jitter", () => {
     const base = updateVideoTracks(
       [],
       [{ x: 0.2, y: 0.1, width: 0.3, height: 0.4 }],
     );
-    const shifted = updateVideoTracks(base, [
-      { x: 0.23, y: 0.12, width: 0.3, height: 0.4 },
-    ]);
-    const smoothDelta = Math.abs(
-      (shifted[0]?.box.x ?? 0) - (base[0]?.box.x ?? 0),
+    const baseBox = base[0]?.box;
+    if (!baseBox) throw new Error("Expected initial track");
+    const jitter = updateVideoTracks(base, [
+      { x: 0.205, y: 0.102, width: 0.3, height: 0.4 },
+    ])[0]?.box;
+    const pan = updateVideoTracks(base, [
+      { x: 0.42, y: 0.1, width: 0.3, height: 0.4 },
+    ])[0]?.box;
+    if (!jitter || !pan) throw new Error("Expected updated tracks");
+
+    const jitterRatio = Math.abs(jitter.x - baseBox.x) / 0.005;
+    const panDelta = Math.abs(
+      pan.x + pan.width / 2 - (baseBox.x + baseBox.width / 2),
     );
-
-    const jumped = updateVideoTracks(base, [
-      { x: 0.35, y: 0.1, width: 0.3, height: 0.4 },
-    ]);
-    const jumpDelta = Math.abs((jumped[0]?.box.x ?? 0) - (base[0]?.box.x ?? 0));
-
-    const smoothRatio = smoothDelta / 0.03;
-    const jumpRatio = jumpDelta / 0.15;
-    expect(smoothRatio).toBeGreaterThan(jumpRatio);
-    expect(jumpDelta).toBeLessThan(0.05);
+    expect(jitterRatio).toBeLessThan(0.5);
+    expect(panDelta / 0.22).toBeGreaterThan(0.75);
+    expect(panDelta).toBeGreaterThan(0.16);
   });
 
   // Track velocity forward on brief occlusion and scale stale tolerance with slow CPU RTT

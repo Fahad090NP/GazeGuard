@@ -4,7 +4,7 @@ import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
 
 const FRAME_SIG_SIZE = 16;
 const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
-const VIDEO_JPEG_QUALITY = 0.74;
+const VIDEO_JPEG_QUALITY = 0.62;
 
 let sharedCaptureCanvas: HTMLCanvasElement | undefined;
 let sharedCaptureCtx: CanvasRenderingContext2D | undefined;

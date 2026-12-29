@@ -85,6 +85,7 @@ let trackedAddsSincePrune = 0;
 let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
+const observedResizeElements = new WeakSet<Element>();
 
 function buildRootKey(usesFixed: boolean, stackingZ: number): string {
   return `${usesFixed ? "f" : "d"}:${String(stackingZ)}`;
@@ -305,6 +306,9 @@ function syncAllOverlays(): void {
 }
 
 function handleScrollSync(): void {
+  // Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
+  if (activeHoverElement) clearActiveHover(activeHoverElement);
+
   // Doc-flow overlays scroll on the GPU compositor with zero JS; sync fixed/container overlays inline
   syncOverlays(true);
   scheduleOverlaySync();
@@ -451,13 +455,19 @@ function ensureOverlayListeners(): void {
   document.addEventListener("pointermove", handleDocumentPointerMove, {
     passive: true,
   });
+  document.addEventListener("pointerleave", () => {
+    if (activeHoverElement) clearActiveHover(activeHoverElement);
+  });
+  globalThis.addEventListener("blur", () => {
+    if (activeHoverElement) clearActiveHover(activeHoverElement);
+  });
   resizeObserver = new ResizeObserver((entries) => {
     handleResizeChange(entries);
   });
 }
 
 // Remove overlays, prune empty z-layered roots, and reset element region markers
-function clearRegionOverlays(element: MediaElement): void {
+export function clearRegionOverlays(element: MediaElement): void {
   const existing = regionRecords.get(element);
   if (existing) {
     for (const overlay of existing.overlays) {
@@ -469,7 +479,10 @@ function clearRegionOverlays(element: MediaElement): void {
   if (element instanceof HTMLVideoElement) {
     fullscreenFallbackVideos.delete(element);
   }
-  resizeObserver?.unobserve(element);
+  if (observedResizeElements.has(element)) {
+    resizeObserver?.unobserve(element);
+    observedResizeElements.delete(element);
+  }
   element.classList.remove(CLASS_REGION_BLUR);
   delete element.dataset["ggHoverRevealed"];
 }
@@ -511,7 +524,6 @@ function applyRegionOverlays(
   if (element instanceof HTMLVideoElement) {
     fullscreenFallbackVideos.delete(element);
   }
-  resizeObserver?.unobserve(element);
   mountElementOverlays(element, regions);
   element.classList.add(CLASS_REGION_BLUR);
   if (
@@ -521,7 +533,12 @@ function applyRegionOverlays(
     fullscreenFallbackVideos.add(element);
     element.classList.add(CLASS_BLUR);
   }
-  resizeObserver?.observe(element);
+
+  // Observe each element once; re-observing every tick nukes geometry caches
+  if (!observedResizeElements.has(element)) {
+    observedResizeElements.add(element);
+    resizeObserver?.observe(element);
+  }
   scheduleOverlaySync();
 }
 

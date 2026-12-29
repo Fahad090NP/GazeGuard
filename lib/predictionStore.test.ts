@@ -250,4 +250,38 @@ describe("scheduleInference", () => {
     expect(staleResult).toContain("Superseded");
     expect(order).toEqual(["blocker", "fresh-video", "viewport", "prefetch"]);
   });
+
+  // Yield every 3rd slot so continuous live video never starves waiting viewport thumbnails
+  it("prevents continuous video frames from starving viewport tasks", async () => {
+    const order: string[] = [];
+    const gate = Promise.withResolvers<boolean>();
+    const blocker = scheduleInference(() => gate.promise, {
+      priority: PRIORITY_VIDEO,
+    });
+    const v1 = scheduleInference(
+      () => {
+        order.push("v1");
+        return Promise.resolve();
+      },
+      { priority: PRIORITY_VIDEO },
+    );
+    const v2 = scheduleInference(
+      () => {
+        order.push("v2");
+        return Promise.resolve();
+      },
+      { priority: PRIORITY_VIDEO },
+    );
+    const vp = scheduleInference(
+      () => {
+        order.push("vp");
+        return Promise.resolve();
+      },
+      { priority: PRIORITY_VIEWPORT },
+    );
+
+    gate.resolve(true);
+    await Promise.all([blocker, v1, v2, vp]);
+    expect(order).toEqual(["v1", "vp", "v2"]);
+  });
 });

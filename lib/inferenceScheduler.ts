@@ -17,6 +17,8 @@ interface ScheduledTask<T> {
 
 const pendingQueue: ScheduledTask<unknown>[] = [];
 let running = false;
+let consecutiveVideoRuns = 0;
+const MAX_CONSECUTIVE_VIDEO_RUNS = 2;
 
 // Evict an older queued task sharing the same coalesceKey so live video always runs newest frame
 function dropStaleCoalesced(coalesceKey: string): void {
@@ -29,21 +31,44 @@ function dropStaleCoalesced(coalesceKey: string): void {
   }
 }
 
-function dequeueHighestPriority(): ScheduledTask<unknown> | undefined {
-  if (pendingQueue.length === 0) return undefined;
+function pickBestQueueIndices(): {
+  bestIdx: number;
+  bestPrio: InferencePriority;
+  firstViewportIdx: number;
+} {
   let bestIdx = 0;
   let bestPrio = pendingQueue.at(0)?.priority ?? PRIORITY_PREFETCH;
+  let firstViewportIdx = bestPrio === PRIORITY_VIEWPORT ? 0 : -1;
 
   for (let i = 1; i < pendingQueue.length; i += 1) {
     const prio = pendingQueue.at(i)?.priority ?? PRIORITY_PREFETCH;
+    if (firstViewportIdx === -1 && prio === PRIORITY_VIEWPORT) {
+      firstViewportIdx = i;
+    }
     if (prio >= bestPrio) {
       continue;
     }
-
     bestPrio = prio;
     bestIdx = i;
-    if (bestPrio === PRIORITY_VIDEO) break;
   }
+  return { bestIdx, bestPrio, firstViewportIdx };
+}
+
+function dequeueHighestPriority(): ScheduledTask<unknown> | undefined {
+  if (pendingQueue.length === 0) return undefined;
+  const { bestIdx, bestPrio, firstViewportIdx } = pickBestQueueIndices();
+
+  // Yield every 3rd slot to waiting viewport images so live video never starves thumbnails
+  if (
+    bestPrio === PRIORITY_VIDEO &&
+    firstViewportIdx !== -1 &&
+    consecutiveVideoRuns >= MAX_CONSECUTIVE_VIDEO_RUNS
+  ) {
+    consecutiveVideoRuns = 0;
+    return pendingQueue.splice(firstViewportIdx, 1).at(0);
+  }
+  consecutiveVideoRuns =
+    bestPrio === PRIORITY_VIDEO ? consecutiveVideoRuns + 1 : 0;
   return pendingQueue.splice(bestIdx, 1).at(0);
 }
 
@@ -65,8 +90,8 @@ function pumpScheduler(): void {
     .finally(() => {
       running = false;
 
-      // Yield a macrotask between inferences so Chrome's shared popup thread stays responsive
-      setTimeout(pumpScheduler, 8);
+      // Yield briefly between tasks so popup messages and IPC stay responsive
+      setTimeout(pumpScheduler, 0);
     });
 }
 

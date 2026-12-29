@@ -214,6 +214,7 @@ function checkFemaleHeadGate(
   strictness: number,
   isUncertainCrop: boolean,
 ): boolean {
+  if (strictness >= 0.9) return probFemale > 0.001 && probFemale < 0.94;
   const upperBound = strictness >= 0.75 ? 0.85 : 0.72;
   const lowerBound = isUncertainCrop ? 0.004 : 0.012;
   return probFemale > lowerBound && probFemale < upperBound;
