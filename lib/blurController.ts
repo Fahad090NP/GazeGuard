@@ -10,7 +10,6 @@ import {
   CLASS_HOVER_VID,
   CLASS_PENDING,
   CLASS_REGION_BLUR,
-  CLASS_REGION_OVERLAY,
   CLASS_REVEALED,
   computeRenderedContentBox,
   computeVisibleClipRect,
@@ -19,13 +18,12 @@ import {
   insetPixelRect,
   inspectAncestorMeta,
   mergeOverlappingRegions,
-  OVERLAY_FIXED_ROOT_ID,
-  OVERLAY_ROOT_ID,
   type OverlayStyleMeta,
   type PixelRect,
   positionSingleOverlay,
   PRELOAD_STYLE_ID,
   STYLE_ID,
+  syncOverlayNodes,
 } from "./blurStyles.ts";
 import { evaluatePrediction } from "./classifier.ts";
 import {
@@ -52,7 +50,7 @@ export {
   CLASS_REGION_OVERLAY,
   computeRenderedContentBox,
   mergeOverlappingRegions,
-  OVERLAY_FIXED_ROOT_ID,
+  OVERLAY_ROOT_ATTR,
   OVERLAY_ROOT_ID,
 } from "./blurStyles.ts";
 
@@ -63,6 +61,8 @@ interface RegionRecord {
   regions: NormalizedBox[];
   overlays: HTMLDivElement[];
   usesFixed: boolean;
+  stackingZ: number;
+  rootKey: string;
 }
 
 // Weak and bounded registries tracking blurred elements, Shadow DOMs, and fullscreen fallbacks
@@ -70,6 +70,7 @@ const trackedPredictions = new WeakMap<MediaElement, CachedPrediction>();
 const trackedElements = new Set<MediaElement>();
 const trackedShadowRoots = new Set<ShadowRoot>();
 const regionRecords = new Map<MediaElement, RegionRecord>();
+const overlayRoots = new Map<string, HTMLDivElement>();
 const fullscreenFallbackVideos = new Set<HTMLVideoElement>();
 const hoverAttached = new WeakSet<MediaElement>();
 const hoverTimers = new WeakMap<MediaElement, ReturnType<typeof setTimeout>>();
@@ -84,32 +85,39 @@ let trackedAddsSincePrune = 0;
 let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
-let docOverlayRoot: HTMLDivElement | undefined;
-let fixedOverlayRoot: HTMLDivElement | undefined;
 
-function getOverlayRoot(usesFixed: boolean): HTMLDivElement {
+function buildRootKey(usesFixed: boolean, stackingZ: number): string {
+  return `${usesFixed ? "f" : "d"}:${String(stackingZ)}`;
+}
+
+function getOverlayRoot(
+  usesFixed: boolean,
+  stackingZ: number,
+): {
+  root: HTMLDivElement;
+  rootKey: string;
+} {
   const fs = document.fullscreenElement;
-  if (
-    usesFixed ||
-    (fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement))
-  ) {
-    const host =
-      fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement)
-        ? fs
-        : document.documentElement;
-    fixedOverlayRoot = ensureRootNode(
-      fixedOverlayRoot,
-      OVERLAY_FIXED_ROOT_ID,
-      host,
-    );
-    return fixedOverlayRoot;
-  }
-  docOverlayRoot = ensureRootNode(
-    docOverlayRoot,
-    OVERLAY_ROOT_ID,
-    document.documentElement,
+  const inCustomFs =
+    fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement);
+  const host = inCustomFs ? fs : document.documentElement;
+  const effectiveFixed = usesFixed || inCustomFs;
+  const rootKey = buildRootKey(effectiveFixed, stackingZ);
+  const root = ensureRootNode(
+    overlayRoots.get(rootKey),
+    effectiveFixed,
+    stackingZ,
+    host,
   );
-  return docOverlayRoot;
+  overlayRoots.set(rootKey, root);
+  return { root, rootKey };
+}
+
+function pruneEmptyOverlayRoot(rootKey: string): void {
+  const root = overlayRoots.get(rootKey);
+  if (!root || root.childElementCount > 0) return;
+  root.remove();
+  overlayRoots.delete(rootKey);
 }
 
 function findAncestorMeta(element: MediaElement): AncestorMeta {
@@ -260,14 +268,19 @@ function measureOverlayRecord(
   };
 }
 
+function resolveDocOrigin(): DOMRect | undefined {
+  const docRoot =
+    overlayRoots.get("d:0") ??
+    overlayRoots.entries().find(([key]) => key.startsWith("d:"))?.[1];
+  return docRoot?.getBoundingClientRect();
+}
+
 // Batch DOM geometry reads before style writes; doc-flow overlays use invariant doc coordinates
 function syncOverlays(onlyFixed: boolean): void {
   if (!onlyFixed) syncRafId = 0;
   if (regionRecords.size === 0) return;
   const viewport = { width: window.innerWidth, height: window.innerHeight };
-  const docRect = onlyFixed
-    ? undefined
-    : getOverlayRoot(false).getBoundingClientRect();
+  const docRect = onlyFixed ? undefined : resolveDocOrigin();
   const measurements = overlayMeasurements;
   measurements.length = 0;
 
@@ -331,11 +344,15 @@ function handleFullscreenChange(): void {
   ancestorMetaCache = new WeakMap();
   syncFullscreenVideoFallbacks();
   for (const [element, record] of regionRecords) {
-    const nextFixed = findAncestorMeta(element).usesFixed;
-    if (nextFixed === record.usesFixed) continue;
-    record.usesFixed = nextFixed;
-    const targetRoot = getOverlayRoot(nextFixed);
-    for (const overlay of record.overlays) targetRoot.append(overlay);
+    const meta = findAncestorMeta(element);
+    const { root, rootKey } = getOverlayRoot(meta.usesFixed, meta.stackingZ);
+    if (rootKey === record.rootKey) continue;
+    const prevKey = record.rootKey;
+    record.usesFixed = meta.usesFixed;
+    record.stackingZ = meta.stackingZ;
+    record.rootKey = rootKey;
+    for (const overlay of record.overlays) root.append(overlay);
+    pruneEmptyOverlayRoot(prevKey);
   }
   scheduleOverlaySync();
 }
@@ -382,6 +399,7 @@ function clearRegionOverlays(element: MediaElement): void {
       overlay.remove();
     }
     regionRecords.delete(element);
+    pruneEmptyOverlayRoot(existing.rootKey);
   }
   if (element instanceof HTMLVideoElement) {
     fullscreenFallbackVideos.delete(element);
@@ -431,28 +449,35 @@ function attachHoverListeners(element: MediaElement): void {
   });
 }
 
-// Reuse overlay nodes across decisions so updated boxes never flash or remount
-function syncOverlayNodes(
-  root: HTMLElement,
-  previous: readonly HTMLDivElement[],
-  count: number,
-): HTMLDivElement[] {
-  const overlays: HTMLDivElement[] = [];
-  for (let index = 0; index < count; index += 1) {
-    const overlay = previous.at(index) ?? document.createElement("div");
-    if (!overlay.isConnected) {
-      overlay.className = CLASS_REGION_OVERLAY;
-      root.append(overlay);
-    }
-    overlays.push(overlay);
+function mountElementOverlays(
+  element: MediaElement,
+  regions: NormalizedBox[],
+): void {
+  const mergedRegions = mergeOverlappingRegions(regions);
+  const { usesFixed, stackingZ } = findAncestorMeta(element);
+  const { root, rootKey } = getOverlayRoot(usesFixed, stackingZ);
+  const prevRecord = regionRecords.get(element);
+  const overlays = syncOverlayNodes(
+    root,
+    prevRecord?.overlays ?? [],
+    mergedRegions.length,
+  );
+  for (const overlay of overlays) {
+    if (overlay.parentElement !== root) root.append(overlay);
   }
-  for (let index = count; index < previous.length; index += 1) {
-    previous.at(index)?.remove();
+  if (prevRecord && prevRecord.rootKey !== rootKey) {
+    pruneEmptyOverlayRoot(prevRecord.rootKey);
   }
-  return overlays;
+  regionRecords.set(element, {
+    regions: mergedRegions,
+    overlays,
+    usesFixed,
+    stackingZ,
+    rootKey,
+  });
 }
 
-// Create and mount merged fixed-position region overlays for one media element
+// Create and mount merged z-layered region overlays for one media element
 function applyRegionOverlays(
   element: MediaElement,
   regions: NormalizedBox[],
@@ -462,16 +487,7 @@ function applyRegionOverlays(
     fullscreenFallbackVideos.delete(element);
   }
   resizeObserver?.unobserve(element);
-
-  const mergedRegions = mergeOverlappingRegions(regions);
-  const { usesFixed } = findAncestorMeta(element);
-  const root = getOverlayRoot(usesFixed);
-  const previous = regionRecords.get(element)?.overlays ?? [];
-  const overlays = syncOverlayNodes(root, previous, mergedRegions.length);
-  for (const overlay of overlays) {
-    if (overlay.parentElement !== root) root.append(overlay);
-  }
-  regionRecords.set(element, { regions: mergedRegions, overlays, usesFixed });
+  mountElementOverlays(element, regions);
   element.classList.add(CLASS_REGION_BLUR);
   if (
     element instanceof HTMLVideoElement &&

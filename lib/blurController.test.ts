@@ -86,6 +86,7 @@ describe("buildBlurCss", () => {
       `.${CLASS_BG_COVER}:not(.gg-revealed):not([data-gg-hover-revealed="true"])`,
     );
     expect(baseCss).toContain("clip-path: inset(0) !important;");
+    expect(baseCss).not.toContain("2147483647");
     expect(baseCss).not.toMatch(
       /\.gg-blur-pending\s*\{[^}]*filter:[^}]*!important/,
     );
@@ -138,5 +139,16 @@ describe("mergeOverlappingRegions", () => {
     expect(bridged).toHaveLength(1);
     expect(bridged[0]?.x).toBeCloseTo(0.08, 6);
     expect(bridged[0]?.width).toBeCloseTo(0.49, 6);
+  });
+
+  // Ensure slight overlaps (>8%) coalesce to avoid double-darkened blur box seams
+  it("merges slightly overlapping adjacent boxes cleanly", () => {
+    const adjacent = mergeOverlappingRegions([
+      { x: 0.1, y: 0.1, width: 0.3, height: 0.6 },
+      { x: 0.36, y: 0.1, width: 0.3, height: 0.6 },
+    ]);
+    expect(adjacent).toHaveLength(1);
+    expect(adjacent[0]?.x).toBeCloseTo(0.1, 6);
+    expect(adjacent[0]?.width).toBeCloseTo(0.56, 6);
   });
 });

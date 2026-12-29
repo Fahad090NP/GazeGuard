@@ -7,7 +7,9 @@ import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 export const STYLE_ID = "gazeguard-style";
 export const PRELOAD_STYLE_ID = "gazeguard-preload-style";
 export const OVERLAY_ROOT_ID = "gazeguard-overlay-root";
-export const OVERLAY_FIXED_ROOT_ID = "gazeguard-fixed-overlay-root";
+export const OVERLAY_ROOT_ATTR = "data-gg-overlay-root";
+export const OVERLAY_DOC_CLASS = "gg-overlay-doc";
+export const OVERLAY_FIXED_CLASS = "gg-overlay-fixed";
 export const CLASS_BLUR = "gg-blur";
 export const CLASS_BG_COVER = "gg-bg-cover";
 export const CLASS_REGION_BLUR = "gg-region-blur";
@@ -176,21 +178,19 @@ ${pendingRule}
   animation: none !important;
   transition: filter 0.14s ease !important;
 }
-#${OVERLAY_ROOT_ID} {
+.${OVERLAY_DOC_CLASS} {
   position: absolute !important;
   top: 0 !important;
   left: 0 !important;
   width: 0 !important;
   height: 0 !important;
   pointer-events: none !important;
-  z-index: ${OVERLAY_TOKENS.overlayZIndex} !important;
   overflow: visible !important;
 }
-#${OVERLAY_FIXED_ROOT_ID} {
+.${OVERLAY_FIXED_CLASS} {
   position: fixed !important;
   inset: 0 !important;
   pointer-events: none !important;
-  z-index: ${OVERLAY_TOKENS.overlayZIndex} !important;
   overflow: hidden !important;
 }
 .${CLASS_REGION_OVERLAY} {
@@ -200,7 +200,7 @@ ${pendingRule}
   pointer-events: none !important;${regionBody}
   will-change: transform !important;
 }
-#${OVERLAY_FIXED_ROOT_ID} .${CLASS_REGION_OVERLAY} {
+.${OVERLAY_FIXED_CLASS} .${CLASS_REGION_OVERLAY} {
   position: fixed !important;
 }
 ${hoverRule}
@@ -330,8 +330,10 @@ function boxesOverlap(a: NormalizedBox, b: NormalizedBox): boolean {
   );
   const inter = ix * iy;
   if (inter <= 0) return false;
+
+  // Merge even slight overlaps (>8%) so dark tint and radial edges never double-stack seams
   const minArea = Math.min(a.width * a.height, b.width * b.height);
-  return minArea > 0 && inter / minArea >= 0.35;
+  return minArea > 0 && inter / minArea >= 0.08;
 }
 
 function runMergePass(boxes: readonly NormalizedBox[]): {
@@ -526,25 +528,23 @@ const SCROLL_OVERFLOW_MODES = new Set(["scroll", "auto"]);
 export interface AncestorMeta {
   clipAncestors: HTMLElement[];
   usesFixed: boolean;
+  stackingZ: number;
 }
 
-// Mount or reuse an overlay root container under host
+// Mount or reuse a z-layered overlay root under host so headers/dropdowns stay above blur boxes
 export function ensureRootNode(
   current: HTMLDivElement | undefined,
-  id: string,
+  usesFixed: boolean,
+  stackingZ: number,
   host: HTMLElement,
 ): HTMLDivElement {
-  if (current?.isConnected) {
-    if (current.parentElement !== host) host.append(current);
-    return current;
-  }
-  const existing = document.querySelector(`#${id}`);
   const root =
-    existing instanceof HTMLDivElement
-      ? existing
-      : document.createElement("div");
-  root.id = id;
-  host.append(root);
+    current?.isConnected === true ? current : document.createElement("div");
+  root.className = usesFixed ? OVERLAY_FIXED_CLASS : OVERLAY_DOC_CLASS;
+  root.setAttribute(OVERLAY_ROOT_ATTR, "1");
+  root.style.setProperty("z-index", String(stackingZ), "important");
+  if (!usesFixed && stackingZ === 0) root.id = OVERLAY_ROOT_ID;
+  if (root.parentElement !== host) host.append(root);
   return root;
 }
 
@@ -570,17 +570,41 @@ function isFixedOrScrollContainer(
   );
 }
 
-// Detect clip ancestors and whether an element scrolls with a fixed/sticky/inner container
+function readPositiveZIndex(
+  style: CSSStyleDeclaration,
+  parent: HTMLElement | undefined,
+): number {
+  const parentDisplay = parent ? getComputedStyle(parent).display : undefined;
+  const isFlexOrGridChild =
+    parentDisplay === "flex" ||
+    parentDisplay === "inline-flex" ||
+    parentDisplay === "grid" ||
+    parentDisplay === "inline-grid";
+  if (!isFlexOrGridChild && style.position === "static") return 0;
+  const parsed = Number.parseInt(style.zIndex, 10);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.min(2_147_483_646, parsed)
+    : 0;
+}
+
+function isElementPinned(elStyle: CSSStyleDeclaration): boolean {
+  const fs = document.fullscreenElement;
+  return (
+    elStyle.position === "fixed" ||
+    elStyle.position === "sticky" ||
+    (fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement))
+  );
+}
+
+// Track clip ancestors, scroll mode, and outermost root stacking z-index relative to <html>
 export function inspectAncestorMeta(element: Element): AncestorMeta {
   const clipAncestors: HTMLElement[] = [];
   const elStyle = getComputedStyle(element);
-  let usesFixed =
-    elStyle.position === "fixed" ||
-    elStyle.position === "sticky" ||
-    (document.fullscreenElement instanceof HTMLElement &&
-      !(document.fullscreenElement instanceof HTMLVideoElement));
+  let usesFixed = isElementPinned(elStyle);
   let parent = nextAncestorElement(element);
+  let stackingZ = readPositiveZIndex(elStyle, parent);
   for (let depth = 0; parent && depth < 48; depth += 1) {
+    if (parent === document.documentElement) break;
     const style = getComputedStyle(parent);
     if (
       CLIP_OVERFLOW_MODES.has(style.overflowX) ||
@@ -589,9 +613,12 @@ export function inspectAncestorMeta(element: Element): AncestorMeta {
       clipAncestors.push(parent);
     }
     if (isFixedOrScrollContainer(parent, style)) usesFixed = true;
-    parent = nextAncestorElement(parent);
+    const nextParent = nextAncestorElement(parent);
+    const parentZ = readPositiveZIndex(style, nextParent);
+    if (parentZ > 0) stackingZ = parentZ;
+    parent = nextParent;
   }
-  return { clipAncestors, usesFixed };
+  return { clipAncestors, usesFixed, stackingZ };
 }
 
 // Clip doc-flow overlays to overflow ancestors only (viewport clips naturally on the GPU)
@@ -621,4 +648,25 @@ export function computeVisibleClipRect(
     width: Math.max(0, right - left),
     height: Math.max(0, bottom - top),
   };
+}
+
+// Reuse overlay nodes across decisions so updated boxes never flash or remount
+export function syncOverlayNodes(
+  root: HTMLElement,
+  previous: readonly HTMLDivElement[],
+  count: number,
+): HTMLDivElement[] {
+  const overlays: HTMLDivElement[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const overlay = previous.at(index) ?? document.createElement("div");
+    if (!overlay.isConnected) {
+      overlay.className = CLASS_REGION_OVERLAY;
+      root.append(overlay);
+    }
+    overlays.push(overlay);
+  }
+  for (let index = count; index < previous.length; index += 1) {
+    previous.at(index)?.remove();
+  }
+  return overlays;
 }

@@ -3,6 +3,7 @@
 import {
   CLASS_BG_COVER,
   CLASS_REGION_OVERLAY,
+  OVERLAY_ROOT_ATTR,
   OVERLAY_ROOT_ID,
 } from "./blurController.ts";
 import {
@@ -33,7 +34,9 @@ export interface StaticPayload {
 
 export function isGazeGuardOverlayNode(el: Element): boolean {
   return (
-    el.id === OVERLAY_ROOT_ID || el.classList.contains(CLASS_REGION_OVERLAY)
+    el.id === OVERLAY_ROOT_ID ||
+    el.hasAttribute(OVERLAY_ROOT_ATTR) ||
+    el.classList.contains(CLASS_REGION_OVERLAY)
   );
 }
 
