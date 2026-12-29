@@ -7,10 +7,10 @@ Central rationale for GazeGuard's local ONNX pipeline, thresholds, and MV3 runti
 All five models are bundled under `public/models/` and run locally in the offscreen document through a single `onnxruntime-web` WebGPU/WASM runtime:
 
 - `yolov10n.onnx`: NMS-free FP16 full-body person detection (`4.52 MB`) at `640x640`, decoded from `[1, 300, 6]` with Ultralytics `#727272` letterbox padding.
-- `det_500m.onnx`: SCRFD-500M FP16 face detection (`1.22 MB`) with 5-point landmarks at dynamic resolutions (`480`, `640`), retaining edge-cropped faces.
-- `genderage.onnx`: InsightFace FP16 gender and age logits (`0.79 MB`) on `96x96` neutral-padded crops with dynamic `[batch, 3]` output metadata and `[1, 2, 4, 8, 16, 32]` WebGPU bucket padding.
+- `det_500m.onnx`: SCRFD-500M FP16 face detection (`1.22 MB`) with 5-point landmarks at dynamic resolutions (`480`, `640`), distinct stride params (`anchors_8/16/32`), retaining edge-cropped faces.
+- `genderage.onnx`: InsightFace FP16 gender/age (`0.62 MB`, 31 fused `Conv+BN` pairs) on `96x96` crops with dynamic `[batch, 3]` output metadata and `[1, 2, 4, 8, 16, 32]` WebGPU buckets.
 - `gender_head.onnx`: MobileNetV4 FairFace FP16 head and upper-body gender classifier (`4.77 MB`, `0=female, 1=male`) on `224x224` crops with dynamic batching and symmetric margins.
-- `nsfw_mobilenetv4.onnx`: 5-class FP16 dynamic-batch NSFW classifier (`4.78 MB`) on `[batch, 3, 224, 224]` crops; ImageNet normalization is embedded in the graph, so inputs stay in `[0, 1]`.
+- `nsfw_mobilenetv4.onnx`: 5-class FP16 dynamic-batch NSFW classifier (`4.78 MB`, folded entry casts) on `[batch, 3, 224, 224]` crops; normalization is embedded so inputs stay in `[0, 1]`.
 
 ## Spatial Atlas, Caching, and Scheduling
 

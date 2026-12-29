@@ -1,12 +1,19 @@
 // Offscreen media bitmap decoding with native base64 and bounded auth-fallback fetching.
 
 import type { AnalyzeMediaRequest } from "./types.ts";
-import { isAllowedMediaUrl } from "./url.ts";
+import { isAllowedMediaUrl, parseUrlOrigin } from "./url.ts";
 
 const FETCH_TIMEOUT_MS = 3200;
+const MAX_ANON_ORIGINS = 256;
+const anonOnlyOrigins = new Set<string>();
 
 interface NativeBase64 {
   fromBase64?: (value: string) => Uint8Array<ArrayBuffer>;
+}
+
+// Reset learned ACAO:* origins (used by unit tests to isolate fetch behavior)
+export function resetAnonOriginsForTest(): void {
+  anonOnlyOrigins.clear();
 }
 
 // Decode base64 payloads using native Uint8Array.fromBase64 when supported
@@ -32,22 +39,41 @@ function isRetryableAuthError(error: unknown): boolean {
   return error instanceof TypeError;
 }
 
-// Try authenticated fetch first; retry anonymous only on CORS TypeError or 401/403 (never timeouts)
-async function fetchMediaBlob(url: string): Promise<Blob> {
+function rememberAnonOrigin(origin: string | undefined): void {
+  if (!origin || anonOnlyOrigins.size >= MAX_ANON_ORIGINS) return;
+  anonOnlyOrigins.add(origin);
+}
+
+async function tryAuthenticatedFetch(
+  url: string,
+): Promise<{ blob?: Blob; corsTypeError: boolean }> {
   try {
     const authed = await fetch(url, {
       credentials: "include",
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
-    if (authed.ok) return await authed.blob();
+    if (authed.ok) return { blob: await authed.blob(), corsTypeError: false };
     if (authed.status !== 401 && authed.status !== 403) {
       throw new Error(
         `Media fetch failed with status ${String(authed.status)}`,
       );
     }
+    return { corsTypeError: false };
   } catch (error: unknown) {
     if (!isRetryableAuthError(error)) throw error;
     console.warn("mediaDecoder: authenticated fetch failed, retrying", error);
+    return { corsTypeError: true };
+  }
+}
+
+// Skip credentials:include on origins learned to reject it with CORS TypeError (e.g. ACAO:*)
+export async function fetchMediaBlob(url: string): Promise<Blob> {
+  const origin = parseUrlOrigin(url);
+  let sawCorsTypeError = false;
+  if (!origin || !anonOnlyOrigins.has(origin)) {
+    const attempt = await tryAuthenticatedFetch(url);
+    if (attempt.blob) return attempt.blob;
+    sawCorsTypeError = attempt.corsTypeError;
   }
 
   const anon = await fetch(url, {
@@ -57,12 +83,13 @@ async function fetchMediaBlob(url: string): Promise<Blob> {
   if (!anon.ok) {
     throw new Error(`Media fetch failed with status ${String(anon.status)}`);
   }
+  if (sawCorsTypeError) rememberAnonOrigin(origin);
   return anon.blob();
 }
 
 const MAX_DECODED_DIMENSION = 1280;
 
-// Cap huge 4K/8K bitmaps at 1280px to cut transient offscreen RAM 6-10x without hurting crops
+// Cap huge 4K/8K bitmaps at 1280px directly from the decoded bitmap (avoids double blob decode)
 async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
   const bitmap = await createImageBitmap(blob);
   const longest = Math.max(bitmap.width, bitmap.height);
@@ -71,7 +98,7 @@ async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
   const resizeWidth = Math.max(1, Math.round(bitmap.width * scale));
   const resizeHeight = Math.max(1, Math.round(bitmap.height * scale));
   try {
-    const resized = await createImageBitmap(blob, {
+    const resized = await createImageBitmap(bitmap, {
       resizeWidth,
       resizeHeight,
       resizeQuality: "high",
