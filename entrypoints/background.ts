@@ -3,6 +3,7 @@
 import { BADGE_COLORS, UI_TEXT } from "@/lib/config.ts";
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
+  isProtectionPaused,
   loadSettings,
   loadStats,
   saveSettings,
@@ -21,6 +22,7 @@ import type {
 } from "@/lib/types.ts";
 import { isHostnameWhitelisted, safeHostname } from "@/lib/url.ts";
 
+// Keep constants together before runtime state and listeners
 const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
@@ -36,6 +38,9 @@ let cachedSettings: GazeGuardSettings | undefined;
 let settingsGeneration = 0;
 let statsFlushTimer: ReturnType<typeof setTimeout> | undefined;
 let statsWriteQueue: Promise<void> = Promise.resolve();
+let settingsWriteQueue: Promise<void> = Promise.resolve();
+const tabBlurredCounts = new Map<number, number>();
+let snoozeResumeTimer: ReturnType<typeof setTimeout> | undefined;
 
 interface StatsDelta {
   scanned: number;
@@ -161,14 +166,55 @@ function startOffscreen(): void {
   });
 }
 
-function scheduleStatsFlush(): void {
-  statsFlushTimer ??= setTimeout(() => {
+function flushStatsNow(): void {
+  if (statsFlushTimer !== undefined) {
+    clearTimeout(statsFlushTimer);
     statsFlushTimer = undefined;
-    const stats = cachedStats;
-    if (stats) {
-      trackTask("saveStats", () => saveStats(stats));
-    }
-  }, 1500);
+  }
+  const stats = cachedStats;
+  if (stats) {
+    trackTask("saveStats", () => saveStats(stats));
+  }
+}
+
+function scheduleStatsFlush(): void {
+  statsFlushTimer ??= setTimeout(flushStatsNow, 1500);
+}
+
+// Serialize settings updates so concurrent commands or menu clicks never clobber each other
+function mutateSettings(
+  updater: (current: GazeGuardSettings) => GazeGuardSettings,
+): Promise<GazeGuardSettings> {
+  const { promise, resolve, reject } =
+    Promise.withResolvers<GazeGuardSettings>();
+  settingsWriteQueue = settingsWriteQueue
+    .then(async () => {
+      const current = await getSettings();
+      const next = await saveSettings(updater(current));
+      cachedSettings = next;
+      scheduleSnoozeResume(next);
+      resolve(next);
+    })
+    .catch((error: unknown) => {
+      reject(error);
+    });
+  return promise;
+}
+
+function scheduleSnoozeResume(settings: GazeGuardSettings): void {
+  if (snoozeResumeTimer !== undefined) {
+    clearTimeout(snoozeResumeTimer);
+    snoozeResumeTimer = undefined;
+  }
+  const remaining = settings.snoozeUntilMs - Date.now();
+  if (remaining <= 0) return;
+  snoozeResumeTimer = setTimeout(
+    () => {
+      snoozeResumeTimer = undefined;
+      trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
+    },
+    Math.min(remaining + 200, 65 * 60 * 1000),
+  );
 }
 
 // Merge batched offscreen stats using EWMA after warm-up so latency never freezes at integer values
@@ -260,17 +306,23 @@ async function applyTabBadge(
   }
 }
 
-// Update the toolbar badge per tab to reflect pause or site-specific whitelist status
+function formatActiveBadgeText(tabId: number | undefined): string {
+  const blurredCount =
+    tabId === undefined ? 0 : (tabBlurredCounts.get(tabId) ?? 0);
+  if (blurredCount <= 0) return "ON";
+  return blurredCount > 99 ? "99+" : String(blurredCount);
+}
+
+// Update the toolbar badge per tab to reflect pause, snooze, whitelist, or live blurred count
 async function updateActionBadge(
   tabId?: number,
   knownUrl?: string,
 ): Promise<void> {
   const settings = await getSettings();
-  if (settings.status === "paused") {
+  if (isProtectionPaused(settings)) {
     await applyTabBadge(tabId, "OFF", BADGE_COLORS.paused);
     return;
   }
-
   let hostname = safeHostname(knownUrl);
   if (!hostname && tabId !== undefined) {
     try {
@@ -280,7 +332,6 @@ async function updateActionBadge(
       return;
     }
   }
-
   if (hostname && isHostnameWhitelisted(hostname, settings.whitelist)) {
     await applyTabBadge(tabId, "SKIP", BADGE_COLORS.whitelisted);
     return;
@@ -289,7 +340,7 @@ async function updateActionBadge(
     await applyTabBadge(tabId, "", BADGE_COLORS.whitelisted);
     return;
   }
-  await applyTabBadge(tabId, "ON", BADGE_COLORS.active);
+  await applyTabBadge(tabId, formatActiveBadgeText(tabId), BADGE_COLORS.active);
 }
 
 // Refresh every active tab's badge when global settings or whitelist change
@@ -339,14 +390,15 @@ function registerContextMenus(): void {
 }
 
 async function toggleSiteWhitelist(
-  settings: GazeGuardSettings,
   tabId?: number,
   tabUrl?: string,
 ): Promise<void> {
   const hostname = safeHostname(tabUrl);
   if (!hostname) return;
-  const whitelist = toggleWhitelistHost(settings.whitelist, hostname);
-  cachedSettings = await saveSettings({ ...settings, whitelist });
+  await mutateSettings((current) => ({
+    ...current,
+    whitelist: toggleWhitelistHost(current.whitelist, hostname),
+  }));
   await updateActionBadge(tabId, tabUrl);
 }
 
@@ -381,35 +433,43 @@ async function handleContextMenuClick(input: {
     await sendRevealToFrame(input.tabId, input.frameId);
     return;
   }
-  const settings = await getSettings();
   if (input.menuItemId === MENU_TOGGLE_PAUSE) {
-    const nextStatus = settings.status === "paused" ? "active" : "paused";
-    cachedSettings = await saveSettings({ ...settings, status: nextStatus });
+    await mutateSettings((current) => ({
+      ...current,
+      status: isProtectionPaused(current) ? "active" : "paused",
+      snoozeUntilMs: 0,
+    }));
     await refreshActiveTabBadges();
     return;
   }
   if (input.menuItemId === MENU_TOGGLE_MODE) {
-    const nextMode = settings.blurMode === "full" ? "region" : "full";
-    cachedSettings = await saveSettings({ ...settings, blurMode: nextMode });
+    await mutateSettings((current) => ({
+      ...current,
+      blurMode: current.blurMode === "full" ? "region" : "full",
+    }));
     return;
   }
   if (input.menuItemId === MENU_TOGGLE_SITE) {
-    await toggleSiteWhitelist(settings, input.tabId, input.tabUrl);
+    await toggleSiteWhitelist(input.tabId, input.tabUrl);
   }
 }
 
 // Handle browser-level keyboard shortcuts declared in manifest commands
 async function handleCommand(command: string): Promise<void> {
-  const settings = await getSettings();
   if (command === "toggle-pause") {
-    const nextStatus = settings.status === "paused" ? "active" : "paused";
-    cachedSettings = await saveSettings({ ...settings, status: nextStatus });
+    await mutateSettings((current) => ({
+      ...current,
+      status: isProtectionPaused(current) ? "active" : "paused",
+      snoozeUntilMs: 0,
+    }));
     await refreshActiveTabBadges();
     return;
   }
   if (command === "toggle-blur-mode") {
-    const nextMode = settings.blurMode === "full" ? "region" : "full";
-    cachedSettings = await saveSettings({ ...settings, blurMode: nextMode });
+    await mutateSettings((current) => ({
+      ...current,
+      blurMode: current.blurMode === "full" ? "region" : "full",
+    }));
     return;
   }
   if (command === "toggle-site") {
@@ -417,7 +477,7 @@ async function handleCommand(command: string): Promise<void> {
       active: true,
       currentWindow: true,
     });
-    await toggleSiteWhitelist(settings, tabs[0]?.id, tabs[0]?.url);
+    await toggleSiteWhitelist(tabs[0]?.id, tabs[0]?.url);
   }
 }
 
@@ -426,6 +486,8 @@ const HANDLED_MESSAGE_TYPES = new Set([
   "analyzeBatch",
   "ensureOffscreen",
   "getEngineStatus",
+  "retryWarmup",
+  "reportBlurredCount",
   "recordStatsDelta",
   "getStats",
   "resetStats",
@@ -450,37 +512,42 @@ async function handleStatsReadOrReset(reset: boolean): Promise<GazeGuardStats> {
   return cachedStats;
 }
 
+// Route background lifecycle, warmup retry, stats, and fallback analysis IPC messages
 async function handleMessage(message: RuntimeMessage): Promise<unknown> {
-  // Route lifecycle, status, stats, and fallback analysis messages cleanly
-  switch (message.type) {
-    case "ensureOffscreen": {
-      await ensureOffscreenDocument(true);
-      return { ok: true };
-    }
-    case "getEngineStatus": {
-      return fetchEngineStatus();
-    }
-    case "recordStatsDelta": {
-      recordStatsDelta(message);
-      return { ok: true };
-    }
-    case "analyzeMedia": {
-      return forwardAnalysis(message);
-    }
-    case "analyzeBatch": {
-      return forwardBatchAnalysis(message);
-    }
-    case "getStats": {
-      return handleStatsReadOrReset(false);
-    }
-    case "resetStats": {
-      return handleStatsReadOrReset(true);
-    }
-    case "pingOffscreen":
-    case "lookupCacheBatch": {
-      return undefined;
-    }
+  if (message.type === "ensureOffscreen") {
+    await ensureOffscreenDocument(true);
+    return { ok: true };
   }
+  if (message.type === "getEngineStatus") return fetchEngineStatus();
+  if (message.type === "retryWarmup") {
+    const status = await sendToOffscreen<EngineStatus>({ type: "retryWarmup" });
+    return status ?? { status: "loading", backend: "wasm", cacheSize: 0 };
+  }
+  if (message.type === "recordStatsDelta") {
+    recordStatsDelta(message);
+    return { ok: true };
+  }
+  if (message.type === "analyzeMedia") return forwardAnalysis(message);
+  if (message.type === "analyzeBatch") return forwardBatchAnalysis(message);
+  if (message.type === "getStats") return handleStatsReadOrReset(false);
+  if (message.type === "resetStats") return handleStatsReadOrReset(true);
+  return undefined;
+}
+
+function handleReportBlurredCount(sender: unknown, count: unknown): void {
+  const senderTabId = (sender as { tab?: { id?: number } } | undefined)?.tab
+    ?.id;
+  if (
+    senderTabId === undefined ||
+    typeof count !== "number" ||
+    !Number.isFinite(count)
+  ) {
+    return;
+  }
+  const safeCount = Math.max(0, Math.round(count));
+  if (tabBlurredCounts.get(senderTabId) === safeCount) return;
+  tabBlurredCounts.set(senderTabId, safeCount);
+  trackTask("updateActionBadge", () => updateActionBadge(senderTabId));
 }
 
 function isOffscreenEnvelope(message: unknown): boolean {
@@ -527,7 +594,14 @@ export default defineBackground(() => {
     trackTask("updateActionBadge", () => updateActionBadge(tabId));
   });
 
+  browser.tabs.onRemoved.addListener((tabId) => {
+    tabBlurredCounts.delete(tabId);
+  });
+
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status === "loading") {
+      tabBlurredCounts.delete(tabId);
+    }
     if (changeInfo.url || changeInfo.status === "loading") {
       trackTask("updateActionBadge", () =>
         updateActionBadge(tabId, changeInfo.url ?? tab.url),
@@ -535,13 +609,18 @@ export default defineBackground(() => {
     }
   });
 
+  browser.runtime.onSuspend.addListener(flushStatsNow);
+
   browser.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
       return;
     }
     settingsGeneration += 1;
     cachedSettings = undefined;
-    trackTask("refreshActiveTabBadges", refreshActiveTabBadges);
+    trackTask("refreshActiveTabBadges", async () => {
+      scheduleSnoozeResume(await getSettings());
+      await refreshActiveTabBadges();
+    });
   });
 
   // Ignore direct content->offscreen envelopes synchronously; handle SW lifecycle/stats messages
@@ -564,6 +643,12 @@ export default defineBackground(() => {
         typeof payload.type !== "string" ||
         !HANDLED_MESSAGE_TYPES.has(payload.type)
       ) {
+        return false;
+      }
+
+      if (payload.type === "reportBlurredCount") {
+        handleReportBlurredCount(sender, payload.count);
+        sendResponse({ ok: true });
         return false;
       }
 

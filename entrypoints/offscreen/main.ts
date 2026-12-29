@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from "@/lib/constants.ts";
 import {
   analyzeMediaPayload,
   getEngineStatus,
+  retryInferenceWarmup,
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
 import {
@@ -30,7 +31,8 @@ interface OffscreenEnvelope {
     | AnalyzeBatchRequest
     | LookupCacheBatchRequest
     | { type: "pingOffscreen" }
-    | { type: "getEngineStatus" };
+    | { type: "getEngineStatus" }
+    | { type: "retryWarmup" };
   settings?: GazeGuardSettings;
 }
 
@@ -142,12 +144,28 @@ function makePayloadError(
   if (payload.type === "lookupCacheBatch") {
     return { ok: false, hits: {} };
   }
+  const timedOut = /timed?\s*out/i.test(errorText);
   if (payload.type === "analyzeBatch") {
-    return { ok: false, results: [], batchLatencyMs: 0, error: errorText };
+    const results = payload.items.map(() => ({
+      ok: false,
+      decision: {
+        shouldBlur: timedOut,
+        reason: "error" as const,
+        confidence: 0,
+      },
+      cached: false,
+      latencyMs: 0,
+      error: errorText,
+    }));
+    return {
+      ok: false,
+      results,
+      batchLatencyMs: 0,
+      error: errorText,
+    };
   }
 
   // A timed-out inference is the hardest frame, so keep protection active instead of exposing it
-  const timedOut = /timed?\s*out/i.test(errorText);
   return {
     ok: false,
     decision: { shouldBlur: timedOut, reason: "error", confidence: 0 },
@@ -190,6 +208,14 @@ browser.runtime.onMessage.addListener(
     }
 
     if (envelope.payload.type === "getEngineStatus") {
+      sendResponse(getEngineStatus());
+      return false;
+    }
+
+    if (envelope.payload.type === "retryWarmup") {
+      retryInferenceWarmup().catch((error: unknown) => {
+        console.error("GazeGuard offscreen retry warmup failed", error);
+      });
       sendResponse(getEngineStatus());
       return false;
     }

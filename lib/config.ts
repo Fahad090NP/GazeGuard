@@ -66,19 +66,35 @@ export const BADGE_COLORS = {
   whitelisted: DESIGN_TOKENS["--gg-badge-whitelisted"],
 } as const;
 
+// Light-mode palette overrides applied dynamically when OS prefers-color-scheme: light
+export const LIGHT_THEME_OVERRIDES: Readonly<Record<string, string>> = {
+  "--gg-color-bg": "#f8fafc",
+  "--gg-color-surface": "#fff",
+  "--gg-color-border": "#cbd5e1",
+  "--gg-color-text": "#1e293b",
+  "--gg-color-text-strong": "#0f172a",
+  "--gg-color-text-soft": "#334155",
+  "--gg-color-text-muted": "#64748b",
+  "--gg-color-btn-text": "#0f172a",
+  "--gg-color-accent-strong": "#0f766e",
+  "--gg-color-accent-text": "#0f766e",
+  "--gg-color-paused-bg": "#fef3c7",
+  "--gg-color-paused-text": "#92400e",
+};
+
 // Injected page-overlay design values shared by preload and runtime blur stylesheets
 export const OVERLAY_TOKENS = {
   failsafeDuration: "6.5s",
   overlayZIndex: "2147483645",
-  regionRadius: "20px",
-  solidRadius: "12px",
+  regionRadius: "10px",
+  solidRadius: "10px",
   solidSurface: DESIGN_TOKENS["--gg-color-bg"],
   bgCoverGradient:
-    "linear-gradient(135deg, rgba(148, 163, 184, 0.28), rgba(100, 116, 139, 0.34))",
-  regionTint: "rgba(15, 23, 42, 0.28)",
-  darkRegionTint: "rgba(15, 23, 42, 0.52)",
+    "linear-gradient(135deg, rgba(148, 163, 184, 0.34), rgba(100, 116, 139, 0.42))",
+  regionTint: "rgba(15, 23, 42, 0.3)",
+  darkRegionTint: "rgba(15, 23, 42, 0.56)",
   regionMask:
-    "radial-gradient(ellipse 98% 98% at 50% 50%, #000 92%, transparent 100%)",
+    "radial-gradient(ellipse 100% 100% at 50% 50%, #000 95%, transparent 100%)",
 } as const;
 
 export const UI_TEXT = {

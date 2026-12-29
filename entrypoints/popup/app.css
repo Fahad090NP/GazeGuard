@@ -34,7 +34,7 @@
   padding: 2px var(--gg-space-md);
   border-radius: var(--gg-radius-pill);
   background-color: var(--gg-color-accent-strong);
-  color: var(--gg-color-accent-text);
+  color: var(--gg-color-on-accent);
 }
 
 .gg-pill-paused {
@@ -49,6 +49,23 @@
   font-size: 10px;
 }
 
+/* Interactive header actions, snooze bar, and shared button styling */
+.gg-pill-action {
+  cursor: pointer;
+}
+
+.gg-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--gg-space-xs);
+}
+
+.gg-snooze-row {
+  display: flex;
+  align-items: center;
+  gap: var(--gg-space-xs);
+}
+
 .gg-btn {
   border: 1px solid var(--gg-color-border);
   background-color: var(--gg-color-surface);
@@ -57,6 +74,11 @@
   padding: var(--gg-space-sm) var(--gg-space-md);
   font-size: 12px;
   font-weight: 600;
+}
+
+.gg-snooze-row .gg-btn {
+  flex: 1;
+  text-align: center;
 }
 
 .gg-btn:hover {
@@ -80,6 +102,7 @@
   background-color: var(--gg-color-paused-bg);
   border-radius: var(--gg-radius-md);
   padding: var(--gg-space-sm) var(--gg-space-lg);
+  text-align: start;
 }
 
 /* Card shell and active-site host row */
@@ -114,6 +137,8 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: var(--gg-host-max-width);
+  direction: ltr;
+  text-align: start;
 }
 
 .gg-host-sub {

@@ -1,4 +1,4 @@
-/* Base popup typography, scroll bounds, focus ring, and box-sizing reset rules. */
+/* Base popup typography, scroll bounds, focus ring, and reduced-motion reset rules. */
 
 :root {
   font-family:
@@ -6,10 +6,11 @@
     -apple-system,
     "Segoe UI",
     Roboto,
+    Tahoma,
     sans-serif;
   line-height: 1.4;
   font-weight: 400;
-  color-scheme: dark;
+  color-scheme: dark light;
   color: var(--gg-color-text);
   background-color: var(--gg-color-bg);
 }
@@ -32,7 +33,21 @@ button {
   cursor: pointer;
 }
 
+button:disabled,
+input:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 :focus-visible {
   outline: 2px solid var(--gg-color-accent);
   outline-offset: 2px;
+}
+
+/* Disable transitions for users who prefer reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms;
+    transition-duration: 0.01ms;
+  }
 }

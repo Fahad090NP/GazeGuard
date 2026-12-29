@@ -13,6 +13,7 @@ export const STATS_STORAGE_KEY = "gazeguard:stats";
 // Default configuration values for new installations favoring zero-leak full blur
 export const DEFAULT_SETTINGS: GazeGuardSettings = {
   status: "active",
+  snoozeUntilMs: 0,
   preset: "balanced",
   blurMode: "full",
   blurStyle: "blur",

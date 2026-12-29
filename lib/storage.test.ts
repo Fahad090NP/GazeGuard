@@ -3,8 +3,10 @@
 import { describe, expect, it } from "bun:test";
 
 import { DEFAULT_SETTINGS } from "./constants.ts";
+import { detectUiLocale, isRtlLocale } from "./i18n.ts";
 import {
   applyPreset,
+  isProtectionPaused,
   sanitizeSettings,
   toggleWhitelistHost,
 } from "./storage.ts";
@@ -102,5 +104,19 @@ describe("presets and whitelist toggling", () => {
     const removed = toggleWhitelistHost(added, "youtube.com");
 
     expect(removed).toEqual([]);
+  });
+
+  it("evaluates timed snooze windows and RTL locale detection cleanly", () => {
+    expect(isProtectionPaused(DEFAULT_SETTINGS, 1000)).toBe(false);
+    expect(
+      isProtectionPaused({ ...DEFAULT_SETTINGS, snoozeUntilMs: 5000 }, 1000),
+    ).toBe(true);
+    expect(
+      isProtectionPaused({ ...DEFAULT_SETTINGS, snoozeUntilMs: 5000 }, 6000),
+    ).toBe(false);
+    expect(isRtlLocale(detectUiLocale("ar-SA"))).toBe(true);
+    expect(isRtlLocale(detectUiLocale("ur-PK"))).toBe(true);
+    expect(isRtlLocale(detectUiLocale("tr-TR"))).toBe(false);
+    expect(detectUiLocale("en-US")).toBe("en");
   });
 });

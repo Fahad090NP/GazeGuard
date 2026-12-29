@@ -26,6 +26,7 @@ export type BooleanSettingKey =
 // Persistent extension settings synchronized across contexts
 export interface GazeGuardSettings {
   status: ProtectionStatus;
+  snoozeUntilMs: number;
   preset: DetectionPreset;
   blurMode: BlurMode;
   blurStyle: BlurStyle;
@@ -148,6 +149,8 @@ export type RuntimeMessage =
   | LookupCacheBatchRequest
   | { type: "ensureOffscreen" }
   | { type: "getEngineStatus" }
+  | { type: "retryWarmup" }
+  | { type: "reportBlurredCount"; count: number }
   | {
       type: "recordStatsDelta";
       scanned: number;

@@ -90,6 +90,12 @@ export function sanitizeSettings(raw: unknown): GazeGuardSettings {
 
   return {
     status: input.status === "paused" ? "paused" : "active",
+    snoozeUntilMs:
+      typeof input.snoozeUntilMs === "number" &&
+      Number.isFinite(input.snoozeUntilMs) &&
+      input.snoozeUntilMs > 0
+        ? Math.round(input.snoozeUntilMs)
+        : 0,
     preset: sanitizePreset(input.preset),
     blurMode: sanitizeBlurMode(input.blurMode),
     blurStyle: sanitizeBlurStyle(input.blurStyle),
@@ -185,6 +191,17 @@ export function toggleWhitelistHost(
     return whitelist.filter((entry) => normalizeHostname(entry) !== normalized);
   }
   return [...whitelist, normalized];
+}
+
+// Check whether protection is manually paused or within an active timed snooze window
+export function isProtectionPaused(
+  settings: GazeGuardSettings,
+  now = Date.now(),
+): boolean {
+  return (
+    settings.status === "paused" ||
+    (settings.snoozeUntilMs > 0 && settings.snoozeUntilMs > now)
+  );
 }
 
 // Persist and retrieve settings using WXT's browser.storage API

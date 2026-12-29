@@ -1,5 +1,6 @@
-// Popup control center for GazeGuard settings, blur styles, engine status, and live statistics.
+// Popup control center with i18n/RTL, light/dark theme, timed snooze, retry, and live stats.
 
+// Popup module imports for localized strings, storage helpers, and card components
 import type { ReactElement } from "react";
 import { useEffect, useRef, useState } from "react";
 
@@ -11,8 +12,14 @@ import {
   STATS_STORAGE_KEY,
 } from "@/lib/constants.ts";
 import {
+  detectUiLocale,
+  getUiStrings,
+  type LocalizedStrings,
+} from "@/lib/i18n.ts";
+import {
   type BooleanSettingKey,
   getBooleanSetting,
+  isProtectionPaused,
   isValidStats,
   loadSettings,
   loadStats,
@@ -42,13 +49,13 @@ import {
   WhitelistCard,
 } from "./components.tsx";
 
-// Surface popup promise failures instead of dropping them silently
 const logFailure =
   (label: string) =>
   (error: unknown): void => {
     console.warn(`popup: ${label} failed`, error);
   };
 
+// Active-tab host descriptor and live blurred media count probe
 interface ActiveTabInfo {
   tabId: number | undefined;
   hostname: string;
@@ -78,18 +85,25 @@ function isEngineStatus(value: unknown): value is EngineStatus {
   );
 }
 
-function formatEngineLabel(engine: EngineStatus | undefined): string {
-  if (!engine || engine.status === "loading") return UI_TEXT.engineLoading;
-  if (engine.status === "error") return UI_TEXT.engineError;
+function formatEngineLabel(
+  engine: EngineStatus | undefined,
+  strings: LocalizedStrings,
+): string {
+  if (!engine || engine.status === "loading") return strings.engineLoading;
+  if (engine.status === "error") return strings.engineError;
   return engine.backend === "webgpu"
-    ? UI_TEXT.engineWebGpu
-    : UI_TEXT.engineWasm;
+    ? strings.engineWebGpu
+    : strings.engineWasm;
 }
 
-function resolveStatusLabel(isPaused: boolean, isWhitelisted: boolean): string {
-  if (isPaused) return UI_TEXT.statusPaused;
-  if (isWhitelisted) return UI_TEXT.statusWhitelisted;
-  return UI_TEXT.statusActive;
+function resolveStatusLabel(
+  isPaused: boolean,
+  isWhitelisted: boolean,
+  strings: LocalizedStrings,
+): string {
+  if (isPaused) return strings.statusPaused;
+  if (isWhitelisted) return strings.statusWhitelisted;
+  return strings.statusActive;
 }
 
 // Probe frame 0 of the active tab; returns connected=false cleanly on pre-install open tabs
@@ -108,8 +122,11 @@ async function probeActiveTab(tabId: number): Promise<TabProbeResult> {
   }
 }
 
-// Poll offscreen engine status while models are warming so the badge transitions live
-function useEngineStatus(): EngineStatus | undefined {
+// Poll offscreen engine status while models are warming and allow explicit retry on error
+function useEngineStatus(): {
+  engine: EngineStatus | undefined;
+  retry: () => void;
+} {
   const [engine, setEngine] = useState<EngineStatus | undefined>();
   const engineStatus = engine?.status;
 
@@ -136,56 +153,118 @@ function useEngineStatus(): EngineStatus | undefined {
     };
   }, [engineStatus]);
 
-  return engine;
+  const retry = (): void => {
+    browser.runtime
+      .sendMessage<{ type: string }, unknown>({ type: "retryWarmup" })
+      .then((res) => {
+        if (isEngineStatus(res)) {
+          setEngine(res);
+          return;
+        }
+        setEngine({
+          status: "loading",
+          backend: engine?.backend ?? "wasm",
+          cacheSize: 0,
+        });
+      })
+      .catch(logFailure("retryWarmup"));
+  };
+
+  return { engine, retry };
 }
 
+// Query browser keyboard shortcut bindings dynamically from the manifest commands API
+function useShortcutSummary(): string {
+  const [summary, setSummary] = useState<string>(UI_TEXT.shortcuts);
+  useEffect(() => {
+    browser.commands
+      .getAll()
+      .then((commands) => {
+        const pause = commands.find((cmd) => cmd.name === "toggle-pause");
+        const mode = commands.find((cmd) => cmd.name === "toggle-blur-mode");
+        const parts: string[] = [];
+        if (pause?.shortcut) parts.push(`${pause.shortcut}: Pause`);
+        if (mode?.shortcut) parts.push(`${mode.shortcut}: Mode`);
+        if (parts.length > 0) setSummary(parts.join(" • "));
+      })
+      .catch(logFailure("commands.getAll"));
+  }, []);
+  return summary;
+}
+
+// Render the top popup header with status badge, retryable engine pill, and Pause/Resume button
 function PopupHeader({
   statusLabel,
   isInactiveHere,
   isPaused,
+  disabled,
   engine,
+  strings,
+  onRetryEngine,
   onTogglePause,
 }: Readonly<{
   statusLabel: string;
   isInactiveHere: boolean;
   isPaused: boolean;
+  disabled: boolean;
   engine: EngineStatus | undefined;
+  strings: LocalizedStrings;
+  onRetryEngine: () => void;
   onTogglePause: () => void;
 }>): ReactElement {
   return (
     <header className="gg-header">
       <div className="gg-brand">
-        <h1 className="gg-title">{UI_TEXT.appName}</h1>
+        <h1 className="gg-title">{strings.appName}</h1>
         <span className={cx("gg-pill", isInactiveHere && "gg-pill-paused")}>
           {statusLabel}
         </span>
-        <span
-          className={cx(
-            "gg-pill",
-            "gg-pill-engine",
-            engine?.status === "error" && "gg-pill-paused",
-          )}
-        >
-          {formatEngineLabel(engine)}
-        </span>
+        {engine?.status === "error" ? (
+          <button
+            type="button"
+            className="gg-pill gg-pill-paused gg-pill-action"
+            title={engine.error ?? strings.retryEngine}
+            onClick={onRetryEngine}
+          >
+            {formatEngineLabel(engine, strings)}
+          </button>
+        ) : (
+          <span className="gg-pill gg-pill-engine">
+            {formatEngineLabel(engine, strings)}
+          </span>
+        )}
       </div>
-      <button
-        type="button"
-        className={cx("gg-btn", isPaused && "gg-btn-primary")}
-        onClick={onTogglePause}
-      >
-        {isPaused ? UI_TEXT.resume : UI_TEXT.pause}
-      </button>
+      <div className="gg-header-actions">
+        <button
+          type="button"
+          disabled={disabled}
+          className={cx("gg-btn", isPaused && "gg-btn-primary")}
+          onClick={onTogglePause}
+        >
+          {isPaused ? strings.resume : strings.pause}
+        </button>
+      </div>
     </header>
   );
 }
 
-// Render the GazeGuard popup control panel with instant click persistence and storage-driven sync
+// Convert snooze expiration timestamps to compact local clock text
+function formatSnoozeTime(ms: number, locale: string): string {
+  return new Date(ms).toLocaleTimeString(locale, {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+// Render the GazeGuard popup control panel with i18n, RTL, timed snooze, and live sync
 function App(): ReactElement {
+  const locale = detectUiLocale();
+  const strings = getUiStrings(locale);
+  const shortcutSummary = useShortcutSummary();
   const [settings, setSettings] = useState<GazeGuardSettings>(DEFAULT_SETTINGS);
   const [hydrated, setHydrated] = useState(false);
   const [stats, setStats] = useState<GazeGuardStats>(DEFAULT_STATS);
-  const engine = useEngineStatus();
+  const { engine, retry } = useEngineStatus();
   const [activeTab, setActiveTab] = useState<ActiveTabInfo>({
     tabId: undefined,
     hostname: "",
@@ -194,6 +273,7 @@ function App(): ReactElement {
     connected: true,
     blurred: 0,
   });
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [rescanFeedback, setRescanFeedback] = useState(false);
   const [resetFeedback, setResetFeedback] = useState(false);
   const hydratedRef = useRef(false);
@@ -212,7 +292,6 @@ function App(): ReactElement {
   const pendingDraftRef = useRef<GazeGuardSettings | undefined>(undefined);
 
   useEffect(() => {
-    // Hydrate settings, global stats, and active-tab blur count before accepting writes
     loadSettings()
       .then((loaded) => {
         setSettings(loaded);
@@ -266,7 +345,7 @@ function App(): ReactElement {
       }
     };
 
-    // React to live settings and stats writes and flush pending slider drags if popup closes early
+    // Persist immediate changes cleanly and flush pending slider drags on close
     browser.storage.onChanged.addListener(handleStorageChange);
     globalThis.addEventListener("pagehide", flushPendingDraft);
     return () => {
@@ -279,7 +358,7 @@ function App(): ReactElement {
     };
   }, []);
 
-  // Save discrete button/toggle clicks immediately once initial settings hydration finishes
+  // Immediate save path for discrete toggles, presets, and whitelist actions
   const saveImmediate = (next: GazeGuardSettings): void => {
     if (!hydratedRef.current) return;
     if (saveTimerRef.current !== undefined) {
@@ -287,11 +366,12 @@ function App(): ReactElement {
       saveTimerRef.current = undefined;
     }
     pendingDraftRef.current = undefined;
+    setNowMs(Date.now());
     setSettings(next);
     saveSettings(next).catch(logFailure("saveSettings"));
   };
 
-  // Debounce continuous slider drags to prevent excessive sync storage writes
+  // Debounced save path for continuous slider drags
   const saveDebounced = (next: GazeGuardSettings): void => {
     if (!hydratedRef.current) return;
     setSettings(next);
@@ -316,12 +396,20 @@ function App(): ReactElement {
   ): "added" | "exists" | "invalid" => {
     const clean = normalizeHostname(rawHost);
     if (!isValidWhitelistHost(clean)) return "invalid";
-    if (settings.whitelist.includes(clean)) return "exists";
+    if (isHostnameWhitelisted(clean, settings.whitelist)) return "exists";
     saveImmediate({ ...settings, whitelist: [...settings.whitelist, clean] });
     return "added";
   };
 
-  // Trigger a frame-0 rescan or reload disconnected pre-install tabs cleanly
+  const handleSnooze = (minutes: number): void => {
+    saveImmediate({
+      ...settings,
+      status: "active",
+      snoozeUntilMs: Date.now() + minutes * 60_000,
+    });
+  };
+
+  // Trigger a frame-0 rescan or reload disconnected pre-install tabs
   const handleRescanPage = (): void => {
     const tabId = activeTab.tabId;
     if (tabId === undefined) return;
@@ -359,14 +447,26 @@ function App(): ReactElement {
       .catch(logFailure("rescanTab"));
   };
 
-  // Compute derived status flags once to keep header pills and active-site counters consistent
+  // Compute active status pills and snooze banner state from hydrated settings
   const hostname = activeTab.hostname;
   const isWhitelisted =
     hostname.length > 0 && isHostnameWhitelisted(hostname, settings.whitelist);
-  const isPaused = settings.status === "paused";
+  const isSnoozed =
+    settings.status === "active" && settings.snoozeUntilMs > nowMs;
+  const isPaused = isProtectionPaused(settings, nowMs);
   const isInactiveHere = isPaused || isWhitelisted;
-  const statusLabel = resolveStatusLabel(isPaused, isWhitelisted);
+  const statusLabel = resolveStatusLabel(isPaused, isWhitelisted, strings);
   const visibleTabBlurred = isInactiveHere ? 0 : tabState.blurred;
+
+  // Render dynamic command shortcut summary and local stats reset button
+  const resetGlobalStats = (): void => {
+    browser.runtime
+      .sendMessage<{ type: string }, unknown>({ type: "resetStats" })
+      .then((res) => {
+        if (isValidStats(res)) setStats(res);
+      })
+      .catch(logFailure("resetStats"));
+  };
 
   return (
     <main className="root" aria-busy={!hydrated}>
@@ -374,20 +474,64 @@ function App(): ReactElement {
         statusLabel={statusLabel}
         isInactiveHere={isInactiveHere}
         isPaused={isPaused}
+        disabled={!hydrated}
         engine={engine}
+        strings={strings}
+        onRetryEngine={retry}
         onTogglePause={() => {
           saveImmediate({
             ...settings,
             status: isPaused ? "active" : "paused",
+            snoozeUntilMs: 0,
           });
         }}
       />
 
       {isPaused ? (
         <div className="gg-banner-paused" role="status">
-          {UI_TEXT.pausedBanner}
+          {isSnoozed ? (
+            <>
+              {strings.snoozedBanner}{" "}
+              <bdi>{formatSnoozeTime(settings.snoozeUntilMs, locale)}</bdi>
+            </>
+          ) : (
+            strings.pausedBanner
+          )}
         </div>
-      ) : undefined}
+      ) : (
+        <div className="gg-snooze-row">
+          <button
+            type="button"
+            disabled={!hydrated}
+            className="gg-btn gg-btn-compact"
+            onClick={() => {
+              handleSnooze(5);
+            }}
+          >
+            {strings.snooze5m}
+          </button>
+          <button
+            type="button"
+            disabled={!hydrated}
+            className="gg-btn gg-btn-compact"
+            onClick={() => {
+              handleSnooze(15);
+            }}
+          >
+            {strings.snooze15m}
+          </button>
+          <button
+            type="button"
+            disabled={!hydrated}
+            className="gg-btn gg-btn-compact"
+            onClick={() => {
+              handleSnooze(60);
+            }}
+          >
+            {strings.snooze1h}
+          </button>
+        </div>
+      )}
 
       {hostname ? (
         <ActiveSiteCard
@@ -396,9 +540,11 @@ function App(): ReactElement {
           tabConnected={tabState.connected}
           rescanDone={rescanFeedback}
           isWhitelisted={isWhitelisted}
+          disabled={!hydrated}
+          strings={strings}
           onRescan={handleRescanPage}
           onToggleSite={() => {
-            // Persist active-site whitelist change immediately on button click
+            // Persist active-site whitelist change immediately on click
             saveImmediate({
               ...settings,
               whitelist: toggleWhitelistHost(settings.whitelist, hostname),
@@ -407,21 +553,31 @@ function App(): ReactElement {
         />
       ) : undefined}
 
-      <StatsCard stats={stats} />
+      <StatsCard stats={stats} strings={strings} />
 
       <PresetsCard
         settings={settings}
+        disabled={!hydrated}
+        strings={strings}
         onImmediateChange={saveImmediate}
         onToggle={toggleBoolean}
       />
 
-      <SlidersCard settings={settings} onSlideChange={saveDebounced} />
+      <SlidersCard
+        settings={settings}
+        hydrating={!hydrated}
+        strings={strings}
+        onSlideChange={saveDebounced}
+      />
 
       <AdvancedCard
         settings={settings}
+        hydrating={!hydrated}
         resetDone={resetFeedback}
+        strings={strings}
         onSlideChange={saveDebounced}
         onResetDefaults={() => {
+          // Reset tuning defaults while preserving the user's skipped sites list
           saveImmediate({ ...DEFAULT_SETTINGS, whitelist: settings.whitelist });
           setResetFeedback(true);
           clearTimeout(resetTimerRef.current);
@@ -433,9 +589,10 @@ function App(): ReactElement {
 
       <WhitelistCard
         whitelist={settings.whitelist}
+        disabled={!hydrated}
+        strings={strings}
         onAdd={handleAddWhitelist}
         onRemove={(host) => {
-          // Persist domain removal immediately so popup closure never drops it
           saveImmediate({
             ...settings,
             whitelist: toggleWhitelistHost(settings.whitelist, host),
@@ -444,26 +601,13 @@ function App(): ReactElement {
       />
 
       <footer className="gg-footer">
-        <span>{UI_TEXT.shortcuts}</span>
-        <button
-          type="button"
-          className="gg-btn"
-          onClick={() => {
-            // Reset persisted local scan and latency counters
-            browser.runtime
-              .sendMessage<{ type: string }, unknown>({ type: "resetStats" })
-              .then((res) => {
-                if (isValidStats(res)) setStats(res);
-              })
-              .catch(logFailure("resetStats"));
-          }}
-        >
-          {UI_TEXT.resetStats}
+        <span>{shortcutSummary}</span>
+        <button type="button" className="gg-btn" onClick={resetGlobalStats}>
+          {strings.resetStats}
         </button>
       </footer>
     </main>
   );
 }
 
-// Export the root popup component for WXT React mounting
 export default App;

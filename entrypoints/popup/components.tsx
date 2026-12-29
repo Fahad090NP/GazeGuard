@@ -1,4 +1,4 @@
-// Reusable popup UI cards for active site, statistics, blur styles, presets, sliders, and whitelist.
+// Reusable localized popup UI cards with tooltips, accessibility, and coupled disabled states.
 
 import type { ReactElement } from "react";
 import { useState } from "react";
@@ -10,14 +10,20 @@ import {
   type SliderDescriptor,
   SLIDER_DESCRIPTORS,
   TOGGLE_ITEMS,
-  UI_TEXT,
 } from "@/lib/config.ts";
+import type { LocalizedStrings } from "@/lib/i18n.ts";
 import {
   applyPreset,
   type BooleanSettingKey,
   getBooleanSetting,
 } from "@/lib/storage.ts";
-import type { GazeGuardSettings, GazeGuardStats } from "@/lib/types.ts";
+import type {
+  BlurMode,
+  BlurStyle,
+  DetectionPreset,
+  GazeGuardSettings,
+  GazeGuardStats,
+} from "@/lib/types.ts";
 import { cx } from "@/lib/ui.ts";
 
 // Format large counters compactly so 5+ digit values never break the 4-column stats grid
@@ -28,23 +34,86 @@ function formatCompactCount(value: number): string {
   return String(value);
 }
 
-// Render one labeled range input driven by a canonical slider descriptor
+function getSliderLabel(
+  key: SliderDescriptor["key"],
+  strings: LocalizedStrings,
+): string {
+  switch (key) {
+    case "strictness": {
+      return strings.labelStrictness;
+    }
+    case "blurRadiusPx": {
+      return strings.labelBlurRadius;
+    }
+    case "maxVideoFps": {
+      return strings.labelVideoFps;
+    }
+    case "hoverDelayMs": {
+      return strings.labelHoverDelay;
+    }
+    case "minMediaSizePx": {
+      return strings.labelMinSize;
+    }
+  }
+}
+
+function getSliderTip(
+  key: SliderDescriptor["key"],
+  strings: LocalizedStrings,
+): string | undefined {
+  if (key === "strictness") return strings.tipStrictness;
+  if (key === "minMediaSizePx") return strings.tipMinSize;
+  if (key === "maxVideoFps") return strings.tipVideoFps;
+  return undefined;
+}
+
+function getModeText(
+  mode: BlurMode,
+  strings: LocalizedStrings,
+): { label: string; tip: string } {
+  return mode === "full"
+    ? { label: strings.modeFull, tip: strings.tipModeFull }
+    : { label: strings.modeRegion, tip: strings.tipModeRegion };
+}
+
+function getStyleLabel(style: BlurStyle, strings: LocalizedStrings): string {
+  if (style === "darkBlur") return strings.styleDarkBlur;
+  if (style === "solid") return strings.styleSolid;
+  return strings.styleBlur;
+}
+
+function getPresetLabel(
+  preset: Exclude<DetectionPreset, "custom">,
+  strings: LocalizedStrings,
+): string {
+  if (preset === "strict") return strings.presetStrict;
+  if (preset === "nsfwOnly") return strings.presetNsfw;
+  return strings.presetModest;
+}
+
+// Format slider accessible value text and tooltip hints
 function SliderRow({
   descriptor,
+  strings,
   value,
   disabled,
   onChange,
 }: Readonly<{
   descriptor: SliderDescriptor;
+  strings: LocalizedStrings;
   value: number;
   disabled?: boolean;
   onChange: (value: number) => void;
 }>): ReactElement {
+  const formatted = descriptor.format(value);
   return (
-    <div className={cx("gg-slider-row", disabled && "gg-control-disabled")}>
+    <div
+      className={cx("gg-slider-row", disabled && "gg-control-disabled")}
+      title={getSliderTip(descriptor.key, strings)}
+    >
       <label className="gg-slider-label" htmlFor={descriptor.id}>
-        <span>{descriptor.label}</span>
-        <span>{descriptor.format(value)}</span>
+        <span>{getSliderLabel(descriptor.key, strings)}</span>
+        <span>{formatted}</span>
       </label>
       <input
         id={descriptor.id}
@@ -53,6 +122,7 @@ function SliderRow({
         max={descriptor.max}
         step={descriptor.step}
         value={value}
+        aria-valuetext={formatted}
         disabled={disabled}
         className="gg-slider"
         onChange={(event) => {
@@ -63,17 +133,19 @@ function SliderRow({
   );
 }
 
+// Display a warning hint for disconnected tabs or the live active-tab blur count
 function renderHostSubtitle(
   tabConnected: boolean,
   tabBlurred: number,
+  strings: LocalizedStrings,
 ): ReactElement | undefined {
   if (!tabConnected) {
-    return <span className="gg-host-warn">{UI_TEXT.reloadHint}</span>;
+    return <span className="gg-host-warn">{strings.reloadHint}</span>;
   }
   if (tabBlurred > 0) {
     return (
       <span className="gg-host-sub">
-        {tabBlurred} {UI_TEXT.pageBlurred}
+        {tabBlurred} {strings.pageBlurred}
       </span>
     );
   }
@@ -87,6 +159,8 @@ export function ActiveSiteCard({
   tabConnected,
   rescanDone,
   isWhitelisted,
+  disabled,
+  strings,
   onRescan,
   onToggleSite,
 }: Readonly<{
@@ -95,14 +169,16 @@ export function ActiveSiteCard({
   tabConnected: boolean;
   rescanDone: boolean;
   isWhitelisted: boolean;
+  disabled: boolean;
+  strings: LocalizedStrings;
   onRescan: () => void;
   onToggleSite: () => void;
 }>): ReactElement {
-  let actionLabel: string = UI_TEXT.rescanPage;
+  let actionLabel: string = strings.rescanPage;
   if (!tabConnected) {
-    actionLabel = UI_TEXT.reloadTab;
+    actionLabel = strings.reloadTab;
   } else if (rescanDone) {
-    actionLabel = UI_TEXT.rescanDone;
+    actionLabel = strings.rescanDone;
   }
 
   return (
@@ -112,12 +188,14 @@ export function ActiveSiteCard({
           <span className="gg-host" title={host}>
             {host}
           </span>
-          {renderHostSubtitle(tabConnected, tabBlurred)}
+          {renderHostSubtitle(tabConnected, tabBlurred, strings)}
         </div>
         <div className="gg-row-actions">
           <button
             type="button"
             className="gg-btn gg-btn-compact"
+            disabled={disabled}
+            aria-live="polite"
             onClick={onRescan}
           >
             {actionLabel}
@@ -125,9 +203,10 @@ export function ActiveSiteCard({
           <button
             type="button"
             className="gg-btn gg-btn-compact"
+            disabled={disabled}
             onClick={onToggleSite}
           >
-            {isWhitelisted ? UI_TEXT.enableHere : UI_TEXT.skipSite}
+            {isWhitelisted ? strings.enableHere : strings.skipSite}
           </button>
         </div>
       </div>
@@ -138,7 +217,11 @@ export function ActiveSiteCard({
 // Render local scan, blur, cache hit-rate, and per-item latency counters
 export function StatsCard({
   stats,
-}: Readonly<{ stats: GazeGuardStats }>): ReactElement {
+  strings,
+}: Readonly<{
+  stats: GazeGuardStats;
+  strings: LocalizedStrings;
+}>): ReactElement {
   const cacheRate =
     stats.scanned > 0
       ? `${String(Math.round((stats.cacheHits / stats.scanned) * 100))}%`
@@ -149,10 +232,10 @@ export function StatsCard({
       : `${String(stats.avgLatencyMs)}ms`;
 
   const entries = [
-    { label: UI_TEXT.statScanned, value: formatCompactCount(stats.scanned) },
-    { label: UI_TEXT.statBlurred, value: formatCompactCount(stats.blurred) },
-    { label: UI_TEXT.statCache, value: cacheRate },
-    { label: UI_TEXT.statAvgLatency, value: latencyLabel },
+    { label: strings.statScanned, value: formatCompactCount(stats.scanned) },
+    { label: strings.statBlurred, value: formatCompactCount(stats.blurred) },
+    { label: strings.statCache, value: cacheRate },
+    { label: strings.statAvgLatency, value: latencyLabel },
   ];
 
   return (
@@ -172,32 +255,41 @@ export function StatsCard({
 // Render blur mode, blur style, preset pills, and coupled detection/visual toggles
 export function PresetsCard({
   settings,
+  disabled,
+  strings,
   onImmediateChange,
   onToggle,
 }: Readonly<{
   settings: GazeGuardSettings;
+  disabled: boolean;
+  strings: LocalizedStrings;
   onImmediateChange: (next: GazeGuardSettings) => void;
   onToggle: (key: BooleanSettingKey) => void;
 }>): ReactElement {
   return (
     <section className="gg-card">
       <div className="gg-modes">
-        {BLUR_MODES.map((mode) => (
-          <button
-            key={mode.id}
-            type="button"
-            aria-pressed={settings.blurMode === mode.id}
-            className={cx(
-              "gg-preset-btn",
-              settings.blurMode === mode.id && "gg-preset-active",
-            )}
-            onClick={() => {
-              onImmediateChange({ ...settings, blurMode: mode.id });
-            }}
-          >
-            {mode.label}
-          </button>
-        ))}
+        {BLUR_MODES.map((mode) => {
+          const text = getModeText(mode.id, strings);
+          return (
+            <button
+              key={mode.id}
+              type="button"
+              disabled={disabled}
+              title={text.tip}
+              aria-pressed={settings.blurMode === mode.id}
+              className={cx(
+                "gg-preset-btn",
+                settings.blurMode === mode.id && "gg-preset-active",
+              )}
+              onClick={() => {
+                onImmediateChange({ ...settings, blurMode: mode.id });
+              }}
+            >
+              {text.label}
+            </button>
+          );
+        })}
       </div>
 
       <div className="gg-styles">
@@ -205,75 +297,103 @@ export function PresetsCard({
           <button
             key={style.id}
             type="button"
+            disabled={disabled}
             aria-pressed={settings.blurStyle === style.id}
             className={cx(
               "gg-preset-btn",
               settings.blurStyle === style.id && "gg-preset-active",
             )}
             onClick={() => {
-              // Persist blur style change immediately without resetting the active preset
               onImmediateChange({ ...settings, blurStyle: style.id });
             }}
           >
-            {style.label}
+            {getStyleLabel(style.id, strings)}
           </button>
         ))}
       </div>
 
-      <div className="gg-presets">
-        {PRESET_LIST.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            aria-pressed={settings.preset === item.id}
-            className={cx(
-              "gg-preset-btn",
-              settings.preset === item.id && "gg-preset-active",
-            )}
-            onClick={() => {
-              onImmediateChange(applyPreset(settings, item.id));
-            }}
-          >
-            {item.label}
-          </button>
-        ))}
-        <span
+      {renderPresetButtons(settings, disabled, strings, onImmediateChange)}
+
+      <ToggleGrid
+        settings={settings}
+        disabled={disabled}
+        strings={strings}
+        onToggle={onToggle}
+      />
+    </section>
+  );
+}
+
+// Preset pills paired with a live Custom badge when sliders diverge
+function renderPresetButtons(
+  settings: GazeGuardSettings,
+  disabled: boolean,
+  strings: LocalizedStrings,
+  onImmediateChange: (next: GazeGuardSettings) => void,
+): ReactElement {
+  return (
+    <div className="gg-presets">
+      {PRESET_LIST.map((item) => (
+        <button
+          key={item.id}
+          type="button"
+          disabled={disabled}
+          aria-pressed={settings.preset === item.id}
           className={cx(
             "gg-preset-btn",
-            "gg-preset-badge",
-            settings.preset === "custom" && "gg-preset-active",
+            settings.preset === item.id && "gg-preset-active",
           )}
+          onClick={() => {
+            onImmediateChange(applyPreset(settings, item.id));
+          }}
         >
-          {UI_TEXT.customPreset}
-        </span>
-      </div>
-
-      <ToggleGrid settings={settings} onToggle={onToggle} />
-    </section>
+          {getPresetLabel(item.id, strings)}
+        </button>
+      ))}
+      <span
+        className={cx(
+          "gg-preset-btn",
+          "gg-preset-badge",
+          settings.preset === "custom" && "gg-preset-active",
+        )}
+      >
+        {strings.customPreset}
+      </span>
+    </div>
   );
 }
 
 // Render two-column feature toggles with coupled disabled states
 function ToggleGrid({
   settings,
+  disabled,
+  strings,
   onToggle,
 }: Readonly<{
   settings: GazeGuardSettings;
+  disabled: boolean;
+  strings: LocalizedStrings;
   onToggle: (key: BooleanSettingKey) => void;
 }>): ReactElement {
   return (
     <div className="gg-grid">
       {TOGGLE_ITEMS.map((item) => {
-        const disabled = item.key === "blurBackgrounds" && !settings.blurImages;
+        const isDisabled =
+          disabled ||
+          (item.key === "blurBackgrounds" && !settings.blurImages) ||
+          (item.key === "grayscale" && settings.blurStyle === "solid");
+        const tip =
+          item.key === "blurryStart" ? strings.tipBlurryStart : undefined;
         return (
           <label
             key={item.key}
-            className={cx("gg-check", disabled && "gg-control-disabled")}
+            title={tip}
+            className={cx("gg-check", isDisabled && "gg-control-disabled")}
           >
             <input
               type="checkbox"
               checked={getBooleanSetting(settings, item.key)}
-              disabled={disabled}
+              disabled={isDisabled}
               onChange={() => {
                 onToggle(item.key);
               }}
@@ -289,9 +409,17 @@ function ToggleGrid({
 function isSliderDisabled(
   key: SliderDescriptor["key"],
   settings: GazeGuardSettings,
+  hydrating: boolean,
 ): boolean {
+  if (hydrating) return true;
   if (key === "maxVideoFps") return !settings.blurVideos;
   if (key === "hoverDelayMs") return !settings.revealOnHover;
+  if (key === "blurRadiusPx") return settings.blurStyle === "solid";
+  if (key === "strictness") {
+    return (
+      !settings.blurFemaleFaces && !settings.blurMaleFaces && !settings.blurNsfw
+    );
+  }
   return false;
 }
 
@@ -299,13 +427,17 @@ function isSliderDisabled(
 function SliderGroupCard({
   settings,
   group,
+  hydrating,
   resetDone,
+  strings,
   onSlideChange,
   onResetDefaults,
 }: Readonly<{
   settings: GazeGuardSettings;
   group: "core" | "advanced";
+  hydrating: boolean;
   resetDone?: boolean;
+  strings: LocalizedStrings;
   onSlideChange: (next: GazeGuardSettings) => void;
   onResetDefaults?: () => void;
 }>): ReactElement {
@@ -316,8 +448,9 @@ function SliderGroupCard({
     <SliderRow
       key={descriptor.id}
       descriptor={descriptor}
+      strings={strings}
       value={settings[descriptor.key]}
-      disabled={isSliderDisabled(descriptor.key, settings)}
+      disabled={isSliderDisabled(descriptor.key, settings, hydrating)}
       onChange={(value) => {
         onSlideChange({
           ...settings,
@@ -334,16 +467,18 @@ function SliderGroupCard({
   }
   return (
     <details className="gg-card gg-details">
-      <summary className="gg-summary">{UI_TEXT.advancedTuning}</summary>
+      <summary className="gg-summary">{strings.advancedTuning}</summary>
       <div className="gg-details-body">
         {content}
         {onResetDefaults ? (
           <button
             type="button"
+            disabled={hydrating}
+            aria-live="polite"
             className="gg-btn gg-btn-compact gg-reset-btn"
             onClick={onResetDefaults}
           >
-            {resetDone ? UI_TEXT.resetDone : UI_TEXT.resetDefaults}
+            {resetDone ? strings.resetDone : strings.resetDefaults}
           </button>
         ) : undefined}
       </div>
@@ -353,15 +488,21 @@ function SliderGroupCard({
 
 export function SlidersCard({
   settings,
+  hydrating,
+  strings,
   onSlideChange,
 }: Readonly<{
   settings: GazeGuardSettings;
+  hydrating: boolean;
+  strings: LocalizedStrings;
   onSlideChange: (next: GazeGuardSettings) => void;
 }>): ReactElement {
   return (
     <SliderGroupCard
       settings={settings}
       group="core"
+      hydrating={hydrating}
+      strings={strings}
       onSlideChange={onSlideChange}
     />
   );
@@ -369,12 +510,16 @@ export function SlidersCard({
 
 export function AdvancedCard({
   settings,
+  hydrating,
   resetDone,
+  strings,
   onSlideChange,
   onResetDefaults,
 }: Readonly<{
   settings: GazeGuardSettings;
+  hydrating: boolean;
   resetDone: boolean;
+  strings: LocalizedStrings;
   onSlideChange: (next: GazeGuardSettings) => void;
   onResetDefaults: () => void;
 }>): ReactElement {
@@ -382,7 +527,9 @@ export function AdvancedCard({
     <SliderGroupCard
       settings={settings}
       group="advanced"
+      hydrating={hydrating}
       resetDone={resetDone}
+      strings={strings}
       onSlideChange={onSlideChange}
       onResetDefaults={onResetDefaults}
     />
@@ -392,10 +539,14 @@ export function AdvancedCard({
 // Always-available collapsible whitelist manager with manual entry validation and one-click removal
 export function WhitelistCard({
   whitelist,
+  disabled,
+  strings,
   onAdd,
   onRemove,
 }: Readonly<{
   whitelist: readonly string[];
+  disabled: boolean;
+  strings: LocalizedStrings;
   onAdd: (host: string) => "added" | "exists" | "invalid";
   onRemove: (host: string) => void;
 }>): ReactElement {
@@ -405,12 +556,12 @@ export function WhitelistCard({
   return (
     <details className="gg-card gg-details">
       <summary className="gg-summary">
-        {UI_TEXT.skippedSites} ({whitelist.length})
+        {strings.skippedSites} ({whitelist.length})
       </summary>
       <form
         className="gg-whitelist-form"
         onSubmit={(event) => {
-          // Normalize pasted URLs or raw hostnames before persisting to whitelist
+          // Normalize pasted URLs or hostnames before saving to skipped sites
           event.preventDefault();
           const outcome = onAdd(draft);
           if (outcome === "added") {
@@ -420,24 +571,29 @@ export function WhitelistCard({
           }
           setFeedback(
             outcome === "exists"
-              ? UI_TEXT.siteAlreadyAdded
-              : UI_TEXT.siteInvalid,
+              ? strings.siteAlreadyAdded
+              : strings.siteInvalid,
           );
         }}
       >
         <input
           type="text"
           value={draft}
-          placeholder={UI_TEXT.addSitePlaceholder}
-          aria-label={UI_TEXT.skippedSites}
+          disabled={disabled}
+          placeholder={strings.addSitePlaceholder}
+          aria-label={strings.skippedSites}
           className="gg-input"
           onChange={(event) => {
             setDraft(event.target.value);
             if (feedback) setFeedback("");
           }}
         />
-        <button type="submit" className="gg-btn gg-btn-compact">
-          {UI_TEXT.addSite}
+        <button
+          type="submit"
+          disabled={disabled}
+          className="gg-btn gg-btn-compact"
+        >
+          {strings.addSite}
         </button>
       </form>
       {feedback ? (
@@ -454,12 +610,13 @@ export function WhitelistCard({
               </span>
               <button
                 type="button"
+                disabled={disabled}
                 className="gg-btn gg-btn-compact"
                 onClick={() => {
                   onRemove(host);
                 }}
               >
-                {UI_TEXT.remove}
+                {strings.remove}
               </button>
             </div>
           ))}

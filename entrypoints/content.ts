@@ -18,14 +18,20 @@ import {
 import { SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   captureBlobUrlAsync,
+  CONTENT_MUTATION_OPTIONS,
   extractStaticPayload,
+  getAncestorOriginList,
   getElementSize,
   getImageCacheKey,
   getQuickElementSignature,
+  handleMissingStaticPayload,
   isGazeGuardOverlayNode,
+  isResponsiveImageMutation,
+  isUnloadedZeroImage,
   readUnderlyingBackgroundImage,
   requiresVisibleRescan,
   resolveMediaMutationTarget,
+  resolveMutatedImageSrc,
   type StaticPayload,
   stripGazeGuardClasses,
 } from "@/lib/contentMedia.ts";
@@ -42,8 +48,7 @@ import {
   tryApplyCachedPrediction,
 } from "@/lib/contentQueue.ts"; // Batch queue and direct offscreen IPC helpers
 import {
-  collectMediaElements,
-  collectShadowRoots,
+  collectMediaAndShadows,
   CONTAINER_BG_TAGS,
   extractBackgroundUrl,
   isDecorativeUiElement,
@@ -55,7 +60,11 @@ import {
   resolveSiteHostnames,
 } from "@/lib/domScanner.ts";
 import { buildMediaKey } from "@/lib/mediaProcessor.ts"; // Media key helper for deduplication
-import { loadSettings } from "@/lib/storage.ts";
+import {
+  isProtectionPaused,
+  loadSettings,
+  sanitizeSettings,
+} from "@/lib/storage.ts";
 import type { GazeGuardSettings } from "@/lib/types.ts";
 import { isHostnameWhitelisted } from "@/lib/url.ts";
 import {
@@ -85,22 +94,6 @@ function tryApplyCachedImage(
     `image:${cacheKey}`,
     settings,
   );
-}
-
-// Keep empty-src lazy images unchecked while clearing skippable SVG and inline backgrounds
-function handleMissingStaticPayload(element: MediaElement): void {
-  if (element instanceof HTMLImageElement) {
-    const src = element.currentSrc || element.src;
-    if (src && element.complete) markElementChecked(element);
-    return;
-  }
-  if (isSvgImageElement(element)) {
-    markElementChecked(element);
-    return;
-  }
-  if (element.style.backgroundImage) {
-    markElementChecked(element);
-  }
 }
 
 function enqueueStaticPayload(input: {
@@ -163,19 +156,6 @@ function queueWithBlobSupport(input: {
     });
 }
 
-// Hold preload blur on unloaded 0x0 images until load/error instead of marking checked early
-function isUnloadedZeroImage(
-  element: MediaElement,
-  width: number,
-  height: number,
-): boolean {
-  return (
-    element instanceof HTMLImageElement &&
-    !element.complete &&
-    (width === 0 || height === 0)
-  );
-}
-
 function analyzeStaticElement(
   element: MediaElement,
   settings: GazeGuardSettings,
@@ -199,7 +179,7 @@ function analyzeStaticElement(
 
   const payload = extractStaticPayload(element, settings);
   if (!payload) {
-    handleMissingStaticPayload(element);
+    handleMissingStaticPayload(element, markElementChecked);
     return;
   }
 
@@ -216,61 +196,18 @@ function analyzeStaticElement(
   queueWithBlobSupport({ element, payload, signature, probes });
 }
 
-const MUTATION_OPTIONS: MutationObserverInit = {
-  childList: true,
-  subtree: true,
-  attributes: true,
-  attributeOldValue: true,
-  attributeFilter: [
-    "src",
-    "srcset",
-    "poster",
-    "style",
-    "class",
-    "href",
-    "xlink:href",
-  ],
-};
-
-function invalidateSrcsetMutation(
-  target: HTMLImageElement,
-  settings: GazeGuardSettings,
-  active: boolean,
-): void {
-  deleteScannedSignature(target);
-  if (!active || !settings.blurImages) return;
-  resetElementBlurState(target);
-  markPendingBlur(target, settings);
-}
-
-function rearmMutatedImage(
-  target: HTMLImageElement,
-  cacheKey: string,
-  nextSig: string,
-  settings: GazeGuardSettings,
-): void {
-  if (tryApplyCachedPrediction(target, cacheKey, nextSig, settings)) return;
-  resetElementBlurState(target);
-  markPendingBlur(target, settings);
-}
-
-function resolveMutatedImageSrc(target: HTMLImageElement): string {
-  const usesCandidates =
-    Boolean(target.srcset) || target.parentElement?.tagName === "PICTURE";
-  return usesCandidates
-    ? target.currentSrc || target.src
-    : target.src || target.currentSrc;
-}
-
-// Re-arm pending blur immediately on src/srcset swaps without re-scanning unchanged images
 function invalidateMutatedImage(
   target: HTMLImageElement,
   attributeName: string | null,
   settings: GazeGuardSettings,
   active: boolean,
 ): boolean {
-  if (attributeName === "srcset") {
-    invalidateSrcsetMutation(target, settings, active);
+  if (isResponsiveImageMutation(target, attributeName)) {
+    deleteScannedSignature(target);
+    if (active && settings.blurImages) {
+      resetElementBlurState(target);
+      markPendingBlur(target, settings);
+    }
     return true;
   }
   const nextSrc = resolveMutatedImageSrc(target);
@@ -278,20 +215,16 @@ function invalidateMutatedImage(
   const cacheKey = getImageCacheKey(nextSrc);
   const nextSig = `image:${cacheKey}`;
   if (getScannedSignature(target) === nextSig) return false;
-
   deleteScannedSignature(target);
-  if (active && settings.blurImages) {
-    rearmMutatedImage(target, cacheKey, nextSig, settings);
+  if (
+    active &&
+    settings.blurImages &&
+    !tryApplyCachedPrediction(target, cacheKey, nextSig, settings)
+  ) {
+    resetElementBlurState(target);
+    markPendingBlur(target, settings);
   }
   return false;
-}
-
-function getAncestorOriginList(): string[] {
-  try {
-    return [...globalThis.location.ancestorOrigins];
-  } catch {
-    return [];
-  }
 }
 
 export default defineContentScript({
@@ -319,7 +252,27 @@ export default defineContentScript({
 
     let siteWhitelisted = isWhitelistedSite(settings.whitelist);
     const isSiteActive = (): boolean =>
-      settings.status === "active" && !siteWhitelisted;
+      !isProtectionPaused(settings) && !siteWhitelisted;
+    let snoozeTimer: ReturnType<typeof setTimeout> | undefined;
+    let badgeTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastReportedBadge = -1;
+
+    const reportBadgeCount = (): void => {
+      if (globalThis.self !== globalThis.top) return;
+      if (badgeTimer !== undefined) return;
+      badgeTimer = setTimeout(() => {
+        badgeTimer = undefined;
+        const count = isSiteActive() ? countActiveBlurredElements() : 0;
+        if (count === lastReportedBadge) return;
+        lastReportedBadge = count;
+        browser.runtime
+          .sendMessage({ type: "reportBlurredCount", count })
+          .catch((error: unknown) => {
+            console.warn("content: badge count report failed", error);
+          });
+      }, 450);
+    };
+
     setContentQueueContext(settings, isSiteActive);
 
     syncBlurStyles(settings, isSiteActive());
@@ -480,14 +433,23 @@ export default defineContentScript({
     };
 
     const observeNode = (root: ParentNode): void => {
-      for (const element of collectMediaElements(root)) {
+      if (knownCustomElements.size > 400) {
+        for (const el of knownCustomElements) {
+          if (!el.isConnected) knownCustomElements.delete(el);
+        }
+      }
+      const { media, shadows } = collectMediaAndShadows(
+        root,
+        knownCustomElements,
+      );
+      for (const element of media) {
         observeElement(element);
       }
-      for (const shadow of collectShadowRoots(root, knownCustomElements)) {
+      for (const shadow of shadows) {
         if (observedShadows.has(shadow)) continue;
         observedShadows.add(shadow);
         registerShadowRoot(shadow);
-        mutationObserver.observe(shadow, MUTATION_OPTIONS);
+        mutationObserver.observe(shadow, CONTENT_MUTATION_OPTIONS);
       }
     };
 
@@ -511,6 +473,7 @@ export default defineContentScript({
       }
     };
 
+    // Run background-container CSS checks inside one animation frame per batch
     const scheduleClassCheck = (target: HTMLElement): void => {
       pendingClassChecks.add(target);
       if (classCheckRaf !== 0) return;
@@ -541,10 +504,12 @@ export default defineContentScript({
       oldValue: string | null,
     ): void => {
       if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
+      const curClass =
+        typeof target.className === "string" ? target.className : "";
       if (
         typeof oldValue === "string" &&
-        stripGazeGuardClasses(oldValue) ===
-          stripGazeGuardClasses(target.className)
+        (oldValue.includes("gg-") || curClass.includes("gg-")) &&
+        stripGazeGuardClasses(oldValue) === stripGazeGuardClasses(curClass)
       ) {
         return;
       }
@@ -618,27 +583,37 @@ export default defineContentScript({
       handleMediaAttributeTarget(rawTarget, attributeName, oldValue);
     };
 
-    // Observe added/removed nodes and attribute updates across the page and Shadow DOMs
+    // Observe added/removed elements and attribute updates across the page and Shadow DOMs
+    const handleMutationRecord = (mutation: MutationRecord): boolean => {
+      if (
+        mutation.type === "attributes" &&
+        mutation.target instanceof Element
+      ) {
+        handleAttributeMutation(
+          mutation.target,
+          mutation.attributeName,
+          mutation.oldValue,
+        );
+        return false;
+      }
+      let removedElement = false;
+      for (const node of mutation.removedNodes) {
+        if (node instanceof Element && !isGazeGuardOverlayNode(node)) {
+          removedElement = true;
+        }
+      }
+      for (const node of mutation.addedNodes) {
+        if (node instanceof Element && !isGazeGuardOverlayNode(node)) {
+          observeNode(node);
+        }
+      }
+      return removedElement;
+    };
+
     const mutationObserver = new MutationObserver((mutations) => {
       let sawRemoval = false;
       for (const mutation of mutations) {
-        if (
-          mutation.type === "attributes" &&
-          mutation.target instanceof Element
-        ) {
-          handleAttributeMutation(
-            mutation.target,
-            mutation.attributeName,
-            mutation.oldValue,
-          );
-          continue;
-        }
-        if (mutation.removedNodes.length > 0) sawRemoval = true;
-        for (const node of mutation.addedNodes) {
-          if (node instanceof Element && !isGazeGuardOverlayNode(node)) {
-            observeNode(node);
-          }
-        }
+        if (handleMutationRecord(mutation)) sawRemoval = true;
       }
       if (sawRemoval) syncOnDomRemoval();
     });
@@ -669,9 +644,16 @@ export default defineContentScript({
       }
     };
 
+    if (globalThis.self === globalThis.top) {
+      setInterval(reportBadgeCount, 2000);
+    }
+
     // Start observing immediately at document_start as HTML streams in
     observeNode(document.documentElement);
-    mutationObserver.observe(document.documentElement, MUTATION_OPTIONS);
+    mutationObserver.observe(
+      document.documentElement,
+      CONTENT_MUTATION_OPTIONS,
+    );
     document.addEventListener("DOMContentLoaded", rescanCustomElementShadows, {
       once: true,
     });
@@ -726,6 +708,7 @@ export default defineContentScript({
         }
         if (msgType === "rescanTab") {
           rescanVisibleElements();
+          reportBadgeCount();
           sendResponse({ ok: true, blurred: countActiveBlurredElements() });
           return false;
         }
@@ -733,39 +716,74 @@ export default defineContentScript({
       },
     );
 
-    // Coalesce slider drags and only bump queue generation when protection stops or rescans
+    // Coalesce slider drags and apply newValue directly without redundant storage reads per iframe
     let settingsReloadTimer: ReturnType<typeof setTimeout> | undefined;
+    let latestStorageValue: unknown;
+    const armSnoozeTimer = (target: GazeGuardSettings): void => {
+      if (snoozeTimer !== undefined) {
+        clearTimeout(snoozeTimer);
+        snoozeTimer = undefined;
+      }
+      const remaining = target.snoozeUntilMs - Date.now();
+      if (remaining <= 0 || target.status !== "active") return;
+      const delay = Math.min(remaining + 150, 60 * 60 * 1000);
+      snoozeTimer = setTimeout(() => {
+        snoozeTimer = undefined;
+        applyUpdatedSettings(settings);
+      }, delay);
+    };
+
+    const applyUpdatedSettings = (next: GazeGuardSettings): void => {
+      const prev = settings;
+      const wasActive = isSiteActive();
+      settings = next;
+      setContentQueueContext(next, isSiteActive);
+      siteWhitelisted = isWhitelistedSite(next.whitelist);
+      armSnoozeTimer(next);
+      const nowActive = isSiteActive();
+      const hasInsufficientStages = reevaluateTrackedElements(
+        settings,
+        nowActive,
+      );
+      const needsRescan =
+        hasInsufficientStages ||
+        requiresVisibleRescan(prev, next, wasActive, nowActive);
+
+      // Keep in-flight batches alive on visual tweaks; invalidate only on pause or full rescan
+      if (!nowActive) {
+        bumpQueueGeneration();
+      } else if (needsRescan) {
+        bumpQueueGeneration();
+        rescanVisibleElements();
+      }
+      reportBadgeCount();
+    };
+
+    armSnoozeTimer(settings);
+    globalThis.addEventListener("pageshow", (event) => {
+      if (event instanceof PageTransitionEvent && event.persisted) {
+        lastReportedBadge = -1;
+        reportBadgeCount();
+      }
+    });
+
     browser.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== "sync" || !Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
         return;
       }
+      latestStorageValue = (
+        Reflect.get(changes, SETTINGS_STORAGE_KEY) as
+          { newValue?: unknown } | undefined
+      )?.newValue;
       if (settingsReloadTimer !== undefined) return;
       settingsReloadTimer = setTimeout(() => {
         settingsReloadTimer = undefined;
+        if (latestStorageValue !== undefined) {
+          applyUpdatedSettings(sanitizeSettings(latestStorageValue));
+          return;
+        }
         loadSettings()
-          .then((next) => {
-            const prev = settings;
-            const wasActive = isSiteActive();
-            settings = next;
-            setContentQueueContext(next, isSiteActive);
-            siteWhitelisted = isWhitelistedSite(next.whitelist);
-            const nowActive = isSiteActive();
-            const hasInsufficientStages = reevaluateTrackedElements(
-              settings,
-              nowActive,
-            );
-            const needsRescan =
-              hasInsufficientStages ||
-              requiresVisibleRescan(prev, next, wasActive, nowActive);
-
-            // Keep in-flight batches alive on visual tweaks; invalidate only on pause or full rescan
-            if (!nowActive) {
-              bumpQueueGeneration();
-            } else if (needsRescan) {
-              bumpQueueGeneration();
-              rescanVisibleElements();
-            }
-          })
+          .then(applyUpdatedSettings)
           .catch((error: unknown) => {
             console.warn("content: loadSettings failed", error);
           });
