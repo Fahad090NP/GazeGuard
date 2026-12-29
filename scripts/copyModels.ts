@@ -1,5 +1,6 @@
 // Copies ONNX Runtime WebAssembly files into public/ort for offline MV3 inference.
 
+import { existsSync } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import path from "node:path";
 
@@ -21,7 +22,19 @@ async function pruneStaleOrtFiles(): Promise<void> {
 }
 
 // Mirror ORT WebGPU/WASM JSPI worker runtime assets into public/ort for MV3 CSP
-if (await Bun.file(path.join(ORT_SOURCE, ORT_FILES[0])).exists()) {
+if (existsSync(ORT_SOURCE)) {
+  const missing: string[] = [];
+  for (const file of ORT_FILES) {
+    if (!(await Bun.file(path.join(ORT_SOURCE, file)).exists())) {
+      missing.push(file);
+    }
+  }
+  if (missing.length > 0) {
+    console.error(
+      `copyModels: missing ORT runtime file(s) in ${ORT_SOURCE}: ${missing.join(", ")}`,
+    );
+    process.exit(1);
+  }
   await Promise.all(
     ORT_FILES.map(async (file) => {
       await Bun.write(

@@ -84,12 +84,9 @@ export const PRESET_OVERRIDES: Record<
 
 // Inference limits shared across pipelines; see docs/inference.md#thresholds-and-tuning
 export const MODEL_INPUT_SIZE = 224;
-export const SCRFD_VIDEO_SIZE = 480;
-export const SCRFD_SINGLE_SIZE = 480;
-export const SCRFD_ATLAS_SIZE = 640;
+export const ATLAS_SIZE = 640;
 export const MAX_CAPTURE_DIMENSION = 640;
 export const MAX_BATCH_SIZE = 4;
 export const INFERENCE_CACHE_LIMIT = 2000;
 export const INFERENCE_TIMEOUT_MS = 18_000;
 export const VIDEO_POSITIVE_THRESHOLD = 1;
-export const VIDEO_NEGATIVE_THRESHOLD = 4;

@@ -1,6 +1,7 @@
 {
   "name": "gazeguard",
-  "description": "Privacy-first local AI browser extension for face, gender, and NSFW media filtering.",
+  "description": "Privacy-first local AI browser extension that blurs women, people, and NSFW content in images and videos—100% offline.",
+  "license": "MIT",
   "private": true,
   "version": "1.0.0",
   "type": "module",

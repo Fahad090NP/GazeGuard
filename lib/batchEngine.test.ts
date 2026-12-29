@@ -1,12 +1,7 @@
-// Unit tests for guttered Spatial Atlas layout, multi-crop NSFW, and gender fusion.
+// Unit tests for guttered Spatial Atlas layout and multi-crop NSFW coverage.
 
 import { describe, expect, it } from "bun:test";
 
-import { DEFAULT_SETTINGS } from "./constants.ts";
-import {
-  fuseGenderProbabilities,
-  shouldVerifyFaceWithHead,
-} from "./inferenceEngine.ts";
 import { computeNsfwCropWindows } from "./nsfwClassifier.ts";
 import { computeAtlasLayout, mapBoxToCell } from "./spatialAtlas.ts";
 
@@ -134,40 +129,5 @@ describe("computeNsfwCropWindows", () => {
         expect(crop.sh).toBeGreaterThan(0);
       }
     }
-  });
-});
-
-// Verify weighted ensemble fusion and selective MobileNetV4 head verification gating
-describe("gender probability fusion and gating", () => {
-  it("weights MobileNetV4 higher than genderage and skips clear extremes", () => {
-    const rescued = fuseGenderProbabilities(0.25, 0.82);
-    expect(rescued.gender).toBe("female");
-    expect(rescued.probFemale).toBeCloseTo(0.25 * 0.35 + 0.82 * 0.65, 5);
-
-    const confirmedMale = fuseGenderProbabilities(0.08, 0.05);
-    expect(confirmedMale.gender).toBe("male");
-
-    // Weight FairFace higher (0.85) on small or narrow-profile uncertain crops
-    const uncertain = fuseGenderProbabilities(0.2, 0.8, true);
-    expect(uncertain.probFemale).toBeCloseTo(0.2 * 0.15 + 0.8 * 0.85, 5);
-
-    // Ensure female probability at exactly 0.50 classifies female with true zero margin
-    const borderlineFifty = fuseGenderProbabilities(0.5, 0.5);
-    expect(borderlineFifty.gender).toBe("female");
-    expect(borderlineFifty.genderScore).toBe(0);
-
-    // Borderline genderage predictions trigger head verification while clear extremes skip it
-    expect(shouldVerifyFaceWithHead(0.35, DEFAULT_SETTINGS)).toBe(true);
-    expect(shouldVerifyFaceWithHead(0.004, DEFAULT_SETTINGS)).toBe(false);
-    expect(shouldVerifyFaceWithHead(0.85, DEFAULT_SETTINGS)).toBe(false);
-
-    // Skip secondary verification when both male and female blurring are enabled
-    expect(
-      shouldVerifyFaceWithHead(0.35, {
-        ...DEFAULT_SETTINGS,
-        blurFemaleFaces: true,
-        blurMaleFaces: true,
-      }),
-    ).toBe(false);
   });
 });

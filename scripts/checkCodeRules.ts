@@ -27,10 +27,10 @@ const TEXT_EXTENSIONS = new Set([
   ".jsonc",
   ".yml",
   ".yaml",
+  ".txt",
 ]);
-
-// Recognize tracked dotfile configs that carry no file extension
 const CONFIG_FILES = new Set([".editorconfig", ".gitignore", ".gitattributes"]);
+const LICENSE_FILES = new Set(["LICENSE", "NOTICE"]); // Exempt standard license texts from # headers
 const BINARY_EXTENSIONS = new Set([
   ".png",
   ".wasm",
@@ -539,7 +539,8 @@ function classifyFile(file: string): FileKind {
   const isText =
     JSON_EXTENSIONS.has(ext) ||
     TEXT_EXTENSIONS.has(ext) ||
-    CONFIG_FILES.has(base);
+    CONFIG_FILES.has(base) ||
+    LICENSE_FILES.has(base);
   return isText ? "text" : "unknown";
 }
 

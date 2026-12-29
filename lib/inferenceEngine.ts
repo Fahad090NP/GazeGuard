@@ -51,17 +51,6 @@ import type {
   NsfwScores,
 } from "./types.ts";
 
-// Re-export shared geometry helpers for existing modules and unit tests
-export {
-  computeFaceStageMask,
-  expandFaceToBodyBox,
-  findMatchingPersonIndex,
-  fuseGenderProbabilities,
-  padFaceBox,
-  shouldVerifyFaceWithHead,
-  unionBoxes,
-} from "./personGeometry.ts";
-
 // Single-pass Wholebody34 satisfies all face, gender, body, and region cache stages at once
 export const WHOLEBODY_STAGE_MASK =
   STAGE_FACES |

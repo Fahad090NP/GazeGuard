@@ -4,7 +4,7 @@ GazeGuard is a privacy-first browser extension that filters images and videos **
 
 ## Data Collection & Telemetry
 
-- **No remote servers**: All five ONNX AI models are bundled inside the extension package and execute locally via WebGPU or WebAssembly.
+- **No remote servers**: Both ONNX AI models are bundled inside the extension package and execute locally via WebGPU or WebAssembly.
 - **No tracking or analytics**: GazeGuard collects zero personal data, browsing history, page URLs, images, videos, diagnostics, or telemetry.
 - **No data sharing or sale**: Because no user data ever leaves your browser, nothing is shared with or sold to third parties.
 
@@ -30,7 +30,8 @@ These descriptions match the Chrome Web Store single-purpose and permission revi
 
 - **`storage`**: Persists user settings, per-site whitelist entries, and local popup statistics.
 - **`offscreen`**: Runs the local `onnxruntime-web` WebGPU/WASM inference engine in an MV3 offscreen document, which cannot run inside a Manifest V3 service worker.
-- **`contextMenus`**: Adds the right-click `"Reveal / Hide this media"` action for images and videos.
+- **`contextMenus`**: Adds four localized right-click actions to reveal/hide media, toggle GazeGuard on the current site, switch blur mode (Full / Region), and pause/resume protection.
+- **`alarms`**: Schedules reliable timed snooze resumption across Manifest V3 service-worker restarts.
 - **Host access (`*://*/*`)**: Allows GazeGuard to protect images, CSS backgrounds, inline SVGs, and videos on every HTTP and HTTPS website the user visits
   (except user-whitelisted domains) and to decode cross-origin page images locally on-device.
 

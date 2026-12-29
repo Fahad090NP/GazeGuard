@@ -1,11 +1,11 @@
 // Spatial Atlas 640x640 adaptive guttered grid packing, proportional pairs, and coordinate mapping.
 
-import { SCRFD_ATLAS_SIZE } from "./constants.ts";
+import { ATLAS_SIZE } from "./constants.ts";
 import { clamp01 } from "./math.ts";
 import type { PersonDetection } from "./personDetector.ts";
 import type { NormalizedBox } from "./types.ts";
 
-export const ATLAS_SIZE = SCRFD_ATLAS_SIZE;
+export { ATLAS_SIZE } from "./constants.ts";
 export const ATLAS_GUTTER_PX = 8;
 
 export interface AtlasCell {

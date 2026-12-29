@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 
 import { findAffectedLintFiles } from "./affectedFiles.ts";
-import { ROOT } from "./ignore.ts";
+import { markdownlintIgnores, ROOT } from "./ignore.ts";
 import { runTasks, type TaskSpec } from "./taskRunner.ts";
 
 const mode = process.argv[2] === "push" ? "push" : "commit";
@@ -167,7 +167,9 @@ function changedDocTasks(): TaskSpec[] {
       args: [
         "x",
         "markdownlint-cli2",
-        ...(mdFiles.length > 0 ? mdFiles : ["**/*.md"]),
+        ...(mdFiles.length > 0
+          ? mdFiles
+          : ["**/*.md", ...markdownlintIgnores()]),
         "--config",
         MD_CONFIG,
       ],

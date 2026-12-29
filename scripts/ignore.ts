@@ -77,9 +77,11 @@ export function vendoredFiles(): string[] {
 
 // Bun's lockfile is generated during install and is not authored source
 const GENERATED_FILES = new Set(["bun.lock"]);
+let cachedIgnoredPaths: { dirs: Set<string>; files: Set<string> } | undefined;
 
-// Combine git-ignored paths, tracked matches, and generated/vendored assets
+// Combine git-ignored paths, tracked matches, and generated/vendored assets (memoized per process)
 export function ignoredPaths(): { dirs: Set<string>; files: Set<string> } {
+  if (cachedIgnoredPaths) return cachedIgnoredPaths;
   const ignored = git([
     "ls-files",
     "--others",
@@ -103,7 +105,8 @@ export function ignoredPaths(): { dirs: Set<string>; files: Set<string> } {
   ]) {
     files.add(norm(file));
   }
-  return { dirs, files };
+  cachedIgnoredPaths = { dirs, files };
+  return cachedIgnoredPaths;
 }
 
 // Convert central ignores into globs shared by ESLint and Stylelint

@@ -14,10 +14,13 @@ Both models are bundled under `public/models/` and run locally in the offscreen 
 
 ## Spatial Atlas, Caching, and Scheduling
 
-- **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`, `lib/batchFlights.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `640x640` canvas
-  with `8px` gutters (bypassing the atlas when only 1 uncached bitmap remains and splitting `>=2` wide `>=1.6` batches into two `1x2` atlases), reusing RGBA zero-copy for `YOLOv9-Wholebody34-T`.
+- **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`, `lib/batchFlights.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `ATLAS_SIZE = 640` canvas
+  with `8px` gutters (bypassing the atlas when only 1 uncached bitmap remains and splitting `>=2` wide `>=2.0` batches into two `1x2` atlases), reusing RGBA zero-copy for `YOLOv9-Wholebody34-T`.
 - **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`) merged by superset
-  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, Hamming <= 3 within aspect bucket ±1, persisted under `dhash:*`), and L2 IndexedDB (`10k` cap, 10-day TTL).
+  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, Hamming <= 3 within aspect bucket ±1, persisted protective-only under `dhash:*`), L2 IndexedDB (`10k` cap, 10-day TTL),
+  plus a RAM-only `128`-entry video dHash cache and per-video `16x16` luma signature cache (`24` entries).
+- **WebP Video Capture & FP32 NSFW Cap**: Video frames encode via `OffscreenCanvas` as WebP `0.72` (JPEG fallback), checking the `16x16` luma signature before drawing full frames,
+  with `nsfw_mobilenetv4.onnx` batch buckets capped at `[1, 2, 4]` on non-`f16` GPUs and a 1-crop letterbox fast path during live video tracking.
 - **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read that runs before ONNX model warmup,
   avoiding duplicate inference on page reloads and hydration passes.
 - **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
@@ -45,4 +48,5 @@ Center cropping alone misses explicit content near the edges of wide or tall med
 ## Thresholds And Tuning
 
 All tunables live in `lib/constants.ts` rather than being scattered across modules. `resolveYoloThreshold` scales `YOLOv9-Wholebody34-T` detection confidence from `0.42` down to `0.18`
-as strictness increases, while `evaluateFaces` keeps girls and women covered (`age = 25`) and avoids false-positive blurring of clear men in female-only mode.
+as strictness increases (while decoding at `YOLO_DECODE_FLOOR = 0.18` and preserving uncovered `head`/`face` fallbacks as `unknown`), while `evaluateFaces` keeps girls and women covered (`age = 25`)
+and avoids false-positive blurring of clear men in female-only mode.
