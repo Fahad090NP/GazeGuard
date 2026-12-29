@@ -37,6 +37,7 @@ async function verifyModelShape(check: ModelCheck): Promise<number> {
     return session.outputNames.length;
   } finally {
     inputTensor.dispose();
+    await session.release();
   }
 }
 

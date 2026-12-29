@@ -33,9 +33,10 @@ describe("buildPreloadSelector", () => {
       blurBackgrounds: false,
     });
     expect(imagesOnly).toContain("img:not([data-gg-checked])");
-    expect(imagesOnly).toContain(':not([width="16"])');
+    expect(imagesOnly).toContain(':not([width="16"][height="16"])');
     expect(imagesOnly).toContain(':not([src$=".svg" i])');
     expect(imagesOnly).toContain("svg image:not([data-gg-checked])");
+    expect(imagesOnly).not.toContain("canvas:not([data-gg-checked])");
     expect(imagesOnly).not.toContain("video:not([data-gg-checked])");
 
     const videosOnly = buildPreloadSelector({
@@ -62,12 +63,18 @@ describe("computeRenderedContentBox", () => {
     });
     expect(topCover).toEqual({ left: 10, top: 20, width: 200, height: 400 });
 
-    // Support object-fit: none and explicit px object-position offsets
+    // Support object-fit: none, explicit px offsets, and 4-value object-position syntax
     const nonePx = computeRenderedContentBox(rect, 120, 80, {
       fit: "none",
       position: "20px 10px",
     });
     expect(nonePx).toEqual({ left: 30, top: 30, width: 120, height: 80 });
+
+    const edgePos = computeRenderedContentBox(rect, 120, 80, {
+      fit: "none",
+      position: "right 10px bottom 20px",
+    });
+    expect(edgePos).toEqual({ left: 80, top: 120, width: 120, height: 80 });
   });
 });
 

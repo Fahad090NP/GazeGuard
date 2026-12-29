@@ -74,6 +74,7 @@ function getCropSurface(): CanvasRenderingContext2D {
     if (!ctx) {
       throw new Error("Failed to acquire 2D context for gender crop canvas");
     }
+    ctx.imageSmoothingQuality = "high";
     cropCtx = ctx;
   }
   return cropCtx;
@@ -86,6 +87,7 @@ let webGpuAvailablePromise: Promise<boolean> | undefined;
 // Probe WebGPU adapter once so GPU-capable browsers bypass CPU WASM bottlenecks
 export function hasWebGpu(): Promise<boolean> {
   webGpuAvailablePromise ??= (async () => {
+    stripWindowsWebGpuPowerPreference();
     if (!("gpu" in navigator)) return false;
     try {
       const gpu = (
@@ -181,7 +183,7 @@ function renderFaceToChw(input: FaceRenderInput): void {
 
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = "#000000";
+  ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
   const scale = GENDER_INPUT_SIZE / Math.max(1, side);
   ctx.translate(GENDER_INPUT_SIZE / 2, GENDER_INPUT_SIZE / 2);
@@ -244,7 +246,7 @@ function getBatchBuffer(bucket: number): Float32Array {
 
 function resolveGenderBucket(count: number, useWebGpu: boolean): number {
   if (!useWebGpu) return count;
-  return [4, 8, 16, 32].find((size) => size >= count) ?? count;
+  return [1, 2, 4, 8, 16, 32].find((size) => size >= count) ?? count;
 }
 
 // Classify a batch of face crops in one ONNX call using bucketed sizes on WebGPU
@@ -285,9 +287,10 @@ export async function classifyFaceBatchGenderAge(
     // Execute batched gender-age inference and slice out padded slots
     const outputs = await runOrtSession(session, { [inputName]: inputTensor });
     outputTensor = Object.values(outputs)[0];
-    const logits =
-      (outputTensor?.data as Float32Array | undefined) ??
-      new Float32Array(bucket * 3);
+    if (!outputTensor) {
+      throw new Error("GenderAge ONNX session returned no output tensor");
+    }
+    const logits = outputTensor.data as Float32Array;
     return items.map((_, idx) => {
       const raw = decodeGenderAgeRaw(logits.subarray(idx * 3, idx * 3 + 3));
       return toGenderPrediction(raw.probFemale, raw.age);

@@ -9,6 +9,7 @@ import { LruCache } from "./lruCache.ts";
 import {
   type CachedPrediction,
   isCachedPredictionSufficient,
+  mergeCachedPrediction,
 } from "./predictionStore.ts";
 import type {
   AnalyzeBatchRequest,
@@ -87,6 +88,16 @@ export function getQueueGeneration(): number {
 export function bumpQueueGeneration(): void {
   settingsGeneration += 1;
   scannedSignatures = new WeakMap();
+  pendingCacheProbe.length = 0;
+  analysisQueue.length = 0;
+  coalescedWaiters.clear();
+}
+
+// Strip UI-only fields and whitelist arrays so IPC envelopes stay tiny during high-FPS bursts
+function toInferenceSettings(settings: GazeGuardSettings): GazeGuardSettings {
+  return settings.whitelist.length === 0
+    ? settings
+    : { ...settings, whitelist: [] };
 }
 
 // Wake the offscreen document through background once when direct IPC finds it closed
@@ -114,7 +125,9 @@ async function sendDirectToOffscreen<T>(
   const envelope = {
     target: "offscreen",
     payload,
-    ...(activeSettings ? { settings: activeSettings } : {}),
+    ...(activeSettings
+      ? { settings: toInferenceSettings(activeSettings) }
+      : {}),
   };
   const direct = await tryDirectSend<T>(envelope);
   if (direct !== undefined) return direct;
@@ -226,11 +239,16 @@ function applyPredictionToTargets(
   active: boolean,
 ): void {
   const decision = active ? resolveEffectiveDecision(result) : undefined;
+  const keepTimeoutBlur = active && Boolean(result?.decision.shouldBlur);
 
   for (const entry of targets) {
     if (!isQueuedEntryCurrent(entry)) continue;
     if (decision && result) {
       applyDecision(entry.element, decision, result.raw, result.stagesRun);
+      continue;
+    }
+    if (keepTimeoutBlur && result) {
+      applyDecision(entry.element, result.decision);
       continue;
     }
     scannedSignatures.delete(entry.element);
@@ -287,10 +305,11 @@ function applySingleBatchEntry(
   coalescedWaiters.delete(key);
 
   if (result?.ok && result.raw) {
-    pagePredictionCache.set(entry.cacheKey, {
-      raw: result.raw,
-      stagesRun: result.stagesRun ?? 0,
-    });
+    const incoming = { raw: result.raw, stagesRun: result.stagesRun ?? 0 };
+    pagePredictionCache.set(
+      entry.cacheKey,
+      mergeCachedPrediction(pagePredictionCache.get(entry.cacheKey), incoming),
+    );
     applyPredictionToTargets([entry, ...waiters], result, active);
     return;
   }
@@ -313,7 +332,7 @@ function applyBatchResults(
   }
   const active = siteActiveCheck();
   for (const [idx, entry] of batch.entries()) {
-    const result = response?.ok ? response.results.at(idx) : undefined;
+    const result = response?.results.at(idx);
     applySingleBatchEntry(entry, result, active);
   }
 }

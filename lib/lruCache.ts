@@ -16,6 +16,10 @@ export class LruCache<K, V> {
     return this.store.has(key);
   }
 
+  public entries(): MapIterator<[K, V]> {
+    return this.store.entries();
+  }
+
   // Promote accessed entry to most-recently-used position
   public get(key: K): V | undefined {
     const value = this.store.get(key);

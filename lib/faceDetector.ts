@@ -49,6 +49,7 @@ function getScrfdSurface(inputSize: number): ScrfdSurface {
   if (!ctx) {
     throw new Error("Failed to acquire 2D context for SCRFD detector");
   }
+  ctx.imageSmoothingQuality = "high";
   const surface: ScrfdSurface = {
     canvas,
     ctx,
@@ -174,14 +175,14 @@ function decodeAnchor(
   const x2 = cx + sampleFloat(bboxes, bOff + 2) * stride;
   const y2 = cy + sampleFloat(bboxes, bOff + 3) * stride;
 
-  // Reject inverted or off-canvas anchors before NMS so garbage never becomes a face crop
+  // Reject only inverted or wholly off-canvas boxes so cropped edge faces remain covered
   if (
     x2 <= x1 ||
     y2 <= y1 ||
-    x1 < -stride ||
-    y1 < -stride ||
-    x2 > input.inputSize + stride ||
-    y2 > input.inputSize + stride
+    x2 <= 0 ||
+    y2 <= 0 ||
+    x1 >= input.inputSize ||
+    y1 >= input.inputSize
   ) {
     return;
   }
@@ -269,23 +270,25 @@ function collectCandidates(
   )[];
   const candidates: RawScrfdCandidate[] = [];
 
-  // SCRFD outputs 3 strides x (scores, bboxes, keypoints) grouped as [0..2], [3..5], [6..8]
-  for (const [idx, stride] of STRIDES.entries()) {
-    const scores = outputList.at(idx)?.data as Float32Array | undefined;
-    const bboxes = outputList.at(idx + 3)?.data as Float32Array | undefined;
-    const kps = outputList.at(idx + 6)?.data as Float32Array | undefined;
-    if (scores && bboxes && kps) {
-      decodeStrideCandidates(
-        { inputSize, stride, scores, bboxes, kps, cx: 0, cy: 0 },
-        candidates,
-      );
+  // Always dispose output tensors even if decoding throws on malformed shapes
+  try {
+    for (const [idx, stride] of STRIDES.entries()) {
+      const scores = outputList.at(idx)?.data as Float32Array | undefined;
+      const bboxes = outputList.at(idx + 3)?.data as Float32Array | undefined;
+      const kps = outputList.at(idx + 6)?.data as Float32Array | undefined;
+      if (scores && bboxes && kps) {
+        decodeStrideCandidates(
+          { inputSize, stride, scores, bboxes, kps, cx: 0, cy: 0 },
+          candidates,
+        );
+      }
+    }
+    return candidates;
+  } finally {
+    for (const tensor of outputList) {
+      tensor?.dispose();
     }
   }
-
-  for (const tensor of outputList) {
-    tensor?.dispose();
-  }
-  return candidates;
 }
 
 // Detect faces and 5-point landmarks at the requested multiple-of-32 input resolution

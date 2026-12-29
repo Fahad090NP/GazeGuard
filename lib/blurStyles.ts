@@ -27,17 +27,19 @@ export interface CachedObjectBoxStyle {
   position: string;
 }
 
-// Build preload selectors for enabled media types, skipping tiny fixed icons and SVGs
+// Build preload selectors for enabled media types, skipping exact tiny icons and pure SVGs
 export function buildPreloadSelector(settings: GazeGuardSettings): string {
   const parts: string[] = [];
   if (settings.blurImages) {
     parts.push(
-      'img:not([data-gg-checked]):not([width="16"]):not([width="20"]):not([width="24"]):not([src$=".svg" i]):not([src$=".ico" i]):not([src^="data:image/svg" i])',
+      'img:not([data-gg-checked]):not([width="16"][height="16"]):not([width="20"][height="20"]):not([src$=".svg" i]):not([src$=".ico" i]):not([src^="data:image/svg" i])',
       "svg image:not([data-gg-checked])",
     );
     if (settings.blurBackgrounds) {
       parts.push(
         '[style*="background-image"][style*="url("]:not([data-gg-checked])',
+        '[style*="background:"][style*="url("]:not([data-gg-checked])',
+        '[style*="background-image"][style*="image-set("]:not([data-gg-checked])',
       );
     }
   }
@@ -56,6 +58,16 @@ export function buildPreloadCssText(
   const gray = settings.grayscale ? " grayscale(100%)" : "";
   const blur = `blur(${String(settings.blurRadiusPx)}px)${gray}`;
   return `@keyframes gg-preload-safe{0%,94%{filter:${blur};}100%{filter:none;}}${selector}{animation:gg-preload-safe ${OVERLAY_TOKENS.failsafeDuration} linear forwards !important;}`;
+}
+
+function buildBackgroundCoverValue(settings: GazeGuardSettings): string {
+  if (settings.blurStyle === "solid") {
+    return `linear-gradient(${OVERLAY_TOKENS.solidSurface}, ${OVERLAY_TOKENS.solidSurface})`;
+  }
+  if (settings.blurStyle === "darkBlur") {
+    return "linear-gradient(135deg, rgba(15, 23, 42, 0.72), rgba(30, 41, 59, 0.78))";
+  }
+  return OVERLAY_TOKENS.bgCoverGradient;
 }
 
 function buildElementFilter(settings: GazeGuardSettings): string {
@@ -99,6 +111,7 @@ export function buildBlurCss(
 ): string {
   const blurFilter = buildElementFilter(settings);
   const regionBody = buildRegionOverlayBody(settings, blurFilter);
+  const bgCoverValue = buildBackgroundCoverValue(settings);
   const isProtectionActive = activeForSite && settings.status === "active";
   const preloadSelector =
     isProtectionActive && settings.blurryStart
@@ -140,10 +153,10 @@ ${pendingRule}
 .${CLASS_BLUR} {
   filter: ${blurFilter} !important;
   clip-path: inset(0) !important;
-  transition: filter 0.16s ease !important;
+  transition: filter 0.16s ease, clip-path 0.16s ease !important;
 }
 .${CLASS_BG_COVER}:not(.${CLASS_REVEALED}):not([data-gg-hover-revealed="true"]) {
-  background-image: ${OVERLAY_TOKENS.bgCoverGradient} !important;
+  background-image: ${bgCoverValue} !important;
 }
 .${CLASS_REVEALED} {
   filter: none !important;
@@ -190,7 +203,7 @@ function resolveAxisOffset(
   if (token.endsWith("%")) {
     const parsed = Number.parseFloat(token);
     return Number.isFinite(parsed)
-      ? availableSpan * Math.min(1, Math.max(0, parsed / 100))
+      ? availableSpan * (parsed / 100)
       : availableSpan * 0.5;
   }
   if (token.endsWith("px")) {
@@ -200,12 +213,29 @@ function resolveAxisOffset(
   return availableSpan * 0.5;
 }
 
+// Support both 2-value and 4-value CSS object-position expressions
+function resolveEdgeOffset(
+  edge: string,
+  distToken: string,
+  span: number,
+): number {
+  const dist = Number.parseFloat(distToken);
+  const px = Number.isFinite(dist) ? dist : 0;
+  return edge === "right" || edge === "bottom" ? span - px : px;
+}
+
 function resolveObjectOffsets(
   objectPosition: string,
   spanX: number,
   spanY: number,
 ): { offsetX: number; offsetY: number } {
   const parts = objectPosition.trim().split(/\s+/);
+  if (parts.length === 4 && parts[0] && parts[1] && parts[2] && parts[3]) {
+    return {
+      offsetX: resolveEdgeOffset(parts[0], parts[1], spanX),
+      offsetY: resolveEdgeOffset(parts[2], parts[3], spanY),
+    };
+  }
   if (parts.length === 1) {
     const only = parts[0];
     if (only === "top" || only === "bottom") {
@@ -322,4 +352,67 @@ export function mergeOverlappingRegions(
     changed = pass.changed;
   }
   return current;
+}
+
+export interface OverlayStyleMeta extends CachedObjectBoxStyle {
+  mirroredX: boolean;
+  insetLeft: number;
+  insetTop: number;
+  insetRight: number;
+  insetBottom: number;
+}
+
+function parsePxValue(raw: string): number {
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function isMirroredScaleX(transform: string): boolean {
+  if (!transform || transform === "none") return false;
+  if (transform.startsWith("matrix(")) {
+    const a = Number.parseFloat(transform.slice(7));
+    return Number.isFinite(a) && a < 0;
+  }
+  if (transform.startsWith("matrix3d(")) {
+    const a = Number.parseFloat(transform.slice(9));
+    return Number.isFinite(a) && a < 0;
+  }
+  return false;
+}
+
+// Extract border, padding, object-fit, and horizontal mirror state from computed styles
+export function extractOverlayStyleMeta(
+  computed: CSSStyleDeclaration,
+): OverlayStyleMeta {
+  return {
+    fit: computed.objectFit || "contain",
+    position: computed.objectPosition || "50% 50%",
+    mirroredX: isMirroredScaleX(computed.transform),
+    insetLeft:
+      parsePxValue(computed.borderLeftWidth) +
+      parsePxValue(computed.paddingLeft),
+    insetTop:
+      parsePxValue(computed.borderTopWidth) + parsePxValue(computed.paddingTop),
+    insetRight:
+      parsePxValue(computed.borderRightWidth) +
+      parsePxValue(computed.paddingRight),
+    insetBottom:
+      parsePxValue(computed.borderBottomWidth) +
+      parsePxValue(computed.paddingBottom),
+  };
+}
+
+// Subtract border and padding insets (swapping horizontally when mirrored) to match content box
+export function insetPixelRect(
+  rect: PixelRect,
+  meta: OverlayStyleMeta,
+): PixelRect {
+  const leftInset = meta.mirroredX ? meta.insetRight : meta.insetLeft;
+  const rightInset = meta.mirroredX ? meta.insetLeft : meta.insetRight;
+  return {
+    left: rect.left + leftInset,
+    top: rect.top + meta.insetTop,
+    width: Math.max(0, rect.width - leftInset - rightInset),
+    height: Math.max(0, rect.height - meta.insetTop - meta.insetBottom),
+  };
 }

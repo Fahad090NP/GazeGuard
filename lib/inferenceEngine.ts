@@ -1,5 +1,6 @@
 // Local WebGPU/WASM ORT inference engine with stage-bitmask caching, dHash, and priority scheduling.
 
+// Centralized imports for ORT classifiers, scheduling, geometry, and multi-tier caching
 import {
   evaluateFaces,
   evaluateNsfw,
@@ -37,24 +38,30 @@ import {
 } from "./inferenceScheduler.ts";
 import { clamp01 } from "./math.ts";
 import { decodeMediaBitmap } from "./mediaDecoder.ts";
-import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts"; // MobileNetV4 NSFW classifier
+import { classifyNsfwOnnx, getNsfwSession } from "./nsfwClassifier.ts";
 import {
   detectPersonsYolo,
   getPersonDetectorSession,
-  type PersonDetection,
 } from "./personDetector.ts";
+import {
+  appendRemainingUnclaimed,
+  claimMatchedPersons,
+  computeFaceStageMask,
+  expandFaceToBodyBox,
+  fuseGenderProbabilities,
+  isNarrowProfileFace,
+  MAX_UPPER_BODY_CHECKS,
+  shouldVerifyFaceWithHead,
+  toPixelFaceBox,
+} from "./personGeometry.ts";
 import {
   buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
   hydratePredictionStore,
-  lookupPersistentDHash,
+  lookupPersistentDHashDetailed,
   lookupPersistentPrediction,
   predictionCache,
-  STAGE_FACES,
-  STAGE_HEAD_FEMALE,
-  STAGE_HEAD_MALE,
-  STAGE_HEAD_STRICT,
   STAGE_NSFW,
   STAGE_REGION_BOXES,
   STAGE_YOLO,
@@ -70,12 +77,23 @@ import type {
   NsfwScores,
 } from "./types.ts";
 
+// Re-export shared geometry helpers for existing modules and unit tests
+export {
+  computeFaceStageMask,
+  expandFaceToBodyBox,
+  findMatchingPersonIndex,
+  fuseGenderProbabilities,
+  padFaceBox,
+  shouldVerifyFaceWithHead,
+  unionBoxes,
+} from "./personGeometry.ts";
+
 export const inFlightRequests = new Map<string, Promise<CachedPrediction>>();
-const MAX_UPPER_BODY_CHECKS = 4;
 const CPU_VIDEO_YOLO_INTERVAL = 5;
+const MAX_VIDEO_YOLO_COUNTERS = 64;
 
 let warmupPromise: Promise<void> | undefined;
-let cpuVideoYoloCounter = 0;
+const cpuVideoYoloCounters = new Map<string, number>();
 let engineState: "loading" | "ready" | "error" = "loading";
 let engineBackend: "webgpu" | "wasm" = "wasm";
 let engineError: string | undefined;
@@ -87,6 +105,12 @@ export function getEngineStatus(): EngineStatus {
     cacheSize: predictionCache.size,
     ...(engineError ? { error: engineError } : {}),
   };
+}
+
+// Clear a poisoned warmup state and re-run initialization on explicit user retry
+export function retryInferenceWarmup(): Promise<void> {
+  warmupPromise = undefined;
+  return warmUpInferenceEngine();
 }
 
 // Preload core ORT sessions and hydrate L2 IndexedDB cache once on offscreen startup
@@ -126,18 +150,23 @@ export interface LetterboxLayout {
   targetHeight: number;
 }
 
-function toRawNormalizedBox(
+function toUnclampedNormBox(
   box: readonly [number, number, number, number],
   layout: LetterboxLayout,
 ): NormalizedBox {
-  const x = clamp01((box[0] - layout.offsetX) / layout.targetWidth);
-  const y = clamp01((box[1] - layout.offsetY) / layout.targetHeight);
-  const right = clamp01(
-    (box[0] + box[2] - layout.offsetX) / layout.targetWidth,
-  );
-  const bottom = clamp01(
-    (box[1] + box[3] - layout.offsetY) / layout.targetHeight,
-  );
+  return {
+    x: (box[0] - layout.offsetX) / layout.targetWidth,
+    y: (box[1] - layout.offsetY) / layout.targetHeight,
+    width: Math.max(0.01, box[2] / layout.targetWidth),
+    height: Math.max(0.01, box[3] / layout.targetHeight),
+  };
+}
+
+function clampNormBox(box: NormalizedBox): NormalizedBox {
+  const x = clamp01(box.x);
+  const y = clamp01(box.y);
+  const right = clamp01(box.x + box.width);
+  const bottom = clamp01(box.y + box.height);
   return {
     x,
     y,
@@ -146,164 +175,33 @@ function toRawNormalizedBox(
   };
 }
 
+// Preserve unclamped landmarks so edge-cropped face crops stay centered on the real eye axis
 function toBitmapKeypoints(
   keypoints: readonly (readonly [number, number])[],
   layout: LetterboxLayout,
   bitmap: ImageBitmap,
 ): readonly (readonly [number, number])[] {
   return keypoints.map(([kx, ky]) => [
-    clamp01((kx - layout.offsetX) / layout.targetWidth) * bitmap.width,
-    clamp01((ky - layout.offsetY) / layout.targetHeight) * bitmap.height,
+    ((kx - layout.offsetX) / layout.targetWidth) * bitmap.width,
+    ((ky - layout.offsetY) / layout.targetHeight) * bitmap.height,
   ]);
 }
 
-// Expand unmatched face box downward and outward to cover torso and shoulders
-export function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
-  const x = clamp01(face.x - face.width * 0.85);
-  const y = clamp01(face.y - face.height * 0.35);
-  const right = clamp01(face.x + face.width * 1.85);
-  const bottom = clamp01(face.y + face.height * 6.5);
-  return {
-    x,
-    y,
-    width: Math.max(0.04, right - x),
-    height: Math.max(0.06, bottom - y),
-  };
-}
-
-// Merge two normalized boxes so hair and head never peek above a person box
-export function unionBoxes(a: NormalizedBox, b: NormalizedBox): NormalizedBox {
-  const x = clamp01(Math.min(a.x, b.x));
-  const y = clamp01(Math.min(a.y, b.y));
-  const right = clamp01(Math.max(a.x + a.width, b.x + b.width));
-  const bottom = clamp01(Math.max(a.y + a.height, b.y + b.height));
-  return {
-    x,
-    y,
-    width: Math.max(0.01, right - x),
-    height: Math.max(0.01, bottom - y),
-  };
-}
-
-export function padFaceBox(face: NormalizedBox): NormalizedBox {
-  const x = clamp01(face.x - face.width * 0.25);
-  const y = clamp01(face.y - face.height * 0.55);
-  const right = clamp01(face.x + face.width * 1.25);
-  const bottom = clamp01(face.y + face.height * 1.25);
-  return {
-    x,
-    y,
-    width: Math.max(0.01, right - x),
-    height: Math.max(0.01, bottom - y),
-  };
-}
-
-function matchPersonByVerticalLimit(
-  face: NormalizedBox,
-  persons: readonly PersonDetection[],
-  heightFraction: number,
-  claimed: ReadonlySet<number>,
-): number {
-  const fcx = face.x + face.width / 2;
-  const fcy = face.y + face.height / 2;
-  let bestIdx = -1;
-  let bestScore = 0;
-
-  for (const [idx, person] of persons.entries()) {
-    if (claimed.has(idx)) continue;
-    const p = person.box;
-    const padX = p.width * 0.08;
-    const padY = p.height * 0.08;
-    const contains =
-      fcx >= p.x - padX &&
-      fcx <= p.x + p.width + padX &&
-      fcy >= p.y - padY &&
-      fcy <= p.y + p.height * heightFraction;
-    if (!contains) continue;
-
-    const areaScore = 1 / Math.max(0.01, p.width * p.height);
-    if (areaScore > bestScore) {
-      bestScore = areaScore;
-      bestIdx = idx;
-    }
-  }
-  return bestIdx;
-}
-
-// Prefer upper-body containment, falling back to full-box containment for close-ups and seated poses
-export function findMatchingPersonIndex(
-  face: NormalizedBox,
-  persons: readonly PersonDetection[],
-  claimed: ReadonlySet<number> = new Set(),
-): number {
-  const upperMatch = matchPersonByVerticalLimit(face, persons, 0.58, claimed);
-  if (upperMatch >= 0) return upperMatch;
-  return matchPersonByVerticalLimit(face, persons, 1.05, claimed);
-}
-
-// Fuse fast InsightFace genderage probability with 92.7%-accurate MobileNetV4 FairFace probability
-export function fuseGenderProbabilities(
-  gaProbFemale: number,
-  headProbFemale: number,
-): { gender: "female" | "male"; genderScore: number; probFemale: number } {
-  const probFemale = clamp01(gaProbFemale * 0.35 + headProbFemale * 0.65);
-  const gender: "female" | "male" = probFemale >= 0.48 ? "female" : "male";
-  const rawScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
-  const genderScore = gender === "female" ? Math.max(rawScore, 0.12) : rawScore;
-  return { gender, genderScore, probFemale };
-}
-
-// Verify uncertain, small, or profile faces with MobileNetV4 FairFace while skipping clear extremes
-export function shouldVerifyFaceWithHead(
-  probFemale: number,
-  settings: GazeGuardSettings,
-  facePixelSize = 64,
-): boolean {
-  if (settings.blurFemaleFaces && settings.blurMaleFaces) return false;
-  if (settings.blurFemaleFaces) {
-    const upperBound = settings.strictness >= 0.75 ? 0.85 : 0.72;
-    const lowerBound = facePixelSize < 44 ? 0.005 : 0.012;
-    return probFemale > lowerBound && probFemale < upperBound;
-  }
-  if (settings.blurMaleFaces) {
-    return probFemale > 0.28 && probFemale < 0.96;
-  }
-  return false;
-}
-
-// Compute the face-stage bitmask produced by running SCRFD + GenderAge + selective Head verification
-export function computeFaceStageMask(settings: GazeGuardSettings): number {
-  let mask = STAGE_FACES;
-  if (settings.blurFemaleFaces && !settings.blurMaleFaces) {
-    mask |= STAGE_HEAD_FEMALE;
-    if (settings.strictness >= 0.75) mask |= STAGE_HEAD_STRICT;
-  } else if (settings.blurMaleFaces && !settings.blurFemaleFaces) {
-    mask |= STAGE_HEAD_MALE;
-  }
-  return mask;
+// Scale YOLOv10n person score threshold smoothly with strictness
+export function resolveYoloThreshold(strictness: number): number {
+  return Math.max(0.22, 0.36 - strictness * 0.14);
 }
 
 // Classify multiple bitmaps sequentially on the shared MobileNetV4 ONNX session
 export async function classifyNsfwBatch(
   bitmaps: readonly ImageBitmap[],
+  strictness?: number,
 ): Promise<NsfwScores[]> {
   const scores: NsfwScores[] = [];
   for (const bitmap of bitmaps) {
-    scores.push(await classifyNsfwOnnx(bitmap));
+    scores.push(await classifyNsfwOnnx(bitmap, strictness));
   }
   return scores;
-}
-
-function toPixelFaceBox(
-  box: NormalizedBox,
-  bitmap: ImageBitmap,
-): readonly [number, number, number, number] {
-  return [
-    box.x * bitmap.width,
-    box.y * bitmap.height,
-    box.width * bitmap.width,
-    box.height * bitmap.height,
-  ];
 }
 
 interface FaceStageResult {
@@ -348,7 +246,7 @@ function buildFaceSummaries(input: {
   });
 }
 
-// Classify all detected faces from the full-resolution bitmap using batched GenderAge + MobileNetV4
+// Always run FairFace verification on gated borderline/profile faces so stagesRun stays honest
 async function classifyDetectedFaces(
   bitmap: ImageBitmap,
   scrfdFaces: readonly ScrfdFaceDetection[],
@@ -357,42 +255,40 @@ async function classifyDetectedFaces(
 ): Promise<FaceStageResult> {
   if (scrfdFaces.length === 0) return { rawBoxes: [], summaries: [] };
 
-  const rawBoxes = scrfdFaces.map((face) =>
-    toRawNormalizedBox(face.box, layout),
+  const cropBoxes = scrfdFaces.map((face) =>
+    toUnclampedNormBox(face.box, layout),
   );
+  const rawBoxes = cropBoxes.map((box) => clampNormBox(box));
   const gaItems = scrfdFaces.map((face, idx) => {
-    const normBox = rawBoxes.at(idx) ?? { x: 0, y: 0, width: 1, height: 1 };
+    const cropBox = cropBoxes.at(idx) ?? { x: 0, y: 0, width: 1, height: 1 };
     return {
       source: bitmap,
-      box: toPixelFaceBox(normBox, bitmap),
+      box: toPixelFaceBox(cropBox, bitmap),
       keypoints: toBitmapKeypoints(face.keypoints, layout, bitmap),
     };
   });
 
   const gaPredictions = await classifyFaceBatchGenderAge(gaItems);
+  const headByIndex = new Map<number, number>();
   const headIndices: number[] = [];
   const headCrops: HeadCropRect[] = [];
 
   for (const [idx, ga] of gaPredictions.entries()) {
-    const normBox = rawBoxes.at(idx);
-    if (!normBox) continue;
-    const pxBox = toPixelFaceBox(normBox, bitmap);
+    const cropBox = cropBoxes.at(idx);
+    const item = gaItems.at(idx);
+    if (!cropBox || !item) continue;
+    const pxBox = toPixelFaceBox(cropBox, bitmap);
     const faceSize = Math.max(pxBox[2], pxBox[3]);
-    if (!shouldVerifyFaceWithHead(ga.probFemale, settings, faceSize)) continue;
+    const profile = isNarrowProfileFace(item.keypoints, pxBox[2]);
+    if (!shouldVerifyFaceWithHead(ga.probFemale, settings, faceSize, profile)) {
+      continue;
+    }
     headIndices.push(idx);
-    const face = scrfdFaces.at(idx);
-    headCrops.push(
-      buildFaceHeadCrop(
-        bitmap,
-        pxBox,
-        face ? toBitmapKeypoints(face.keypoints, layout, bitmap) : undefined,
-      ),
-    );
+    headCrops.push(buildFaceHeadCrop(bitmap, pxBox, item.keypoints));
   }
 
   // Batch all borderline faces into one WebGPU/WASM MobileNetV4 FairFace call
   const headResults = await classifyHeadBatchGender(headCrops);
-  const headByIndex = new Map<number, number>();
   for (const [pos, faceIdx] of headIndices.entries()) {
     const head = headResults.at(pos);
     if (head) headByIndex.set(faceIdx, head.femaleProb);
@@ -409,61 +305,6 @@ async function classifyDetectedFaces(
   };
 }
 
-// Decide whether overflow unclaimed persons beyond upper-body cap should pass as unknown
-function isHeadlessAllowed(
-  nsfw: NsfwScores,
-  settings: GazeGuardSettings,
-): boolean {
-  return (
-    settings.strictness >= 0.75 ||
-    (settings.blurFemaleFaces && settings.blurMaleFaces) ||
-    nsfw.sexy + nsfw.porn + nsfw.hentai >= 0.2
-  );
-}
-
-function appendRemainingUnclaimed(
-  unclaimed: readonly PersonDetection[],
-  nsfw: NsfwScores,
-  settings: GazeGuardSettings,
-  summaries: DetectedFaceSummary[],
-): void {
-  if (
-    unclaimed.length <= MAX_UPPER_BODY_CHECKS ||
-    !isHeadlessAllowed(nsfw, settings)
-  ) {
-    return;
-  }
-  for (const person of unclaimed.slice(MAX_UPPER_BODY_CHECKS)) {
-    summaries.push({
-      confidence: person.confidence,
-      gender: "unknown",
-      genderScore: 0.04,
-      age: 25,
-      boxAreaRatio: person.box.width * person.box.height,
-      box: person.box,
-    });
-  }
-}
-
-// Pair SCRFD face detections with matching YOLOv10n person boxes
-function claimMatchedPersons(
-  rawBoxes: readonly NormalizedBox[],
-  persons: readonly PersonDetection[],
-  summaries: DetectedFaceSummary[],
-): Set<number> {
-  const claimed = new Set<number>();
-  for (const [idx, rawBox] of rawBoxes.entries()) {
-    const personIdx = findMatchingPersonIndex(rawBox, persons, claimed);
-    const matched = personIdx >= 0 ? persons.at(personIdx) : undefined;
-    const summary = summaries.at(idx);
-    if (personIdx >= 0 && matched && summary) {
-      claimed.add(personIdx);
-      summary.box = unionBoxes(matched.box, padFaceBox(rawBox));
-    }
-  }
-  return claimed;
-}
-
 // Match faces to YOLOv10n bodies and batch-classify prominence-ranked unclaimed persons
 async function enrichWithYoloPersons(input: {
   bitmap: ImageBitmap;
@@ -472,7 +313,12 @@ async function enrichWithYoloPersons(input: {
   nsfw: NsfwScores;
   settings: GazeGuardSettings;
 }): Promise<void> {
-  const persons = await detectPersonsYolo(input.bitmap);
+  const persons = await detectPersonsYolo(
+    input.bitmap,
+    0.03,
+    undefined,
+    resolveYoloThreshold(input.settings.strictness),
+  );
   const claimed = claimMatchedPersons(input.rawBoxes, persons, input.summaries);
   const unclaimed = persons
     .filter((_, idx) => !claimed.has(idx))
@@ -498,29 +344,66 @@ async function enrichWithYoloPersons(input: {
       box: person.box,
     });
   }
-  appendRemainingUnclaimed(
+  appendRemainingUnclaimed({
     unclaimed,
-    input.nsfw,
-    input.settings,
-    input.summaries,
-  );
+    nsfw: input.nsfw,
+    settings: input.settings,
+    summaries: input.summaries,
+  });
+}
+
+// Bound per-video CPU YOLO pacing counters across long-running tabs
+function bumpVideoYoloCounter(videoId: string): number {
+  if (
+    !cpuVideoYoloCounters.has(videoId) &&
+    cpuVideoYoloCounters.size >= MAX_VIDEO_YOLO_COUNTERS
+  ) {
+    const firstKey = cpuVideoYoloCounters.keys().next().value;
+    if (firstKey !== undefined) cpuVideoYoloCounters.delete(firstKey);
+  }
+  const next = (cpuVideoYoloCounters.get(videoId) ?? 0) + 1;
+  cpuVideoYoloCounters.set(videoId, next);
+  return next;
+}
+
+function shouldSkipDrawingYolo(
+  nsfw: NsfwScores,
+  faceCount: number,
+  strictness: number,
+): boolean {
+  return faceCount === 0 && nsfw.drawing >= 0.72 && strictness < 0.75;
 }
 
 async function shouldRunYoloStage(input: {
   isVideo: boolean;
+  videoId?: string;
   nsfw: NsfwScores;
   faceCount: number;
   settings: GazeGuardSettings;
 }): Promise<boolean> {
+  // NSFW already blurs the whole element in both full and region modes
+  if (
+    input.settings.blurNsfw &&
+    evaluateNsfw(input.nsfw, input.settings.strictness).matched
+  ) {
+    return false;
+  }
   if (input.settings.blurMode === "region") return true;
-  if (input.settings.strictness < 0.45) return false;
-  if (input.faceCount === 0 && input.nsfw.drawing >= 0.72) return false;
-  if (!input.isVideo) return true;
-  if (await hasWebGpu()) return true;
+  if (
+    input.settings.strictness < 0.45 ||
+    shouldSkipDrawingYolo(
+      input.nsfw,
+      input.faceCount,
+      input.settings.strictness,
+    )
+  ) {
+    return false;
+  }
+  if (!input.isVideo || (await hasWebGpu())) return true;
 
-  // On CPU-only laptops, run heavy YOLO periodically so video stays responsive
-  cpuVideoYoloCounter += 1;
-  return cpuVideoYoloCounter % CPU_VIDEO_YOLO_INTERVAL === 0;
+  // On CPU-only laptops, pace heavy YOLO per video so multiple streams stay predictable
+  const count = bumpVideoYoloCounter(input.videoId ?? "default");
+  return count % CPU_VIDEO_YOLO_INTERVAL === 0;
 }
 
 // Race inference against a bounded timeout and invoke onTimeout so queued tasks bail cleanly
@@ -538,26 +421,6 @@ export async function withInferenceTimeout<T>(
   } finally {
     clearTimeout(timer);
   }
-}
-
-function isFullModeFaceHit(
-  summaries: readonly DetectedFaceSummary[],
-  settings: GazeGuardSettings,
-): boolean {
-  return (
-    settings.blurMode === "full" && evaluateFaces(summaries, settings).matched
-  );
-}
-
-function isFullModeNsfwHit(
-  nsfw: NsfwScores,
-  settings: GazeGuardSettings,
-): boolean {
-  return (
-    settings.blurMode === "full" &&
-    settings.blurNsfw &&
-    evaluateNsfw(nsfw, settings.strictness).matched
-  );
 }
 
 async function runPersonInference(
@@ -579,18 +442,21 @@ async function runPersonInference(
   let stagesRun = computeFaceStageMask(settings);
 
   // Short-circuit NSFW and YOLO immediately in full-blur mode when a target face is already confirmed
-  if (isFullModeFaceHit(summaries, settings)) {
+  if (
+    settings.blurMode === "full" &&
+    evaluateFaces(summaries, settings).matched
+  ) {
     return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
   }
 
-  const nsfw = settings.blurNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
+  const nsfw = settings.blurNsfw
+    ? await classifyNsfwOnnx(bitmap, settings.strictness)
+    : ZERO_NSFW;
   if (settings.blurNsfw) stagesRun |= STAGE_NSFW;
-  if (isFullModeNsfwHit(nsfw, settings)) {
-    return { raw: { nsfw, faces: summaries }, stagesRun };
-  }
 
   const runYolo = await shouldRunYoloStage({
     isVideo,
+    ...(request.videoId ? { videoId: request.videoId } : {}),
     nsfw,
     faceCount: summaries.length,
     settings,
@@ -646,13 +512,15 @@ async function runInference(
   const cacheable = request.mediaKind !== "video";
   const dHash = cacheable ? computeBitmapDHash(bitmap) : undefined;
 
-  // Only short-circuit protective dHash hits; clean verdicts require exact-model inference
+  // Only persist exact dHash hits; near matches return transiently to avoid transitive drift
   if (dHash) {
-    const hashHit = await lookupPersistentDHash(dHash, settings);
-    if (hashHit && evaluatePrediction(hashHit.raw, settings).shouldBlur) {
+    const hashHit = await lookupPersistentDHashDetailed(dHash, settings);
+    if (hashHit && evaluatePrediction(hashHit.entry.raw, settings).shouldBlur) {
       bitmap.close();
-      storePrediction(request.key, hashHit, dHash);
-      return hashHit;
+      if (hashHit.exact) {
+        storePrediction(request.key, hashHit.entry, dHash);
+      }
+      return hashHit.entry;
     }
   }
 
@@ -671,7 +539,7 @@ async function runInference(
         : {
             raw: {
               nsfw: settings.blurNsfw
-                ? await classifyNsfwOnnx(bitmap)
+                ? await classifyNsfwOnnx(bitmap, settings.strictness)
                 : ZERO_NSFW,
               faces: [],
             },
@@ -715,14 +583,15 @@ function startDeduplicatedInference(
   return pending;
 }
 
-// Construct a safe non-blurring error response for failed decode or inference slots
+// Construct a fail-closed error response on timeouts and non-blurring on generic decode failures
 export function makeErrorResponse(
   error: string,
   startedAt: number,
 ): AnalyzeMediaResponse {
+  const timedOut = /timed?\s*out/i.test(error);
   return {
     ok: false,
-    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    decision: { shouldBlur: timedOut, reason: "error", confidence: 0 },
     cached: false,
     latencyMs: Math.round(performance.now() - startedAt),
     error,

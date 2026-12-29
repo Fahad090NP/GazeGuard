@@ -55,6 +55,15 @@ describe("evaluateNsfw", () => {
 
     expect(result.matched).toBe(true);
   });
+
+  it("does not allow high drawing score to suppress explicit hentai content", () => {
+    const result = evaluateNsfw(
+      { porn: 0, hentai: 0.34, sexy: 0, neutral: 0, drawing: 0.66 },
+      0.6,
+    );
+
+    expect(result.matched).toBe(true);
+  });
 });
 
 // Verify face area, confidence, and gender filters

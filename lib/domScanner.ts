@@ -67,8 +67,13 @@ export const CONTAINER_BG_TAGS = new Set([
   "ARTICLE",
   "LI",
   "HEADER",
+  "FOOTER",
+  "NAV",
   "MAIN",
   "ASIDE",
+  "TD",
+  "TH",
+  "BUTTON",
 ]);
 
 const URL_START_TOKEN = "url(";
@@ -76,7 +81,7 @@ const IMAGE_SET_TOKEN = "image-set(";
 const SVG_DATA_SCHEME = "data:image/svg+xml";
 const ABOUT_SCHEME = "about:";
 const JAVASCRIPT_SCHEME = "javascript:";
-const MAX_BG_CHILDREN = 8;
+const MAX_BG_CHILDREN = 20;
 
 interface ExtensionDomApi {
   openOrClosedShadowRoot?: (element: Element) => ShadowRoot | undefined;
@@ -209,7 +214,19 @@ function hasSvgOrIcoExtension(
 }
 
 function hasSkippableExtension(value: string, start: number): boolean {
-  const end = trimPathEnd(value, start, findPathEnd(value, start));
+  const pathEnd = findPathEnd(value, start);
+  const query = value.slice(pathEnd).toLowerCase();
+
+  // Do not skip SVG proxy URLs requesting rasterized formats via query params
+  if (
+    query.includes("format=png") ||
+    query.includes("format=jpg") ||
+    query.includes("format=jpeg") ||
+    query.includes("format=webp")
+  ) {
+    return false;
+  }
+  const end = trimPathEnd(value, start, pathEnd);
   return hasSvgOrIcoExtension(value, start, end);
 }
 
@@ -273,7 +290,33 @@ function parseUrlToken(
   };
 }
 
-// Extract a quoted image URL from CSS image-set("a.jpg" 1x, ...) notation
+function readImageSetCandidate(
+  backgroundImage: string,
+  lower: string,
+  cursor: number,
+): { url?: string; nextIndex: number } | undefined {
+  if (matchesAsciiPrefix(lower, cursor, URL_START_TOKEN)) {
+    const parsed = parseUrlToken(
+      backgroundImage,
+      cursor + URL_START_TOKEN.length,
+    );
+    return parsed
+      ? { url: parsed.url, nextIndex: parsed.nextIndex }
+      : undefined;
+  }
+  const ch = backgroundImage.charAt(cursor);
+  if (ch === '"' || ch === "'") {
+    const close = backgroundImage.indexOf(ch, cursor + 1);
+    if (close <= cursor + 1) return undefined;
+    return {
+      url: backgroundImage.slice(cursor + 1, close).trim(),
+      nextIndex: close + 1,
+    };
+  }
+  return ch === ")" ? undefined : { nextIndex: cursor + 1 };
+}
+
+// Extract a quoted or url(...) image URL from CSS image-set(...) notation
 function extractImageSetUrl(backgroundImage: string): string | undefined {
   const lower = backgroundImage.toLowerCase();
   const setStart = lower.indexOf(IMAGE_SET_TOKEN);
@@ -281,17 +324,10 @@ function extractImageSetUrl(backgroundImage: string): string | undefined {
   let cursor = setStart + IMAGE_SET_TOKEN.length;
 
   while (cursor < backgroundImage.length) {
-    const ch = backgroundImage.charAt(cursor);
-    if (ch === '"' || ch === "'") {
-      const close = backgroundImage.indexOf(ch, cursor + 1);
-      if (close <= cursor + 1) break;
-      const candidate = backgroundImage.slice(cursor + 1, close).trim();
-      if (candidate && !isSkippableUrl(candidate)) return candidate;
-      cursor = close + 1;
-      continue;
-    }
-    if (ch === ")") break;
-    cursor += 1;
+    const step = readImageSetCandidate(backgroundImage, lower, cursor);
+    if (!step) break;
+    if (step.url && !isSkippableUrl(step.url)) return step.url;
+    cursor = step.nextIndex;
   }
   return undefined;
 }
@@ -441,6 +477,37 @@ export function collectMediaElements(root: ParentNode): MediaElement[] {
   return results;
 }
 
+// Traverse media candidates, Shadow DOM roots, and custom elements in a single DOM pass
+export function collectMediaAndShadows(
+  root: ParentNode,
+  customElementsOut?: Set<HTMLElement>,
+): { media: MediaElement[]; shadows: ShadowRoot[] } {
+  const media: MediaElement[] = [];
+  const shadows: ShadowRoot[] = [];
+  const visit = (node: ParentNode): void => {
+    if (node instanceof Element) {
+      if (isCandidateMedia(node)) media.push(node);
+      recordCustomElement(node, customElementsOut);
+      const own = getShadowRoot(node);
+      if (own) {
+        shadows.push(own);
+        visit(own);
+      }
+    }
+    for (const el of node.querySelectorAll("*")) {
+      if (isCandidateMedia(el)) media.push(el);
+      recordCustomElement(el, customElementsOut);
+      const shadow = getShadowRoot(el);
+      if (shadow) {
+        shadows.push(shadow);
+        visit(shadow);
+      }
+    }
+  };
+  visit(root);
+  return { media, shadows };
+}
+
 // Resolve effective site hostnames across top frames and embedded iframes for whitelisting
 export function resolveSiteHostnames(
   currentHostname: string,
@@ -453,6 +520,7 @@ export function resolveSiteHostnames(
   if (topOrigin) {
     const host = safeHostname(topOrigin);
     if (host) hosts.add(host);
+    return [...hosts];
   }
   const refHost = safeHostname(referrer);
   if (refHost) hosts.add(refHost);

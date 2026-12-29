@@ -2,13 +2,14 @@
 
 import * as ort from "onnxruntime-web/webgpu";
 
+import { evaluateNsfw } from "./classifier.ts";
 import { MODEL_INPUT_SIZE, ZERO_NSFW } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 import type { NsfwScores } from "./types.ts";
 
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_INV_255 = 1 / 255;
-const MULTI_CROP_ASPECT_THRESHOLD = 1.08;
+const MULTI_CROP_ASPECT_THRESHOLD = 1.25;
 const MAX_NSFW_CROPS = 16;
 const nsfwChwBuffer = new Float32Array(3 * NSFW_PLANE);
 
@@ -25,6 +26,7 @@ function getNsfwSurface(): CanvasRenderingContext2D {
     if (!ctx) {
       throw new Error("Failed to acquire 2D context for NSFW classifier");
     }
+    ctx.imageSmoothingQuality = "high";
     nsfwCtx = ctx;
   }
   return nsfwCtx;
@@ -92,8 +94,9 @@ function buildNsfwCropTensor(
 ): ort.Tensor {
   const ctx = getNsfwSurface();
 
-  // Clear the shared canvas so transparent pixels never retain the previous crop
-  ctx.clearRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
+  // Fill neutral gray so transparent PNG/WebP alpha never turns solid black or leaks previous crops
+  ctx.fillStyle = "#808080";
+  ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   ctx.drawImage(
     bitmap,
     crop.sx,
@@ -178,6 +181,7 @@ async function runSingleNsfwCrop(
 // Classify a bitmap using worst-case risk across aspect-covering crops so outer thirds never leak
 export async function classifyNsfwOnnx(
   bitmap: ImageBitmap | HTMLCanvasElement,
+  strictness?: number,
 ): Promise<NsfwScores> {
   const session = await getNsfwSession();
   const crops = computeNsfwCropWindows(bitmap.width, bitmap.height);
@@ -189,8 +193,10 @@ export async function classifyNsfwOnnx(
       worst = scores;
     }
 
-    // Early-exit second crop when the first crop already shows high explicit probability
-    if (scores.porn + scores.hentai >= 0.45) break;
+    // Early-exit remaining crops once active policy or high explicit confidence already triggers
+    const policyHit =
+      strictness !== undefined && evaluateNsfw(scores, strictness).matched;
+    if (policyHit || scores.porn + scores.hentai >= 0.45) break;
   }
 
   return worst ?? ZERO_NSFW;

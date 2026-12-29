@@ -92,6 +92,7 @@ export function isCachedPredictionSufficient(
   let needed = computeRequiredStages(settings);
   const flatDrawingSatisfiesYolo =
     settings.blurMode === "full" &&
+    settings.strictness < 0.75 &&
     entry.raw.faces.length === 0 &&
     entry.raw.nsfw.drawing >= 0.72 &&
     (entry.stagesRun & (STAGE_FACES | STAGE_NSFW)) ===
@@ -102,6 +103,80 @@ export function isCachedPredictionSufficient(
   if ((entry.stagesRun & needed) === needed) return true;
   if (settings.blurMode !== "full") return false;
   return evaluatePrediction(entry.raw, settings).shouldBlur;
+}
+
+const FACE_STAGE_MASK =
+  STAGE_FACES |
+  STAGE_HEAD_FEMALE |
+  STAGE_HEAD_STRICT |
+  STAGE_HEAD_MALE |
+  STAGE_YOLO |
+  STAGE_REGION_BOXES;
+
+function mergeWithNsfwComplement(
+  base: CachedPrediction,
+  other: CachedPrediction,
+): CachedPrediction {
+  const missingNsfw =
+    (base.stagesRun & STAGE_NSFW) === 0 && (other.stagesRun & STAGE_NSFW) !== 0;
+  if (!missingNsfw) return base;
+  return {
+    raw: { nsfw: other.raw.nsfw, faces: base.raw.faces },
+    stagesRun: base.stagesRun | STAGE_NSFW,
+  };
+}
+
+// Merge only compatible superset bitmasks so face/head/region bits never lie about what ran
+export function mergeCachedPrediction(
+  existing: CachedPrediction | undefined,
+  incoming: CachedPrediction,
+): CachedPrediction {
+  if (!existing) return incoming;
+  const combinedStages = existing.stagesRun | incoming.stagesRun;
+  if (combinedStages === incoming.stagesRun) return incoming;
+  if (combinedStages === existing.stagesRun) return existing;
+
+  const existFaceMask = existing.stagesRun & FACE_STAGE_MASK;
+  const incFaceMask = incoming.stagesRun & FACE_STAGE_MASK;
+  const incSupersets = (incFaceMask & existFaceMask) === existFaceMask;
+  const existSupersets = (existFaceMask & incFaceMask) === incFaceMask;
+  if (!incSupersets && !existSupersets) {
+    return incFaceMask >= existFaceMask ? incoming : existing;
+  }
+  return incSupersets
+    ? mergeWithNsfwComplement(incoming, existing)
+    : mergeWithNsfwComplement(existing, incoming);
+}
+
+function popcount32(value: number): number {
+  let x = Math.trunc(value);
+  x -= (x >>> 1) & 0x55_55_55_55;
+  x = (x & 0x33_33_33_33) + ((x >>> 2) & 0x33_33_33_33);
+  x = (x + (x >>> 4)) & 0x0f_0f_0f_0f;
+  return Math.imul(x, 0x01_01_01_01) >>> 24;
+}
+
+// Compute Hamming distance between two 64-bit dHashes, returning Infinity when aspect buckets drift
+export function dHashHammingDistance(a: string, b: string): number {
+  if (a.length < 18 || b.length < 18) return Number.POSITIVE_INFINITY;
+  const aspectA = Number.parseInt(a.slice(17), 10);
+  const aspectB = Number.parseInt(b.slice(17), 10);
+  if (
+    !Number.isFinite(aspectA) ||
+    !Number.isFinite(aspectB) ||
+    Math.abs(aspectA - aspectB) > 1
+  ) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const hiDiff =
+    (Number.parseInt(a.slice(0, 8), 16) ^
+      Number.parseInt(b.slice(0, 8), 16)) >>>
+    0;
+  const loDiff =
+    (Number.parseInt(a.slice(8, 16), 16) ^
+      Number.parseInt(b.slice(8, 16), 16)) >>>
+    0;
+  return popcount32(hiDiff) + popcount32(loDiff);
 }
 
 function getDHashContext(): CanvasRenderingContext2D | undefined {
@@ -206,6 +281,11 @@ async function openPredictionDb(): Promise<IDBDatabase | undefined> {
       dbPromise = undefined;
       resolve({});
     });
+    req.addEventListener("blocked", () => {
+      console.warn("predictionStore: indexedDB open blocked by another tab");
+      dbPromise = undefined;
+      resolve({});
+    });
   } catch (error: unknown) {
     console.warn("predictionStore: indexedDB open failed", error);
     dbPromise = undefined;
@@ -232,30 +312,73 @@ function pruneOverflowIdb(store: IDBObjectStore): void {
   });
 }
 
-// Flush buffered L2 IndexedDB writes immediately (used on timer and offscreen pagehide)
-export async function flushPredictionStoreNow(): Promise<void> {
-  if (flushTimer !== undefined) {
-    clearTimeout(flushTimer);
-    flushTimer = undefined;
+// Re-queue failed IndexedDB records within bounded memory and reschedule flush
+function requeueFailedWrites(batch: readonly StoredPredictionRecord[]): void {
+  if (pendingIdbWrites.size > 512) {
+    console.warn("predictionStore: dropping overflow IDB requeue batch");
+    return;
   }
+  let added = false;
+  for (const record of batch) {
+    if (!pendingIdbWrites.has(record.key)) {
+      pendingIdbWrites.set(record.key, record);
+      added = true;
+    }
+  }
+  if (added) scheduleIdbFlush();
+}
+
+let idbFlushQueue: Promise<void> = Promise.resolve();
+
+async function runSingleIdbFlush(): Promise<void> {
   if (pendingIdbWrites.size === 0) return;
   const batch = [...pendingIdbWrites.values()];
   pendingIdbWrites.clear();
 
   const db = openedDb ?? (await openPredictionDb());
-  if (!db) return;
+  if (!db) {
+    requeueFailedWrites(batch);
+    return;
+  }
+  const done = Promise.withResolvers<boolean>();
   try {
     const tx = db.transaction(IDB_STORE, "readwrite");
     const store = tx.objectStore(IDB_STORE);
+    tx.addEventListener("complete", () => {
+      done.resolve(true);
+    });
+    tx.addEventListener("abort", () => {
+      console.warn("predictionStore: indexedDB flush aborted");
+      requeueFailedWrites(batch);
+      done.resolve(false);
+    });
+    tx.addEventListener("error", () => {
+      console.warn("predictionStore: indexedDB flush transaction failed");
+      requeueFailedWrites(batch);
+      done.resolve(false);
+    });
     for (const record of batch) {
       store.put(record);
     }
     pruneOverflowIdb(store);
+    await done.promise;
   } catch (error: unknown) {
     console.warn("predictionStore: indexedDB flush failed", error);
+    requeueFailedWrites(batch);
   }
 }
 
+// Serialize buffered L2 IndexedDB flushes so older suspended batches never overwrite newer records
+export function flushPredictionStoreNow(): Promise<void> {
+  if (flushTimer !== undefined) {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+  }
+  idbFlushQueue = idbFlushQueue.then(runSingleIdbFlush);
+  return idbFlushQueue;
+}
+
+// Store a prediction into L1 memory, persistent L1.5 dHash cache, and buffered L2 IndexedDB
 function scheduleIdbFlush(): void {
   flushTimer ??= setTimeout(() => {
     flushTimer = undefined;
@@ -286,18 +409,25 @@ export function storePrediction(
   entry: CachedPrediction,
   dHash?: string,
 ): void {
-  predictionCache.set(key, entry);
-  if (dHash) dHashCache.set(dHash, entry);
+  const merged = mergeCachedPrediction(predictionCache.get(key), entry);
+  predictionCache.set(key, merged);
+  const mergedHash = dHash
+    ? mergeCachedPrediction(dHashCache.get(dHash), merged)
+    : undefined;
+  if (dHash && mergedHash) dHashCache.set(dHash, mergedHash);
 
   if (typeof indexedDB === "undefined" || key.startsWith("canvas:")) return;
   const now = Date.now();
   if (!key.startsWith("blob:")) {
-    queueIdbRecord(key, entry, now);
+    queueIdbRecord(key, merged, now);
   }
-  if (dHash) queueIdbRecord(`${DHASH_KEY_PREFIX}${dHash}`, entry, now);
+  if (dHash && mergedHash) {
+    queueIdbRecord(`${DHASH_KEY_PREFIX}${dHash}`, mergedHash, now);
+  }
   if (pendingIdbWrites.size > 0) scheduleIdbFlush();
 }
 
+// Parse IDB records safely and drop expired or stale model-version entries
 function toFreshEntry(
   record: StoredPredictionRecord | undefined,
   now: number,
@@ -352,29 +482,74 @@ export async function lookupPersistentPrediction(
   return isCachedPredictionSufficient(entry, settings) ? entry : undefined;
 }
 
-// Check L1.5 memory and L2 IndexedDB for a perceptual dHash match across restarts
+const DHASH_MAX_HAMMING = 3;
+
+export interface DHashLookupResult {
+  entry: CachedPrediction;
+  exact: boolean;
+}
+
+// Find the closest protective (shouldBlur) near match without letting clean hits shadow blurs
+function findNearProtectiveDHash(
+  dHash: string,
+  settings: GazeGuardSettings,
+): CachedPrediction | undefined {
+  let bestEntry: CachedPrediction | undefined;
+  let bestDist = DHASH_MAX_HAMMING + 1;
+  for (const [storedHash, entry] of dHashCache.entries()) {
+    const dist = dHashHammingDistance(dHash, storedHash);
+    if (
+      dist < bestDist &&
+      isCachedPredictionSufficient(entry, settings) &&
+      evaluatePrediction(entry.raw, settings).shouldBlur
+    ) {
+      bestDist = dist;
+      bestEntry = entry;
+      if (dist === 1) break;
+    }
+  }
+  return bestEntry;
+}
+
+// Check exact L1.5/L2 dHash first; only fall back to protective Hamming<=3 matches without re-keying
+export async function lookupPersistentDHashDetailed(
+  dHash: string,
+  settings: GazeGuardSettings,
+): Promise<DHashLookupResult | undefined> {
+  const mem = dHashCache.get(dHash);
+  if (mem !== undefined) {
+    return isCachedPredictionSufficient(mem, settings)
+      ? { entry: mem, exact: true }
+      : undefined;
+  }
+
+  const db = await openPredictionDb();
+  if (db) {
+    const entry = toFreshEntry(
+      await readIdbRecord(db, `${DHASH_KEY_PREFIX}${dHash}`),
+      Date.now(),
+    );
+    if (entry) {
+      dHashCache.set(dHash, entry);
+      return isCachedPredictionSufficient(entry, settings)
+        ? { entry, exact: true }
+        : undefined;
+    }
+  }
+
+  const near = findNearProtectiveDHash(dHash, settings);
+  return near ? { entry: near, exact: false } : undefined;
+}
+
 export async function lookupPersistentDHash(
   dHash: string,
   settings: GazeGuardSettings,
 ): Promise<CachedPrediction | undefined> {
-  const mem = dHashCache.get(dHash);
-  if (mem !== undefined) {
-    return isCachedPredictionSufficient(mem, settings) ? mem : undefined;
-  }
-
-  const db = await openPredictionDb();
-  if (!db) return undefined;
-
-  const entry = toFreshEntry(
-    await readIdbRecord(db, `${DHASH_KEY_PREFIX}${dHash}`),
-    Date.now(),
-  );
-  if (!entry) return undefined;
-  dHashCache.set(dHash, entry);
-  return isCachedPredictionSufficient(entry, settings) ? entry : undefined;
+  const hit = await lookupPersistentDHashDetailed(dHash, settings);
+  return hit?.entry;
 }
 
-// Read multiple missed keys in one shared readonly IndexedDB transaction
+// Resolve batch L1/L2 cache reads using a single shared readonly transaction
 function readIdbBatch(
   db: IDBDatabase,
   keys: readonly string[],
@@ -454,11 +629,12 @@ export async function lookupPersistentBatch(
   return hits;
 }
 
-// Pre-hydrate newest L2 URL and dHash entries into L1 on offscreen startup for instant reload hits
+// Pre-hydrate newest L2 entries oldest-first so LruCache keeps the most recent hits hottest
 export async function hydratePredictionStore(): Promise<void> {
   const db = openedDb ?? (await openPredictionDb());
   if (!db) return;
 
+  const collected: { key: string; entry: CachedPrediction }[] = [];
   const { promise, resolve } = Promise.withResolvers<boolean>();
   try {
     const tx = db.transaction(IDB_STORE, "readonly");
@@ -467,24 +643,29 @@ export async function hydratePredictionStore(): Promise<void> {
       .index("touchedAt")
       .openCursor(undefined, "prev");
     const now = Date.now();
-    let loaded = 0;
+    let urlLoaded = 0;
+    let hashLoaded = 0;
 
     cursorReq.addEventListener("success", () => {
       const cursor = cursorReq.result;
-      if (!cursor || loaded >= IDB_HYDRATE_LIMIT) {
+      if (
+        !cursor ||
+        (urlLoaded >= IDB_HYDRATE_LIMIT && hashLoaded >= DHASH_CACHE_LIMIT)
+      ) {
         resolve(true);
         return;
       }
       const record = cursor.value as StoredPredictionRecord;
       const entry = toFreshEntry(record, now);
       if (entry) {
-        if (record.key.startsWith(DHASH_KEY_PREFIX)) {
-          const hash = record.key.slice(DHASH_KEY_PREFIX.length);
-          if (!dHashCache.has(hash)) dHashCache.set(hash, entry);
-        } else if (!predictionCache.has(record.key)) {
-          predictionCache.set(record.key, entry);
+        const isHash = record.key.startsWith(DHASH_KEY_PREFIX);
+        if (isHash && hashLoaded < DHASH_CACHE_LIMIT) {
+          collected.push({ key: record.key, entry });
+          hashLoaded += 1;
+        } else if (!isHash && urlLoaded < IDB_HYDRATE_LIMIT) {
+          collected.push({ key: record.key, entry });
+          urlLoaded += 1;
         }
-        loaded += 1;
       }
       cursor.continue();
     });
@@ -496,4 +677,16 @@ export async function hydratePredictionStore(): Promise<void> {
     resolve(true);
   }
   await promise;
+
+  // Insert in reverse order (oldest -> newest) so newest records sit at the MRU end
+  for (let i = collected.length - 1; i >= 0; i -= 1) {
+    const item = collected.at(i);
+    if (!item) continue;
+    if (item.key.startsWith(DHASH_KEY_PREFIX)) {
+      const hash = item.key.slice(DHASH_KEY_PREFIX.length);
+      if (!dHashCache.has(hash)) dHashCache.set(hash, item.entry);
+    } else if (!predictionCache.has(item.key)) {
+      predictionCache.set(item.key, item.entry);
+    }
+  }
 }

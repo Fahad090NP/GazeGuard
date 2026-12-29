@@ -18,21 +18,21 @@ export function evaluateNsfw(
 ): { matched: boolean; confidence: number } {
   const explicitScore = scores.porn + scores.hentai;
   const explicitThreshold = Math.max(0.12, 0.55 - strictness * 0.42);
+  const sexyThreshold = Math.max(0.14, 0.56 - strictness * 0.4);
+  const neutralRatio = Math.max(0.32, 0.92 - strictness * 0.55);
+  const outweighsNeutral = scores.sexy > scores.neutral * neutralRatio;
 
-  // Protect drawings before suggestive rules, yielding only to strong explicit evidence
+  // Protect clean drawings/icons while allowing explicit hentai or suggestive art through
   if (
     scores.drawing >= 0.65 &&
-    explicitScore < Math.max(0.55, explicitThreshold * 2)
+    explicitScore < explicitThreshold &&
+    !(scores.sexy >= Math.max(0.28, sexyThreshold) && outweighsNeutral)
   ) {
     return { matched: false, confidence: 0 };
   }
   if (explicitScore >= explicitThreshold) {
     return { matched: true, confidence: Math.min(1, explicitScore) };
   }
-
-  const sexyThreshold = Math.max(0.18, 0.68 - strictness * 0.48);
-  const neutralRatio = Math.max(0.32, 0.92 - strictness * 0.55);
-  const outweighsNeutral = scores.sexy > scores.neutral * neutralRatio;
   if (scores.sexy >= sexyThreshold && outweighsNeutral) {
     return { matched: true, confidence: scores.sexy };
   }
@@ -102,7 +102,7 @@ function isEligibleAdultFace(
   if (face.confidence < faceThreshold || face.boxAreaRatio < minAreaRatio) {
     return false;
   }
-  return !(face.age > 0 && face.age < MIN_ADULT_AGE && strictness < 0.9);
+  return !(face.age > 0 && face.age < MIN_ADULT_AGE && strictness < 0.85);
 }
 
 // Evaluate detected faces against confidence, area, age, and gender thresholds

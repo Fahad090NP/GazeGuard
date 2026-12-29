@@ -12,8 +12,10 @@ import {
 import {
   computeDHashFromRgba,
   computeRequiredStages,
+  dHashHammingDistance,
   isCachedPredictionSufficient,
   lookupPersistentBatch,
+  mergeCachedPrediction,
   STAGE_FACES,
   STAGE_HEAD_FEMALE,
   STAGE_NSFW,
@@ -22,6 +24,7 @@ import {
 } from "./predictionStore.ts";
 import type { RawPrediction } from "./types.ts";
 
+// Shared clean and female face fixtures used across stage-bitmask cache tests
 const CLEAN_RAW: RawPrediction = {
   nsfw: ZERO_NSFW,
   faces: [],
@@ -142,6 +145,47 @@ describe("computeDHashFromRgba", () => {
     expect(h1).toBe(computeDHashFromRgba(leftBright, 640, 360));
     expect(h1).not.toBe(h2);
     expect(h1.endsWith(":18")).toBe(true);
+    expect(
+      dHashHammingDistance("0000000000000000:18", "0000000000000003:18"),
+    ).toBe(2);
+    expect(
+      dHashHammingDistance("0000000000000000:18", "0000000000000001:12"),
+    ).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  // Ensure partial stage updates never clobber broader cached predictions
+  it("merges cached predictions by preserving superset stage bitmasks", () => {
+    const fullEntry = {
+      raw: {
+        nsfw: { drawing: 0.1, hentai: 0, neutral: 0.85, porn: 0, sexy: 0.05 },
+        faces: FEMALE_FACE_RAW.faces,
+      },
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE | STAGE_NSFW | STAGE_YOLO,
+    };
+    const partialEntry = {
+      raw: FEMALE_FACE_RAW,
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE,
+    };
+    const merged = mergeCachedPrediction(fullEntry, partialEntry);
+    expect(merged.stagesRun).toBe(fullEntry.stagesRun);
+    expect(merged.raw.nsfw.neutral).toBeCloseTo(0.85, 5);
+
+    // Incompatible face masks must not OR unverified/missing stage bits onto old face boxes
+    const nsfwOnly = {
+      raw: {
+        nsfw: { drawing: 0.05, hentai: 0, neutral: 0.9, porn: 0, sexy: 0.05 },
+        faces: [],
+      },
+      stagesRun: STAGE_NSFW,
+    };
+    const headPlusYolo = {
+      raw: FEMALE_FACE_RAW,
+      stagesRun: STAGE_FACES | STAGE_HEAD_FEMALE | STAGE_YOLO,
+    };
+    const combined = mergeCachedPrediction(nsfwOnly, headPlusYolo);
+    expect(combined.stagesRun).toBe(headPlusYolo.stagesRun | STAGE_NSFW);
+    expect(combined.raw.nsfw.neutral).toBeCloseTo(0.9, 5);
+    expect(combined.raw.faces).toEqual(FEMALE_FACE_RAW.faces);
   });
 });
 

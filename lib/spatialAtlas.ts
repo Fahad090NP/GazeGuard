@@ -20,7 +20,9 @@ export interface AtlasCell {
 export interface CellFaceEntry {
   face: ScrfdFaceDetection;
   normBox: NormalizedBox;
+  cropBox: NormalizedBox;
   normKeypoints: readonly (readonly [number, number])[];
+  gaClassified: boolean;
   gender: "male" | "female" | "unknown";
   genderScore: number;
   probFemale: number;
@@ -43,6 +45,7 @@ function getAtlasSurface(): {
     if (!ctx) {
       throw new Error("Failed to acquire 2D context for atlas canvas");
     }
+    ctx.imageSmoothingQuality = "high";
     atlasCtx = ctx;
   }
   return { canvas: atlasCanvas, ctx: atlasCtx };
@@ -193,13 +196,21 @@ export function groupScrfdFacesByCell(
     const cell = cells.at(mapped.cellIndex);
     const bucket = grouped.at(mapped.cellIndex);
     if (bucket && cell) {
+      const cropBox: NormalizedBox = {
+        x: (face.box[0] - cell.dx) / cell.dw,
+        y: (face.box[1] - cell.dy) / cell.dh,
+        width: Math.max(0.01, face.box[2] / cell.dw),
+        height: Math.max(0.01, face.box[3] / cell.dh),
+      };
       bucket.push({
         face,
         normBox: mapped.localBox,
+        cropBox,
         normKeypoints: face.keypoints.map(
           ([kx, ky]) =>
             [(kx - cell.dx) / cell.dw, (ky - cell.dy) / cell.dh] as const,
         ),
+        gaClassified: false,
         gender: "unknown",
         genderScore: 0,
         probFemale: 0.5,
@@ -208,14 +219,15 @@ export function groupScrfdFacesByCell(
     }
   }
 
+  // Keep top 12 foreground faces per cell so back-row women in crowd shots remain checked
   for (const bucket of grouped) {
-    if (bucket.length <= 6) continue;
+    if (bucket.length <= 12) continue;
     bucket.sort(
       (a, b) =>
         prominenceScore(b.face.confidence, b.normBox) -
         prominenceScore(a.face.confidence, a.normBox),
     );
-    bucket.length = 6;
+    bucket.length = 12;
   }
   return grouped;
 }

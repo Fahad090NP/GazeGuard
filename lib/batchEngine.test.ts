@@ -122,10 +122,10 @@ describe("gender probability fusion and gating", () => {
     const confirmedMale = fuseGenderProbabilities(0.08, 0.05);
     expect(confirmedMale.gender).toBe("male");
 
-    // Ensure female probability at exactly 0.50 keeps a monotonic non-zero genderScore
+    // Ensure female probability at exactly 0.50 classifies female with true zero margin
     const borderlineFifty = fuseGenderProbabilities(0.5, 0.5);
     expect(borderlineFifty.gender).toBe("female");
-    expect(borderlineFifty.genderScore).toBeGreaterThanOrEqual(0.12);
+    expect(borderlineFifty.genderScore).toBe(0);
 
     // Borderline genderage predictions trigger head verification while clear extremes skip it
     expect(shouldVerifyFaceWithHead(0.35, DEFAULT_SETTINGS)).toBe(true);

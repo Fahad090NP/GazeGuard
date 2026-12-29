@@ -32,6 +32,7 @@ function getHeadSurface(): CanvasRenderingContext2D {
         "Failed to acquire 2D context for head gender classifier",
       );
     }
+    ctx.imageSmoothingQuality = "high";
     headCtx = ctx;
   }
   return headCtx;
@@ -157,14 +158,10 @@ function decodeHeadLogits(
   const femaleProb = eFemale / Math.max(eFemale + eMale, 1e-9);
   const margin = Math.min(0.99, Math.abs(femaleProb - 0.5) * 2);
 
-  if (femaleProb >= 0.48) {
-    return {
-      gender: "female",
-      genderScore: Math.max(margin, 0.12),
-      femaleProb,
-    };
+  if (femaleProb >= 0.5) {
+    return { gender: "female", genderScore: margin, femaleProb };
   }
-  if (femaleProb <= 0.36) {
+  if (femaleProb <= 0.44) {
     return { gender: "male", genderScore: margin, femaleProb };
   }
   return { gender: "unknown", genderScore: margin, femaleProb };

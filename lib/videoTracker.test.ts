@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 
-import { computeFrameDiff } from "./mediaProcessor.ts";
+import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 
 describe("updateVideoTracks", () => {
@@ -69,5 +69,16 @@ describe("computeFrameDiff", () => {
     expect(computeFrameDiff(frameA, frameA)).toBe(0);
     expect(computeFrameDiff(frameA, frameNear)).toBe(2);
     expect(computeFrameDiff(frameA, frameCut)).toBe(110);
+
+    // Localized 4x4 block motion raises maxBlockDiff even when global mean stays low
+    const frameLocal = new Uint8Array(256).fill(100);
+    for (let r = 0; r < 4; r += 1) {
+      for (let c = 0; c < 4; c += 1) {
+        frameLocal[r * 16 + c] = 200;
+      }
+    }
+    const localStats = computeFrameDiffStats(frameA, frameLocal);
+    expect(localStats.meanDiff).toBeLessThan(10);
+    expect(localStats.maxBlockDiff).toBe(100);
   });
 });

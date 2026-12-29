@@ -222,11 +222,21 @@ export function readUnderlyingBackgroundImage(element: HTMLElement): string {
   return underlying;
 }
 
-// Strip GazeGuard-managed gg-* classes so MutationObserver ignores our own class toggles
+const GAZEGUARD_CLASSES = new Set([
+  "gg-blur",
+  "gg-bg-cover",
+  "gg-region-blur",
+  "gg-blur-region",
+  "gg-blur-pending",
+  "gg-revealed",
+  "gg-hover-enabled",
+]);
+
+// Strip only GazeGuard-managed classes so site gg-* tokens remain untouched
 export function stripGazeGuardClasses(className: string): string {
   return className
     .split(/\s+/)
-    .filter((token) => token.length > 0 && !token.startsWith("gg-"))
+    .filter((token) => token.length > 0 && !GAZEGUARD_CLASSES.has(token))
     .join(" ");
 }
 
@@ -357,6 +367,93 @@ function droppedShortCircuitedStage(
   return DETECTION_STAGE_KEYS.some(
     (key) => getBooleanSetting(prev, key) && !getBooleanSetting(next, key),
   );
+}
+
+// Check whether a media attribute mutation requires responsive srcset re-resolution
+export function isResponsiveImageMutation(
+  target: HTMLImageElement,
+  attributeName: string | null,
+): boolean {
+  if (
+    attributeName === "srcset" ||
+    attributeName === "sizes" ||
+    attributeName === "media" ||
+    attributeName === "type"
+  ) {
+    return true;
+  }
+  return (
+    attributeName === "src" &&
+    (Boolean(target.srcset) || target.parentElement?.tagName === "PICTURE")
+  );
+}
+
+export function getAncestorOriginList(): string[] {
+  try {
+    return [...globalThis.location.ancestorOrigins];
+  } catch {
+    return [];
+  }
+}
+
+export const CONTENT_MUTATION_OPTIONS: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeOldValue: true,
+  attributeFilter: [
+    "src",
+    "srcset",
+    "media",
+    "sizes",
+    "type",
+    "poster",
+    "style",
+    "class",
+    "href",
+    "xlink:href",
+  ],
+};
+
+// Keep empty-src lazy images unchecked while clearing skippable SVG and inline backgrounds
+export function isUnloadedZeroImage(
+  element: MediaElement,
+  width: number,
+  height: number,
+): boolean {
+  return (
+    element instanceof HTMLImageElement &&
+    !element.complete &&
+    (width === 0 || height === 0)
+  );
+}
+
+// Keep empty-src lazy images unchecked while clearing skippable SVG and inline backgrounds
+export function handleMissingStaticPayload(
+  element: MediaElement,
+  markChecked: (el: MediaElement) => void,
+): void {
+  if (element instanceof HTMLImageElement) {
+    const src = element.currentSrc || element.src;
+    if (src && element.complete) markChecked(element);
+    return;
+  }
+  if (element instanceof HTMLCanvasElement || isSvgImageElement(element)) {
+    markChecked(element);
+    return;
+  }
+  if (element.style.backgroundImage) {
+    markChecked(element);
+  }
+}
+
+// Re-arm pending blur or clear signatures on mutated images inside content script
+export function resolveMutatedImageSrc(target: HTMLImageElement): string {
+  const usesCandidates =
+    Boolean(target.srcset) || target.parentElement?.tagName === "PICTURE";
+  return usesCandidates
+    ? target.currentSrc || target.src
+    : target.src || target.currentSrc;
 }
 
 // Detect settings transitions requiring visible rescan (newly enabled stages or partial-cache shifts)

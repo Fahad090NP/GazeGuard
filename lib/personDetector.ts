@@ -32,6 +32,7 @@ function getYoloContext(): CanvasRenderingContext2D {
     if (!ctx) {
       throw new Error("Failed to acquire 2D context for YOLO person detector");
     }
+    ctx.imageSmoothingQuality = "high";
     yoloCtx = ctx;
   }
   return yoloCtx;
@@ -92,7 +93,7 @@ function buildYoloTensor(
   }
 
   const ctx = getYoloContext();
-  ctx.fillStyle = "#808080";
+  ctx.fillStyle = "#727272";
   ctx.fillRect(0, 0, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE);
 
   const scale = Math.min(
@@ -128,6 +129,7 @@ interface YoloLayout {
   targetHeight: number;
   minWidth: number;
   minHeight: number;
+  scoreThreshold: number;
 }
 
 // Normalize YOLO letterbox coordinates back into [0..1] image space
@@ -147,7 +149,7 @@ function parsePersonBox(
 ): PersonDetection | undefined {
   const score = output.at(base + 4) ?? 0;
   const classId = Math.round(output.at(base + 5) ?? -1);
-  if (score < YOLO_PERSON_THRESHOLD || classId !== YOLO_PERSON_CLASS_ID) {
+  if (score < layout.scoreThreshold || classId !== YOLO_PERSON_CLASS_ID) {
     return undefined;
   }
 
@@ -185,6 +187,7 @@ export async function detectPersonsYolo(
   bitmap: ImageBitmap | HTMLCanvasElement,
   minBoxRatio = 0.03,
   preReadRgba?: Uint8ClampedArray,
+  scoreThreshold = YOLO_PERSON_THRESHOLD,
 ): Promise<PersonDetection[]> {
   const session = await getPersonDetectorSession();
   const inputName = session.inputNames[0] ?? "images";
@@ -203,6 +206,7 @@ export async function detectPersonsYolo(
       ...prepared,
       minWidth: minBoxRatio,
       minHeight: minBoxRatio * 1.33,
+      scoreThreshold,
     };
 
     // Return filtered detections and always dispose native ORT tensors in finally

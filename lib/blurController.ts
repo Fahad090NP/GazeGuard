@@ -3,7 +3,6 @@
 import {
   buildBlurCss,
   buildPreloadCssText,
-  type CachedObjectBoxStyle,
   CLASS_BG_COVER,
   CLASS_BLUR,
   CLASS_HOVER_ENABLED,
@@ -12,8 +11,11 @@ import {
   CLASS_REGION_OVERLAY,
   CLASS_REVEALED,
   computeRenderedContentBox,
+  extractOverlayStyleMeta,
+  insetPixelRect,
   mergeOverlappingRegions,
   OVERLAY_ROOT_ID,
+  type OverlayStyleMeta,
   type PixelRect,
   PRELOAD_STYLE_ID,
   STYLE_ID,
@@ -63,7 +65,7 @@ const fullscreenFallbackVideos = new Set<HTMLVideoElement>();
 const hoverAttached = new WeakSet<MediaElement>();
 const hoverTimers = new WeakMap<MediaElement, ReturnType<typeof setTimeout>>();
 let clipAncestorsCache = new WeakMap<MediaElement, HTMLElement[]>();
-let objectFitCache = new WeakMap<MediaElement, CachedObjectBoxStyle>();
+let objectFitCache = new WeakMap<MediaElement, OverlayStyleMeta>();
 
 let activeHoverDelayMs = 650;
 let activeRevealOnHover = true;
@@ -115,7 +117,7 @@ function findClipAncestors(element: MediaElement): HTMLElement[] {
 
   const ancestors: HTMLElement[] = [];
   let parent = nextAncestorElement(element);
-  for (let depth = 0; parent && depth < 24; depth += 1) {
+  for (let depth = 0; parent && depth < 48; depth += 1) {
     const style = getComputedStyle(parent);
     if (
       CLIP_OVERFLOW_MODES.has(style.overflowX) ||
@@ -178,15 +180,6 @@ function isElementHiddenForOverlay(
   );
 }
 
-interface OverlayMeasurement {
-  element: MediaElement;
-  record: RegionRecord;
-  rect: DOMRect;
-  contentRect: PixelRect;
-  clipRect: PixelRect;
-  hidden: boolean;
-}
-
 function hideOverlays(record: RegionRecord): void {
   for (const overlay of record.overlays) {
     if (overlay.style.display !== "none") overlay.style.display = "none";
@@ -208,11 +201,11 @@ function isOutsideViewport(
   );
 }
 
-// Compute the actual rendered media bounds for both images and videos with object-fit
+// Compute rendered media bounds accounting for object-fit, border/padding, and horizontal mirror
 function resolveMediaContentRect(
   element: MediaElement,
   rect: DOMRect,
-): PixelRect {
+): { contentRect: PixelRect; mirroredX: boolean } {
   let intrinsicW = 0;
   let intrinsicH = 0;
   if (element instanceof HTMLImageElement) {
@@ -222,57 +215,79 @@ function resolveMediaContentRect(
     intrinsicW = element.videoWidth;
     intrinsicH = element.videoHeight;
   } else {
-    return rect;
+    return { contentRect: rect, mirroredX: false };
   }
 
-  let fitStyle = objectFitCache.get(element);
-  if (fitStyle === undefined) {
-    const computed = getComputedStyle(element);
-    fitStyle = {
-      fit: computed.objectFit || "contain",
-      position: computed.objectPosition || "50% 50%",
-    };
-    objectFitCache.set(element, fitStyle);
+  let meta = objectFitCache.get(element);
+  if (meta === undefined) {
+    meta = extractOverlayStyleMeta(getComputedStyle(element));
+    objectFitCache.set(element, meta);
   }
-  return computeRenderedContentBox(rect, intrinsicW, intrinsicH, fitStyle);
+  return {
+    contentRect: computeRenderedContentBox(
+      insetPixelRect(rect, meta),
+      intrinsicW,
+      intrinsicH,
+      meta,
+    ),
+    mirroredX: meta.mirroredX,
+  };
 }
 
-// Position each overlay within the element's rendered and clipped bounds
-function positionRegionRecord(item: OverlayMeasurement): void {
+interface OverlayMeasurement {
+  element: MediaElement;
+  record: RegionRecord;
+  rect: DOMRect;
+  contentRect: PixelRect;
+  clipRect: PixelRect;
+  mirroredX: boolean;
+  hidden: boolean;
+}
+
+function positionSingleOverlay(
+  overlay: HTMLDivElement,
+  box: NormalizedBox,
+  item: OverlayMeasurement,
+): void {
+  if (item.hidden) {
+    if (overlay.style.display !== "none") overlay.style.display = "none";
+    return;
+  }
   const clipRight = item.clipRect.left + item.clipRect.width;
   const clipBottom = item.clipRect.top + item.clipRect.height;
+  const mappedX = item.mirroredX ? 1 - box.x - box.width : box.x;
+  const rawW = box.width * item.contentRect.width;
+  const rawH = box.height * item.contentRect.height;
+  const widthTarget = Math.max(12, rawW);
+  const heightTarget = Math.max(12, rawH);
+  const rawLeft =
+    item.contentRect.left +
+    mappedX * item.contentRect.width -
+    (widthTarget - rawW) * 0.5;
+  const rawTop =
+    item.contentRect.top +
+    box.y * item.contentRect.height -
+    (heightTarget - rawH) * 0.5;
 
+  const left = Math.max(rawLeft, item.clipRect.left);
+  const top = Math.max(rawTop, item.clipRect.top);
+  const width = Math.min(rawLeft + widthTarget, clipRight) - left;
+  const height = Math.min(rawTop + heightTarget, clipBottom) - top;
+  if (width < 6 || height < 6) {
+    if (overlay.style.display !== "none") overlay.style.display = "none";
+    return;
+  }
+  if (overlay.style.display !== "block") overlay.style.display = "block";
+  overlay.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
+  overlay.style.width = `${width.toFixed(2)}px`;
+  overlay.style.height = `${height.toFixed(2)}px`;
+}
+
+// Position each overlay within the element's rendered, mirrored, and clipped bounds
+function positionRegionRecord(item: OverlayMeasurement): void {
   for (const [index, overlay] of item.record.overlays.entries()) {
     const box = item.record.regions.at(index);
-    if (!box) continue;
-    if (item.hidden) {
-      if (overlay.style.display !== "none") overlay.style.display = "none";
-      continue;
-    }
-
-    const rawLeft = item.contentRect.left + box.x * item.contentRect.width;
-    const rawTop = item.contentRect.top + box.y * item.contentRect.height;
-    const rawRight = rawLeft + Math.max(12, box.width * item.contentRect.width);
-    const rawBottom =
-      rawTop + Math.max(12, box.height * item.contentRect.height);
-
-    const left = Math.max(rawLeft, item.clipRect.left);
-    const top = Math.max(rawTop, item.clipRect.top);
-    const right = Math.min(rawRight, clipRight);
-    const bottom = Math.min(rawBottom, clipBottom);
-    const width = right - left;
-    const height = bottom - top;
-    if (width < 6 || height < 6) {
-      if (overlay.style.display !== "none") overlay.style.display = "none";
-      continue;
-    }
-
-    if (overlay.style.display !== "block") overlay.style.display = "block";
-
-    // Keep subpixel precision so smooth scrolling never snaps boxes by whole pixels
-    overlay.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
-    overlay.style.width = `${width.toFixed(2)}px`;
-    overlay.style.height = `${height.toFixed(2)}px`;
+    if (box) positionSingleOverlay(overlay, box, item);
   }
 }
 
@@ -300,13 +315,14 @@ function syncAllOverlays(): void {
       continue;
     }
     const clipRect = getVisibleClipRect(element, rect);
-    const contentRect = resolveMediaContentRect(element, rect);
+    const { contentRect, mirroredX } = resolveMediaContentRect(element, rect);
     measurements.push({
       element,
       record,
       rect,
       contentRect,
       clipRect,
+      mirroredX,
       hidden: isElementHiddenForOverlay(element, rect, clipRect),
     });
   }
@@ -314,6 +330,7 @@ function syncAllOverlays(): void {
   for (const item of measurements) {
     positionRegionRecord(item);
   }
+  measurements.length = 0;
 }
 
 function scheduleOverlaySync(): void {
@@ -352,9 +369,18 @@ function handleFullscreenChange(): void {
   scheduleOverlaySync();
 }
 
-function handleResizeChange(): void {
-  objectFitCache = new WeakMap();
-  clipAncestorsCache = new WeakMap();
+// Invalidate only resized elements to avoid nuking global geometry caches per animation tick
+function handleResizeChange(entries?: readonly ResizeObserverEntry[]): void {
+  if (entries && entries.length > 0) {
+    for (const entry of entries) {
+      const target = entry.target as MediaElement;
+      objectFitCache.delete(target);
+      clipAncestorsCache.delete(target);
+    }
+  } else {
+    objectFitCache = new WeakMap();
+    clipAncestorsCache = new WeakMap();
+  }
   scheduleOverlaySync();
 }
 
@@ -365,9 +391,17 @@ function ensureOverlayListeners(): void {
     passive: true,
     capture: true,
   });
-  globalThis.addEventListener("resize", handleResizeChange, { passive: true });
+  globalThis.addEventListener(
+    "resize",
+    () => {
+      handleResizeChange();
+    },
+    { passive: true },
+  );
   document.addEventListener("fullscreenchange", handleFullscreenChange);
-  resizeObserver = new ResizeObserver(handleResizeChange);
+  resizeObserver = new ResizeObserver((entries) => {
+    handleResizeChange(entries);
+  });
 }
 
 function clearRegionOverlays(element: MediaElement): void {
@@ -508,29 +542,30 @@ export function markElementChecked(element: MediaElement): void {
   element.dataset["ggChecked"] = "1";
 }
 
-// Inject or update the page and Shadow DOM stylesheets without mutating inline styles
+// Inject or update the page and Shadow DOM stylesheets before removing preload CSS (zero gap)
 export function syncBlurStyles(
   settings: GazeGuardSettings,
   activeForSite = true,
 ): void {
   activeHoverDelayMs = settings.hoverDelayMs;
   activeRevealOnHover = settings.revealOnHover;
-  removePreloadBlurCss();
 
   const root = document.documentElement;
-  if (!(root instanceof HTMLElement)) return;
-  root.classList.toggle(CLASS_HOVER_ENABLED, settings.revealOnHover);
+  if (root instanceof HTMLElement) {
+    root.classList.toggle(CLASS_HOVER_ENABLED, settings.revealOnHover);
 
-  latestCssText = buildBlurCss(settings, activeForSite);
-  syncStyleElement(document.querySelector("head") ?? root, latestCssText);
+    latestCssText = buildBlurCss(settings, activeForSite);
+    syncStyleElement(document.querySelector("head") ?? root, latestCssText);
 
-  for (const shadow of trackedShadowRoots) {
-    if (!shadow.host.isConnected) {
-      trackedShadowRoots.delete(shadow);
-      continue;
+    for (const shadow of trackedShadowRoots) {
+      if (!shadow.host.isConnected) {
+        trackedShadowRoots.delete(shadow);
+        continue;
+      }
+      syncStyleElement(shadow, latestCssText);
     }
-    syncStyleElement(shadow, latestCssText);
   }
+  removePreloadBlurCss();
 }
 
 export function markPendingBlur(
@@ -673,6 +708,7 @@ export function toggleManualReveal(element: MediaElement): boolean {
   return true;
 }
 
+// Count currently connected, blurred, and non-revealed elements for tab badges and popup
 export function countActiveBlurredElements(): number {
   let count = 0;
   for (const element of trackedElements) {
@@ -696,6 +732,35 @@ function isMediaTypeEnabled(
   return settings.blurImages && settings.blurBackgrounds;
 }
 
+function reevaluateElement(
+  element: MediaElement,
+  settings: GazeGuardSettings,
+  activeForSite: boolean,
+): boolean {
+  if (!element.isConnected) {
+    trackedElements.delete(element);
+    clearRegionOverlays(element);
+    return false;
+  }
+  if (!settings.revealOnHover && element.dataset["ggHoverRevealed"]) {
+    delete element.dataset["ggHoverRevealed"];
+  }
+  if (!activeForSite || !isMediaTypeEnabled(element, settings)) {
+    clearBlur(element);
+    return false;
+  }
+
+  // Keep existing blur or pending state when cached stages are insufficient (zero flash on rescan)
+  const entry = trackedPredictions.get(element);
+  if (!entry) return false;
+  if (!isCachedPredictionSufficient(entry, settings)) {
+    if (!isBlurredNode(element)) markPendingBlur(element, settings);
+    return true;
+  }
+  applyDecision(element, evaluatePrediction(entry.raw, settings));
+  return false;
+}
+
 // Re-evaluate tracked elements in memory and report whether any need a deeper ML rescan
 export function reevaluateTrackedElements(
   settings: GazeGuardSettings,
@@ -703,28 +768,9 @@ export function reevaluateTrackedElements(
 ): boolean {
   syncBlurStyles(settings, activeForSite);
   let needsRescan = false;
-
   for (const element of trackedElements) {
-    if (!element.isConnected) {
-      trackedElements.delete(element);
-      clearRegionOverlays(element);
-      continue;
-    }
-    if (!settings.revealOnHover && element.dataset["ggHoverRevealed"]) {
-      delete element.dataset["ggHoverRevealed"];
-    }
-    if (!activeForSite || !isMediaTypeEnabled(element, settings)) {
-      clearBlur(element);
-      continue;
-    }
-
-    // Re-run policy evaluation in memory and flag elements whose cached stages are now insufficient
-    const entry = trackedPredictions.get(element);
-    if (entry) {
-      if (!isCachedPredictionSufficient(entry, settings)) {
-        needsRescan = true;
-      }
-      applyDecision(element, evaluatePrediction(entry.raw, settings));
+    if (reevaluateElement(element, settings, activeForSite)) {
+      needsRescan = true;
     }
   }
   return needsRescan;

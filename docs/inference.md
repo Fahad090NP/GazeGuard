@@ -6,18 +6,18 @@ Central rationale for GazeGuard's local ONNX pipeline, thresholds, and MV3 runti
 
 All five models are bundled under `public/models/` and run locally in the offscreen document through a single `onnxruntime-web` WebGPU/WASM runtime:
 
-- `yolov10n.onnx`: NMS-free full-body person detection at `640x640`, decoded from `[1, 300, 6]`.
-- `det_500m.onnx`: SCRFD-500M face detection with 5-point landmarks at dynamic resolutions (`384`, `480`, `640`).
-- `genderage.onnx`: InsightFace gender and age logits on `96x96` face crops, batched across atlas cells with WebGPU bucket padding.
-- `gender_head.onnx`: MobileNetV4 FairFace FP32 head and upper-body gender classifier (`0=female, 1=male`) on `224x224` crops with dynamic batching.
-- `nsfw_mobilenetv4.onnx`: 5-class NSFW classifier on `224x224` crops; ImageNet normalization is embedded in the graph, so inputs stay in `[0, 1]`.
+- `yolov10n.onnx`: NMS-free full-body person detection at `640x640`, decoded from `[1, 300, 6]` with Ultralytics `#727272` letterbox padding.
+- `det_500m.onnx`: SCRFD-500M face detection with 5-point landmarks at dynamic resolutions (`480`, `640`), retaining edge-cropped faces.
+- `genderage.onnx`: InsightFace gender and age logits on `96x96` neutral-padded face crops, batched across atlas cells with `[1, 2, 4, 8, 16, 32]` WebGPU bucket padding.
+- `gender_head.onnx`: MobileNetV4 FairFace FP32 head and upper-body gender classifier (`0=female, 1=male`) on `224x224` crops with dynamic batching and symmetric margins.
+- `nsfw_mobilenetv4.onnx`: 5-class NSFW classifier on `224x224` neutral-padded crops; ImageNet normalization is embedded in the graph, so inputs stay in `[0, 1]`.
 
 ## Spatial Atlas, Caching, and Scheduling
 
-- **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `640x640` canvas
-  with `8px` gutters (and `1x2` vertical stacking for two landscape photos), reading RGBA once and reusing it zero-copy for `SCRFD-500M` and `YOLOv10n`.
-- **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`)
-  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, neutral alpha-cleared canvas, persisted under `dhash:*`), and L2 IndexedDB (`10k` cap, 10-day TTL, 500ms/`pagehide` flush).
+- **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`, `lib/batchFlights.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `640x640` canvas
+  with `8px` gutters (bypassing the atlas when only 1 uncached bitmap remains), reading RGBA once and reusing it zero-copy for `SCRFD-500M` and `YOLOv10n`.
+- **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`) merged by superset
+  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, Hamming <= 3 within aspect bucket ±1, persisted under `dhash:*`), and L2 IndexedDB (`10k` cap, 10-day TTL).
 - **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read that runs before ONNX model warmup,
   avoiding duplicate inference on page reloads and hydration passes.
 - **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
@@ -29,11 +29,11 @@ All five models are bundled under `public/models/` and run locally in the offscr
 
 Center cropping alone misses explicit content near the edges of wide or tall media. `computeNsfwCropWindows` instead guarantees 100% long-axis coverage with a bounded inference budget:
 
-- Near-square media (aspect <= 1.35) uses one centered square crop.
+- Near-square media (aspect <= 1.25) uses one centered square crop.
 - Wider or taller media uses `count = min(16, ceil(aspect))` windows with `along = max(short, long / count)`.
 - For aspect <= 16, crops stay square and overlap; beyond 16:1, crops compress along the long axis so no region is skipped.
-- The worst `porn * 1.4 + hentai * 1.4 + sexy` score wins, with an early exit when explicit probability reaches `0.45`.
-- The shared canvas is cleared before every crop so transparent PNG/WebP pixels never blend with the previous crop.
+- The worst `porn * 1.4 + hentai * 1.4 + sexy` score wins, with an early exit once active `evaluateNsfw` policy or explicit probability >= `0.45` triggers.
+- The shared canvas is filled with neutral gray `#808080` before every crop so transparent PNG/WebP pixels never turn black or blend with the previous crop.
 
 ## Face Geometry
 
