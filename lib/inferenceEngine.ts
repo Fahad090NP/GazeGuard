@@ -94,6 +94,7 @@ export {
 } from "./personGeometry.ts";
 
 export const inFlightRequests = new Map<string, Promise<CachedPrediction>>();
+const SCRFD_VIDEO_CPU_SIZE = 320;
 const CPU_VIDEO_YOLO_INTERVAL = 5;
 const MAX_VIDEO_YOLO_COUNTERS = 64;
 
@@ -387,11 +388,29 @@ function shouldSkipDrawingYolo(
   return faceCount === 0 && nsfw.drawing >= 0.72 && strictness < 0.75;
 }
 
+function shouldSkipRegionYoloOnCpu(input: {
+  isVideo: boolean;
+  bitmapMaxDim: number;
+  summaries: readonly DetectedFaceSummary[];
+  settings: GazeGuardSettings;
+}): boolean {
+  const hasConfirmedFace = evaluateFaces(
+    input.summaries,
+    input.settings,
+  ).matched;
+  if (!hasConfirmedFace) return false;
+  const hasLargeFace = input.summaries.some(
+    (face) => face.boxAreaRatio >= 0.25,
+  );
+  return input.isVideo || hasLargeFace || input.bitmapMaxDim <= 180;
+}
+
 async function shouldRunYoloStage(input: {
   isVideo: boolean;
   videoId?: string;
+  bitmapMaxDim: number;
   nsfw: NsfwScores;
-  faceCount: number;
+  summaries: readonly DetectedFaceSummary[];
   settings: GazeGuardSettings;
 }): Promise<boolean> {
   // NSFW already blurs the whole element in both full and region modes
@@ -401,18 +420,21 @@ async function shouldRunYoloStage(input: {
   ) {
     return false;
   }
-  if (input.settings.blurMode === "region") return true;
+  const useWebGpu = await hasWebGpu();
+  if (input.settings.blurMode === "region") {
+    return useWebGpu || !shouldSkipRegionYoloOnCpu(input);
+  }
   if (
     input.settings.strictness < 0.45 ||
     shouldSkipDrawingYolo(
       input.nsfw,
-      input.faceCount,
+      input.summaries.length,
       input.settings.strictness,
     )
   ) {
     return false;
   }
-  if (!input.isVideo || (await hasWebGpu())) return true;
+  if (useWebGpu || !input.isVideo) return true;
 
   // On CPU-only laptops, pace heavy YOLO per video so multiple streams stay predictable
   const count = bumpVideoYoloCounter(input.videoId ?? "default");
@@ -442,10 +464,11 @@ async function runPersonInference(
   settings: GazeGuardSettings,
 ): Promise<CachedPrediction> {
   const isVideo = request.mediaKind === "video";
-  const scrfd = await detectFacesScrfd(
-    bitmap,
-    isVideo ? SCRFD_VIDEO_SIZE : SCRFD_SINGLE_SIZE,
-  );
+  let scrfdSize = SCRFD_SINGLE_SIZE;
+  if (isVideo) {
+    scrfdSize = (await hasWebGpu()) ? SCRFD_VIDEO_SIZE : SCRFD_VIDEO_CPU_SIZE;
+  }
+  const scrfd = await detectFacesScrfd(bitmap, scrfdSize);
   const { rawBoxes, summaries } = await classifyDetectedFaces(
     bitmap,
     scrfd.faces,
@@ -468,8 +491,9 @@ async function runPersonInference(
   const runYolo = await shouldRunYoloStage({
     isVideo,
     ...(request.videoId && { videoId: request.videoId }),
+    bitmapMaxDim: Math.max(bitmap.width, bitmap.height),
     nsfw,
-    faceCount: summaries.length,
+    summaries,
     settings,
   });
   if (runYolo) {

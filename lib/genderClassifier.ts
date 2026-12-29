@@ -149,12 +149,21 @@ export function createOrtSession(
   return task;
 }
 
-// Serialize all ORT session.run calls so WebGPU command encoders never collide
+function yieldToExtensionUi(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
+// Serialize all ORT session.run calls and yield on CPU WASM so the popup opens immediately
 export function runOrtSession(
   session: ort.InferenceSession,
   feeds: Record<string, ort.Tensor>,
 ): Promise<ort.InferenceSession.OnnxValueMapType> {
-  const task = ortRunQueue.then(() => session.run(feeds));
+  const task = ortRunQueue.then(async () => {
+    if (!(await hasWebGpu())) await yieldToExtensionUi();
+    return session.run(feeds);
+  });
   ortRunQueue = task.catch((error: unknown) => {
     console.warn("ort: session run failed", error);
     return false;

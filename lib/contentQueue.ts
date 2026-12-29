@@ -38,6 +38,7 @@ const MAX_CACHE_PROBE_KEYS = 64;
 // Bounded in-memory caches and generation-scoped per-element scan tracking across the document
 let scannedSignatures = new WeakMap<MediaElement, string>();
 const retriedFetchFallback = new WeakSet<MediaElement>();
+let errorRetries = new WeakMap<MediaElement, number>();
 const pagePredictionCache = new LruCache<string, CachedPrediction>(
   PAGE_RESPONSE_CACHE_LIMIT,
 );
@@ -98,6 +99,7 @@ export function getQueueGeneration(): number {
 export function bumpQueueGeneration(): void {
   settingsGeneration += 1;
   scannedSignatures = new WeakMap();
+  errorRetries = new WeakMap();
   pendingCacheProbe.length = 0;
   analysisQueue.length = 0;
   coalescedWaiters.clear();
@@ -242,6 +244,16 @@ function resolveEffectiveDecision(
   return result.decision;
 }
 
+function markRetryAndClear(element: MediaElement): void {
+  // Allow at most 1 retry per element on transient errors so scrolling never loops forever
+  const attempts = errorRetries.get(element) ?? 0;
+  if (attempts < 1) {
+    errorRetries.set(element, attempts + 1);
+    scannedSignatures.delete(element);
+  }
+  clearBlur(element);
+}
+
 function applyPredictionToTargets(
   targets: readonly QueuedAnalysis[],
   result: AnalyzeMediaResponse | undefined,
@@ -260,8 +272,7 @@ function applyPredictionToTargets(
       applyDecision(entry.element, result.decision);
       continue;
     }
-    scannedSignatures.delete(entry.element);
-    clearBlur(entry.element);
+    markRetryAndClear(entry.element);
   }
 }
 

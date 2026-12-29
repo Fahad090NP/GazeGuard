@@ -64,7 +64,9 @@ function pumpScheduler(): void {
     })
     .finally(() => {
       running = false;
-      pumpScheduler();
+
+      // Yield a macrotask between inferences so Chrome's shared popup thread stays responsive
+      setTimeout(pumpScheduler, 8);
     });
 }
 

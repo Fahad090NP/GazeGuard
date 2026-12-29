@@ -62,12 +62,12 @@ type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 
 // Sampling intervals, localized motion & scene-cut thresholds, and loop cache bounds
 const IDLE_CHECK_MS = 1000;
-const FRAME_DIFF_SKIP_MEAN = 4.5;
-const FRAME_DIFF_SKIP_BLOCK = 14;
+const FRAME_DIFF_SKIP_MEAN = 6.5;
+const FRAME_DIFF_SKIP_BLOCK = 20;
 const SCENE_CUT_MEAN = 32;
 const SCENE_CUT_BLOCK = 75;
-const FRAME_RECHECK_INTERVAL_MS = 1500;
-const TRACK_RECHECK_INTERVAL_MS = 1000;
+const FRAME_RECHECK_INTERVAL_MS = 2400;
+const TRACK_RECHECK_INTERVAL_MS = 1400;
 const SCROLL_SETTLE_MS = 140;
 const SECONDARY_VIDEO_MAX_FPS = 3;
 const MAX_LOOP_CACHE_ENTRIES = 64;
@@ -578,7 +578,7 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   const baseInterval = 1000 / targetFps;
   const adaptiveInterval =
     state.ewmaLatencyMs > 0
-      ? Math.min(1000, Math.max(baseInterval, state.ewmaLatencyMs * 1.35))
+      ? Math.min(2500, Math.max(baseInterval, state.ewmaLatencyMs * 1.5))
       : baseInterval;
   if (state.inFlightEpoch === state.epoch) {
     return { nextDelay: adaptiveInterval, shouldSample: false };

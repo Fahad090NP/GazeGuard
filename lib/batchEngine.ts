@@ -15,6 +15,7 @@ import { detectFacesScrfd } from "./faceDetector.ts";
 import {
   type BatchGenderItem,
   classifyFaceBatchGenderAge,
+  hasWebGpu,
 } from "./genderClassifier.ts";
 import {
   buildFaceHeadCrop,
@@ -230,15 +231,17 @@ function selectRoundRobinUpperChecks(
   return { selected, overflow };
 }
 
-// Classify all unclaimed people across the batch in one MobileNetV4 call and attach results
+// Classify unclaimed people via FairFace, or mark unknown directly when both genders blur
 async function classifyAndAttachUpperChecks(
   upperChecks: readonly UpperCheckItem[],
   predictions: CachedPrediction[],
+  settings: GazeGuardSettings,
 ): Promise<void> {
   if (upperChecks.length === 0) return;
-  const upperResults = await classifyHeadBatchGender(
-    upperChecks.map((item) => item.crop),
-  );
+  const bothGenders = settings.blurFemaleFaces && settings.blurMaleFaces;
+  const upperResults = bothGenders
+    ? []
+    : await classifyHeadBatchGender(upperChecks.map((item) => item.crop));
   for (const [pos, item] of upperChecks.entries()) {
     const upper = upperResults.at(pos);
     predictions.at(item.cellIndex)?.raw.faces.push({
@@ -330,7 +333,7 @@ async function applyAtlasYoloStage(input: {
     });
   }
   const { selected, overflow } = selectRoundRobinUpperChecks(unclaimedByCell);
-  await classifyAndAttachUpperChecks(selected, input.entries);
+  await classifyAndAttachUpperChecks(selected, input.entries, input.settings);
   appendOverflowUpperChecks(overflow, input.entries, input.settings);
 }
 
@@ -338,12 +341,19 @@ async function applyAtlasYoloStage(input: {
 function needsCellYolo(
   prediction: RawPrediction,
   settings: GazeGuardSettings,
+  useWebGpu: boolean,
+  bitmapMaxDim: number,
 ): boolean {
   const nsfwMatched =
     settings.blurNsfw &&
     evaluateNsfw(prediction.nsfw, settings.strictness).matched;
   if (nsfwMatched) return false;
-  if (settings.blurMode === "region") return true;
+  if (settings.blurMode === "region") {
+    if (useWebGpu) return true;
+    const matched = evaluateFaces(prediction.faces, settings).matched;
+    const largeFace = prediction.faces.some((f) => f.boxAreaRatio >= 0.25);
+    return !(matched && (largeFace || bitmapMaxDim <= 180));
+  }
   const isFlatDrawing =
     prediction.faces.length === 0 &&
     prediction.nsfw.drawing >= 0.72 &&
@@ -405,13 +415,22 @@ async function resolveBatchCells(input: {
     ? await classifyNsfwBatch(uncertainBitmaps)
     : uncertainBitmaps.map(() => ZERO_NSFW);
 
+  const useWebGpu = await hasWebGpu();
   const needYoloIndices: number[] = [];
   for (const [pos, cellIdx] of uncertainIndices.entries()) {
     const entry = entries.at(cellIdx);
-    if (!entry) continue;
+    const bitmap = input.bitmaps.at(cellIdx);
+    if (!entry || !bitmap) continue;
     entry.raw.nsfw = nsfwResults.at(pos) ?? ZERO_NSFW;
     if (input.settings.blurNsfw) entry.stagesRun |= STAGE_NSFW;
-    if (needsCellYolo(entry.raw, input.settings)) {
+    if (
+      needsCellYolo(
+        entry.raw,
+        input.settings,
+        useWebGpu,
+        Math.max(bitmap.width, bitmap.height),
+      )
+    ) {
       needYoloIndices.push(cellIdx);
     }
   }
@@ -488,7 +507,14 @@ async function runSingleBitmapFallback(
   const nsfwScore = nsfw.at(0) ?? ZERO_NSFW;
   if (settings.blurNsfw) stagesRun |= STAGE_NSFW;
   const raw: RawPrediction = { nsfw: nsfwScore, faces: summaries };
-  if (!needsCellYolo(raw, settings)) {
+  if (
+    !needsCellYolo(
+      raw,
+      settings,
+      await hasWebGpu(),
+      Math.max(bitmap.width, bitmap.height),
+    )
+  ) {
     return { raw, stagesRun };
   }
 
@@ -512,7 +538,7 @@ async function runSingleBitmapFallback(
         persons: unclaimed.slice(0, MAX_UPPER_PER_CELL),
       },
     ]);
-    await classifyAndAttachUpperChecks(selected, entries);
+    await classifyAndAttachUpperChecks(selected, entries, settings);
     appendRemainingUnclaimed({
       unclaimed,
       nsfw: raw.nsfw,
