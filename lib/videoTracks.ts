@@ -1,23 +1,33 @@
-// Pure zero-DOM IoU video region tracker with motion-adaptive padding and jump damping.
+// Velocity-predicted IoU video tracker, DRM/black-frame checks, and Shadow-aware scroll gating.
 
 import { boxIou } from "./math.ts";
 import type { NormalizedBox } from "./types.ts";
 
-const TRACK_MATCH_IOU = 0.25;
-const TRACK_STABLE_IOU = 0.55;
+const TRACK_MATCH_IOU = 0.2;
+const TRACK_STATIONARY_IOU = 0.85;
+const TRACK_SMOOTH_IOU = 0.5;
 const TRACK_MAX_MISSED = 2;
-const TRACK_EMA_ALPHA = 0.48;
-const TRACK_JUMP_ALPHA = 0.2;
+const TRACK_STATIONARY_ALPHA = 0.28;
+const TRACK_MOVING_ALPHA = 0.72;
+const TRACK_JUMP_ALPHA = 0.32;
+const VELOCITY_EMA = 0.5;
+const MAX_VELOCITY = 0.22;
 
 export interface VideoTrack {
   box: NormalizedBox;
   missed: number;
+  vx?: number;
+  vy?: number;
 }
 
-// Expand region slightly so fast-moving hair and shoulders stay covered between inference ticks
-export function padTrackBox(box: NormalizedBox): NormalizedBox {
-  const padX = box.width * 0.08;
-  const padY = box.height * 0.06;
+function clampVelocity(v: number): number {
+  return Math.max(-MAX_VELOCITY, Math.min(MAX_VELOCITY, v));
+}
+
+// Expand region with velocity lead so fast-moving hair and shoulders stay covered between ticks
+export function padTrackBox(box: NormalizedBox, vx = 0, vy = 0): NormalizedBox {
+  const padX = box.width * 0.08 + Math.min(0.08, Math.abs(vx) * 0.6);
+  const padY = box.height * 0.06 + Math.min(0.06, Math.abs(vy) * 0.6);
   const x = Math.max(0, box.x - padX);
   const y = Math.max(0, box.y - padY);
   return {
@@ -28,31 +38,42 @@ export function padTrackBox(box: NormalizedBox): NormalizedBox {
   };
 }
 
-function smoothBox(
-  prev: NormalizedBox,
-  next: NormalizedBox,
-  alpha = TRACK_EMA_ALPHA,
-): NormalizedBox {
-  const a = alpha;
-  const b = 1 - a;
+function predictBoxPosition(track: VideoTrack): NormalizedBox {
+  const vx = track.vx ?? 0;
+  const vy = track.vy ?? 0;
   return {
-    x: a * next.x + b * prev.x,
-    y: a * next.y + b * prev.y,
-    width: a * next.width + b * prev.width,
-    height: a * next.height + b * prev.height,
+    x: Math.max(0, Math.min(1 - track.box.width, track.box.x + vx)),
+    y: Math.max(0, Math.min(1 - track.box.height, track.box.y + vy)),
+    width: track.box.width,
+    height: track.box.height,
   };
 }
 
+function smoothBox(
+  prev: NormalizedBox,
+  next: NormalizedBox,
+  alpha: number,
+): NormalizedBox {
+  const b = 1 - alpha;
+  return {
+    x: alpha * next.x + b * prev.x,
+    y: alpha * next.y + b * prev.y,
+    width: alpha * next.width + b * prev.width,
+    height: alpha * next.height + b * prev.height,
+  };
+}
+
+// Find highest-IoU unmatched predicted track box above TRACK_MATCH_IOU
 function findBestTrackMatch(
-  prevTracks: readonly VideoTrack[],
+  predictedBoxes: readonly NormalizedBox[],
   matchedPrev: ReadonlySet<number>,
   target: NormalizedBox,
 ): number {
   let bestIdx = -1;
   let bestIou = TRACK_MATCH_IOU;
-  for (const [idx, track] of prevTracks.entries()) {
+  for (const [idx, predicted] of predictedBoxes.entries()) {
     if (matchedPrev.has(idx)) continue;
-    const score = boxIou(track.box, target);
+    const score = boxIou(predicted, target);
     if (score >= bestIou) {
       bestIou = score;
       bestIdx = idx;
@@ -61,40 +82,77 @@ function findBestTrackMatch(
   return bestIdx;
 }
 
-// Match incoming regions to active tracks via IoU and smooth coordinates to prevent flicker
+function resolveTrackAlpha(iou: number): number {
+  if (iou >= TRACK_STATIONARY_IOU) return TRACK_STATIONARY_ALPHA;
+  return iou >= TRACK_SMOOTH_IOU ? TRACK_MOVING_ALPHA : TRACK_JUMP_ALPHA;
+}
+
+function advanceMatchedTrack(
+  matched: VideoTrack,
+  predicted: NormalizedBox,
+  rawRegion: NormalizedBox,
+  padded: NormalizedBox,
+): VideoTrack {
+  const dx = padded.x - matched.box.x;
+  const dy = padded.y - matched.box.y;
+  const vx = clampVelocity(
+    (matched.vx ?? 0) * (1 - VELOCITY_EMA) + dx * VELOCITY_EMA,
+  );
+  const vy = clampVelocity(
+    (matched.vy ?? 0) * (1 - VELOCITY_EMA) + dy * VELOCITY_EMA,
+  );
+  const alpha = resolveTrackAlpha(boxIou(predicted, padded));
+  return {
+    box: smoothBox(matched.box, padTrackBox(rawRegion, vx, vy), alpha),
+    missed: 0,
+    vx,
+    vy,
+  };
+}
+
+function carryForwardUnmatched(
+  prevTracks: readonly VideoTrack[],
+  matchedPrev: ReadonlySet<number>,
+): VideoTrack[] {
+  const carried: VideoTrack[] = [];
+  for (const [idx, track] of prevTracks.entries()) {
+    if (matchedPrev.has(idx) || track.missed >= TRACK_MAX_MISSED) continue;
+    carried.push({
+      box: predictBoxPosition(track),
+      missed: track.missed + 1,
+      vx: (track.vx ?? 0) * 0.5,
+      vy: (track.vy ?? 0) * 0.5,
+    });
+  }
+  return carried;
+}
+
+// Match incoming regions to velocity-predicted tracks: damp stationary jitter, follow real motion
 export function updateVideoTracks(
   prevTracks: readonly VideoTrack[],
   regions: readonly NormalizedBox[],
 ): VideoTrack[] {
+  const predictedBoxes = prevTracks.map((track) => predictBoxPosition(track));
   const matchedPrev = new Set<number>();
   const nextTracks: VideoTrack[] = [];
 
   for (const rawRegion of regions) {
     const padded = padTrackBox(rawRegion);
-    const bestIdx = findBestTrackMatch(prevTracks, matchedPrev, padded);
+    const bestIdx = findBestTrackMatch(predictedBoxes, matchedPrev, padded);
     const matched = bestIdx >= 0 ? prevTracks.at(bestIdx) : undefined;
-    if (matched) {
+    const predicted = bestIdx >= 0 ? predictedBoxes.at(bestIdx) : undefined;
+    if (matched && predicted) {
       matchedPrev.add(bestIdx);
-
-      // Damp sudden detector jumps so a single noisy frame never shifts a box abruptly
-      const iou = boxIou(matched.box, padded);
-      const alpha =
-        iou >= TRACK_STABLE_IOU ? TRACK_EMA_ALPHA : TRACK_JUMP_ALPHA;
-      nextTracks.push({
-        box: smoothBox(matched.box, padded, alpha),
-        missed: 0,
-      });
+      nextTracks.push(
+        advanceMatchedTrack(matched, predicted, rawRegion, padded),
+      );
     } else {
-      nextTracks.push({ box: padded, missed: 0 });
+      nextTracks.push({ box: padded, missed: 0, vx: 0, vy: 0 });
     }
   }
 
-  // Retain unmatched tracks briefly so transient frame drops do not flicker
-  for (const [idx, track] of prevTracks.entries()) {
-    if (!matchedPrev.has(idx) && track.missed < TRACK_MAX_MISSED) {
-      nextTracks.push({ box: track.box, missed: track.missed + 1 });
-    }
-  }
+  // Carry unmatched tracks forward with decayed velocity during brief occlusions
+  nextTracks.push(...carryForwardUnmatched(prevTracks, matchedPrev));
   return nextTracks;
 }
 
@@ -230,15 +288,17 @@ export function createVideoCanvases():
   return ctx && sigCtx ? { canvas, ctx, sigCtx } : undefined;
 }
 
+// Scale drift tolerance with observed RTT so slow CPU/WASM frames never get silently dropped forever
 export function isVideoFrameStale(
   mediaDrift: number,
   playbackRate: number,
   rttMs: number,
   timeoutMs: number,
 ): boolean {
-  return (
-    mediaDrift > 0.5 * Math.max(1, playbackRate) || rttMs > timeoutMs + 500
-  );
+  if (rttMs > timeoutMs + 500) return true;
+  const maxDrift =
+    Math.max(0.5, (rttMs / 1000) * 1.6) * Math.max(1, playbackRate);
+  return mediaDrift > maxDrift;
 }
 
 export function isPausedWithPosterCovered(
@@ -251,4 +311,67 @@ export function isPausedWithPosterCovered(
     video.currentTime === 0 &&
     Boolean(video.poster)
   );
+}
+
+export interface PriorityCandidate {
+  video: HTMLVideoElement;
+  videoNumId: number;
+  visible: boolean;
+  cachedArea: number;
+}
+
+// Prioritize one unmuted or largest visible playing video using cached areas
+export function isPriorityOverVideo(
+  state: PriorityCandidate,
+  other: PriorityCandidate,
+): boolean {
+  if (
+    other === state ||
+    !other.visible ||
+    other.video.paused ||
+    other.video.ended
+  ) {
+    return false;
+  }
+  const isAudible = !state.video.muted && state.video.volume > 0;
+  const otherAudible = !other.video.muted && other.video.volume > 0;
+  if (isAudible !== otherAudible) return otherAudible;
+  const areaDiff = other.cachedArea - state.cachedArea;
+  const tolerance = Math.max(1, state.cachedArea) * 0.1;
+  if (areaDiff > tolerance) return true;
+  return Math.abs(areaDiff) <= tolerance && other.videoNumId < state.videoNumId;
+}
+
+export function resolveEffectiveFps(
+  state: PriorityCandidate,
+  activeStates: ReadonlySet<PriorityCandidate>,
+  maxFps: number,
+  secondaryMaxFps: number,
+): number {
+  for (const other of activeStates) {
+    if (isPriorityOverVideo(state, other)) {
+      return Math.min(maxFps, secondaryMaxFps);
+    }
+  }
+  return maxFps;
+}
+
+// Exit Picture-in-Picture when a blurred, non-revealed video enters PiP
+export function exitPiPIfBlurredVideo(
+  video: HTMLVideoElement,
+  isBlurred: boolean,
+  activeForVideo: boolean,
+): void {
+  if (
+    !isBlurred ||
+    !activeForVideo ||
+    video.classList.contains("gg-revealed") ||
+    document.pictureInPictureElement !== video ||
+    typeof document.exitPictureInPicture !== "function"
+  ) {
+    return;
+  }
+  document.exitPictureInPicture().catch((error: unknown) => {
+    console.warn("videoTracker: exitPictureInPicture failed", error);
+  });
 }

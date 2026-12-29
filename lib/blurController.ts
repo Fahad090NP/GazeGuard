@@ -18,6 +18,7 @@ import {
   OVERLAY_ROOT_ID,
   type OverlayStyleMeta,
   type PixelRect,
+  positionSingleOverlay,
   PRELOAD_STYLE_ID,
   STYLE_ID,
 } from "./blurStyles.ts";
@@ -244,45 +245,6 @@ interface OverlayMeasurement {
   clipRect: PixelRect;
   mirroredX: boolean;
   hidden: boolean;
-}
-
-function positionSingleOverlay(
-  overlay: HTMLDivElement,
-  box: NormalizedBox,
-  item: OverlayMeasurement,
-): void {
-  if (item.hidden) {
-    if (overlay.style.display !== "none") overlay.style.display = "none";
-    return;
-  }
-  const clipRight = item.clipRect.left + item.clipRect.width;
-  const clipBottom = item.clipRect.top + item.clipRect.height;
-  const mappedX = item.mirroredX ? 1 - box.x - box.width : box.x;
-  const rawW = box.width * item.contentRect.width;
-  const rawH = box.height * item.contentRect.height;
-  const widthTarget = Math.max(12, rawW);
-  const heightTarget = Math.max(12, rawH);
-  const rawLeft =
-    item.contentRect.left +
-    mappedX * item.contentRect.width -
-    (widthTarget - rawW) * 0.5;
-  const rawTop =
-    item.contentRect.top +
-    box.y * item.contentRect.height -
-    (heightTarget - rawH) * 0.5;
-
-  const left = Math.max(rawLeft, item.clipRect.left);
-  const top = Math.max(rawTop, item.clipRect.top);
-  const width = Math.min(rawLeft + widthTarget, clipRight) - left;
-  const height = Math.min(rawTop + heightTarget, clipBottom) - top;
-  if (width < 6 || height < 6) {
-    if (overlay.style.display !== "none") overlay.style.display = "none";
-    return;
-  }
-  if (overlay.style.display !== "block") overlay.style.display = "block";
-  overlay.style.transform = `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`;
-  overlay.style.width = `${width.toFixed(2)}px`;
-  overlay.style.height = `${height.toFixed(2)}px`;
 }
 
 // Position each overlay within the element's rendered, mirrored, and clipped bounds

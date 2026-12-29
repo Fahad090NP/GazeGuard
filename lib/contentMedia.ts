@@ -37,14 +37,53 @@ export function isGazeGuardOverlayNode(el: Element): boolean {
   );
 }
 
-// Hash oversized inline data: URLs and strip #fragments so cache keys stay unified across contexts
+// Ephemeral CDN auth/expiry/tracking tokens stripped only from cache keys (never fetch URLs)
+const EPHEMERAL_QUERY_PARAMS = new Set([
+  "ex",
+  "is",
+  "hm",
+  "oh",
+  "oe",
+  "ccb",
+  "edm",
+  "efg",
+  "rs",
+  "signature",
+  "key-pair-id",
+  "expires",
+  "googleaccessid",
+]);
+
+function isEphemeralQueryParam(rawName: string): boolean {
+  const name = rawName.toLowerCase();
+  if (EPHEMERAL_QUERY_PARAMS.has(name)) return true;
+  return (
+    name.startsWith("_nc_") ||
+    name.startsWith("x-amz-") ||
+    name.startsWith("x-goog-") ||
+    name.startsWith("utm_")
+  );
+}
+
+// Strip fragments and ephemeral signed-CDN auth params while keeping size/format params like stp
 export function getImageCacheKey(src: string): string {
   if (src.startsWith("data:image/")) return `data:${hashMediaData(src)}`;
-  if (src.startsWith("http:") || src.startsWith("https:")) {
-    const hashIdx = src.indexOf("#");
-    return hashIdx === -1 ? src : src.slice(0, hashIdx);
+  if (!src.startsWith("http:") && !src.startsWith("https:")) return src;
+  const hashIdx = src.indexOf("#");
+  const clean = hashIdx === -1 ? src : src.slice(0, hashIdx);
+  if (!clean.includes("?")) return clean;
+  try {
+    const url = new URL(clean);
+    const toRemove = [...url.searchParams.keys()].filter((name) =>
+      isEphemeralQueryParam(name),
+    );
+    if (toRemove.length === 0) return clean;
+    for (const name of toRemove) url.searchParams.delete(name);
+    url.searchParams.sort();
+    return url.toString();
+  } catch {
+    return clean;
   }
-  return src;
 }
 
 export function getElementSize(
@@ -222,6 +261,26 @@ export function readUnderlyingBackgroundImage(element: HTMLElement): string {
   return underlying;
 }
 
+// Batch CLASS_BG_COVER remove, style read, and restore across elements for a single style recalc
+export function readUnderlyingBackgroundImages(
+  elements: readonly HTMLElement[],
+): string[] {
+  const covered: HTMLElement[] = [];
+  for (const el of elements) {
+    if (el.isConnected && el.classList.contains(CLASS_BG_COVER)) {
+      el.classList.remove(CLASS_BG_COVER);
+      covered.push(el);
+    }
+  }
+  const results = elements.map((el) =>
+    el.isConnected ? getComputedStyle(el).backgroundImage : "",
+  );
+  for (const el of covered) {
+    el.classList.add(CLASS_BG_COVER);
+  }
+  return results;
+}
+
 const GAZEGUARD_CLASSES = new Set([
   "gg-blur",
   "gg-bg-cover",
@@ -397,24 +456,42 @@ export function getAncestorOriginList(): string[] {
   }
 }
 
+const MEDIA_ONLY_MUTATION_FILTER = [
+  "src",
+  "srcset",
+  "media",
+  "sizes",
+  "type",
+  "poster",
+  "href",
+  "xlink:href",
+];
+
+const FULL_MUTATION_FILTER = [...MEDIA_ONLY_MUTATION_FILTER, "style", "class"];
+
 export const CONTENT_MUTATION_OPTIONS: MutationObserverInit = {
   childList: true,
   subtree: true,
   attributes: true,
   attributeOldValue: true,
-  attributeFilter: [
-    "src",
-    "srcset",
-    "media",
-    "sizes",
-    "type",
-    "poster",
-    "style",
-    "class",
-    "href",
-    "xlink:href",
-  ],
+  attributeFilter: FULL_MUTATION_FILTER,
 };
+
+const MEDIA_ONLY_MUTATION_OPTIONS: MutationObserverInit = {
+  childList: true,
+  subtree: true,
+  attributes: true,
+  attributeOldValue: false,
+  attributeFilter: MEDIA_ONLY_MUTATION_FILTER,
+};
+
+export function getContentMutationOptions(
+  blurBackgrounds: boolean,
+): MutationObserverInit {
+  return blurBackgrounds
+    ? CONTENT_MUTATION_OPTIONS
+    : MEDIA_ONLY_MUTATION_OPTIONS;
+}
 
 // Keep empty-src lazy images unchecked while clearing skippable SVG and inline backgrounds
 export function isUnloadedZeroImage(

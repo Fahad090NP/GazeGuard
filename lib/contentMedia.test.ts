@@ -101,5 +101,22 @@ describe("getImageCacheKey", () => {
     expect(stripGazeGuardClasses("hero gg-bg-cover gg-blur-pending card")).toBe(
       "hero card",
     );
+
+    // Strip ephemeral signed-CDN auth params while keeping size/format params like stp & name
+    expect(
+      getImageCacheKey(
+        "https://cdn.discordapp.com/attachments/1/2/a.png?ex=abc&is=def&hm=ghi",
+      ),
+    ).toBe("https://cdn.discordapp.com/attachments/1/2/a.png");
+    expect(
+      getImageCacheKey(
+        "https://scontent.cdninstagram.com/v/p.jpg?stp=dst-jpg&oh=111&oe=222&_nc_cat=1",
+      ),
+    ).toBe("https://scontent.cdninstagram.com/v/p.jpg?stp=dst-jpg");
+    expect(
+      getImageCacheKey(
+        "https://pbs.twimg.com/media/xyz?format=jpg&name=large&utm_source=web",
+      ),
+    ).toBe("https://pbs.twimg.com/media/xyz?format=jpg&name=large");
   });
 });

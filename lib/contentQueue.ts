@@ -1,10 +1,20 @@
 // Viewport-prioritized content batch queue, bulk L1/L2 cache probe, direct IPC, and fallback retry.
 
-import { applyDecision, clearBlur } from "./blurController.ts";
+import {
+  applyDecision,
+  clearBlur,
+  markPendingBlur,
+  resetElementBlurState,
+} from "./blurController.ts";
 import { evaluatePrediction } from "./classifier.ts";
 import { MAX_BATCH_SIZE } from "./constants.ts";
-import { captureImageFallbackDataUrl } from "./contentMedia.ts";
-import type { MediaElement } from "./domScanner.ts";
+import {
+  captureImageFallbackDataUrl,
+  getImageCacheKey,
+  isResponsiveImageMutation,
+  resolveMutatedImageSrc,
+} from "./contentMedia.ts";
+import { isSkippableUrl, type MediaElement } from "./domScanner.ts";
 import { LruCache } from "./lruCache.ts";
 import {
   type CachedPrediction,
@@ -413,7 +423,10 @@ function settleProbeBatch(
       );
       continue;
     }
-    scheduleAnalysisQueue(current);
+    scheduleAnalysisQueue({
+      ...current,
+      request: { ...current.request, cacheProbed: true },
+    });
   }
 }
 
@@ -487,4 +500,36 @@ export function tryApplyCachedPrediction(
     cached.stagesRun,
   );
   return true;
+}
+
+// Clear stale signatures and arm pending blur when an image's src/srcset mutates
+export function invalidateMutatedImage(
+  target: HTMLImageElement,
+  attributeName: string | null,
+  settings: GazeGuardSettings,
+  active: boolean,
+): boolean {
+  if (isResponsiveImageMutation(target, attributeName)) {
+    scannedSignatures.delete(target);
+    if (active && settings.blurImages) {
+      resetElementBlurState(target);
+      markPendingBlur(target, settings);
+    }
+    return true;
+  }
+  const nextSrc = resolveMutatedImageSrc(target);
+  if (!nextSrc || isSkippableUrl(nextSrc)) return false;
+  const cacheKey = getImageCacheKey(nextSrc);
+  const nextSig = `image:${cacheKey}`;
+  if (scannedSignatures.get(target) === nextSig) return false;
+  scannedSignatures.delete(target);
+  if (
+    active &&
+    settings.blurImages &&
+    !tryApplyCachedPrediction(target, cacheKey, nextSig, settings)
+  ) {
+    resetElementBlurState(target);
+    markPendingBlur(target, settings);
+  }
+  return false;
 }

@@ -11,7 +11,7 @@ const YOLO_PERSON_THRESHOLD = 0.28;
 const YOLO_MAX_DETECTIONS = 300;
 const YOLO_MAX_PERSONS = 32;
 const YOLO_PERSON_CLASS_ID = 0;
-const YOLO_INV_255 = 1 / 255;
+const YOLO_LUT = Float32Array.from({ length: 256 }, (_, i) => i / 255);
 const yoloChwBuffer = new Float32Array(3 * YOLO_INPUT_SIZE * YOLO_INPUT_SIZE);
 
 export interface PersonDetection {
@@ -51,12 +51,16 @@ export function getPersonDetectorSession(): Promise<ort.InferenceSession> {
 
 function normalizeRgbaToYoloChw(rgba: Uint8ClampedArray): void {
   const pixelCount = YOLO_INPUT_SIZE * YOLO_INPUT_SIZE;
+  if (rgba.length < pixelCount * 4) return;
   const chw = yoloChwBuffer;
+  const gBase = pixelCount;
+  const bBase = pixelCount * 2;
   let offset = 0;
   for (let i = 0; i < pixelCount; i += 1) {
-    chw[i + 0] = (rgba[offset + 0] ?? 0) * YOLO_INV_255;
-    chw[pixelCount + i] = (rgba[offset + 1] ?? 0) * YOLO_INV_255;
-    chw[2 * pixelCount + i] = (rgba[offset + 2] ?? 0) * YOLO_INV_255;
+    // eslint-disable-next-line security/detect-object-injection -- bounded RGBA and 256-entry LUT indices
+    chw[i] = YOLO_LUT[rgba[offset + 0] ?? 0] ?? 0;
+    chw[gBase + i] = YOLO_LUT[rgba[offset + 1] ?? 0] ?? 0;
+    chw[bBase + i] = YOLO_LUT[rgba[offset + 2] ?? 0] ?? 0;
     offset += 4;
   }
 }

@@ -1,4 +1,4 @@
-// MobileNetV4 FP32 ONNX classifier for batched FairFace head and upper-body gender detection.
+// MobileNetV4 FP16 ONNX classifier for batched FairFace head and upper-body gender detection.
 
 import * as ort from "onnxruntime-web/webgpu";
 
@@ -14,6 +14,20 @@ const HEAD_INPUT_SIZE = 224;
 const HEAD_PLANE = HEAD_INPUT_SIZE * HEAD_INPUT_SIZE;
 const HEAD_MEAN = [0.485, 0.456, 0.406] as const;
 const HEAD_STD = [0.229, 0.224, 0.225] as const;
+
+// Precomputed per-channel ImageNet normalization lookup tables for 224x224 crops
+const HEAD_LUT_R = Float32Array.from(
+  { length: 256 },
+  (_, i) => (i / 255 - HEAD_MEAN[0]) / HEAD_STD[0],
+);
+const HEAD_LUT_G = Float32Array.from(
+  { length: 256 },
+  (_, i) => (i / 255 - HEAD_MEAN[1]) / HEAD_STD[1],
+);
+const HEAD_LUT_B = Float32Array.from(
+  { length: 256 },
+  (_, i) => (i / 255 - HEAD_MEAN[2]) / HEAD_STD[2],
+);
 const FACE_CROP_SCALE = 1.6;
 let headBatchBuffer = new Float32Array(3 * HEAD_PLANE);
 
@@ -93,59 +107,71 @@ export function buildUpperBodyCrop(
 ): HeadCropRect {
   const boxW = Math.max(1, personBox.width * source.width);
   const boxH = Math.max(1, personBox.height * source.height);
-  const isStanding = boxH / boxW >= 1.5;
-  const side = isStanding
-    ? Math.max(1, Math.min(boxW * 1.05, boxH * 0.36))
-    : Math.max(1, Math.min(boxW * 0.95, boxH * 0.58));
+  const aspect = boxH / boxW;
+  const side =
+    aspect >= 1.5
+      ? Math.max(1, Math.min(boxW * 1.15, boxH * 0.42))
+      : Math.max(1, Math.min(boxW * 0.9, boxH * 0.62));
   const cx = (personBox.x + personBox.width / 2) * source.width;
   const topY = personBox.y * source.height - boxH * 0.03;
-  const cy = topY + side * 0.5;
+  const cy = aspect < 0.8 ? topY + side * 0.42 : topY + side * 0.5;
   return { source, cx, cy, side, angle: 0 };
 }
 
-// Render a centered crop with neutral gray edge padding so border faces never shift off-center
+function copyRgbaToHeadChw(
+  data: Uint8ClampedArray,
+  target: Float32Array,
+  baseOffset: number,
+): void {
+  if (data.length < HEAD_PLANE * 4) return;
+  const gBase = baseOffset + HEAD_PLANE;
+  const bBase = gBase + HEAD_PLANE;
+  let offset = 0;
+  for (let i = 0; i < HEAD_PLANE; i += 1) {
+    target[baseOffset + i] = HEAD_LUT_R[data[offset + 0] ?? 0] ?? 0;
+    target[gBase + i] = HEAD_LUT_G[data[offset + 1] ?? 0] ?? 0;
+    target[bBase + i] = HEAD_LUT_B[data[offset + 2] ?? 0] ?? 0;
+    offset += 4;
+  }
+}
+
+// Render a bounded source sub-rect with neutral gray padding and LUT ImageNet normalization
 function renderCropToChw(
   ctx: CanvasRenderingContext2D,
   crop: HeadCropRect,
   target: Float32Array,
   baseOffset: number,
 ): void {
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
-
-  const scale = HEAD_INPUT_SIZE / Math.max(1, crop.side);
-  ctx.translate(HEAD_INPUT_SIZE / 2, HEAD_INPUT_SIZE / 2);
+  const half = crop.side * 0.5;
   if (Math.abs(crop.angle) > 0.08 && Math.abs(crop.angle) < 0.85) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const scale = HEAD_INPUT_SIZE / Math.max(1, crop.side);
+    ctx.translate(HEAD_INPUT_SIZE / 2, HEAD_INPUT_SIZE / 2);
     ctx.rotate(-crop.angle);
+    ctx.scale(scale, scale);
+    ctx.drawImage(crop.source, -crop.cx, -crop.cy);
+    ctx.restore();
+  } else {
+    ctx.drawImage(
+      crop.source,
+      crop.cx - half,
+      crop.cy - half,
+      crop.side,
+      crop.side,
+      0,
+      0,
+      HEAD_INPUT_SIZE,
+      HEAD_INPUT_SIZE,
+    );
   }
-  ctx.scale(scale, scale);
-  ctx.drawImage(crop.source, -crop.cx, -crop.cy);
-  ctx.restore();
-
   const { data } = ctx.getImageData(0, 0, HEAD_INPUT_SIZE, HEAD_INPUT_SIZE);
-  const [meanR, meanG, meanB] = HEAD_MEAN;
-  const [stdR, stdG, stdB] = HEAD_STD;
-  const inv255StdR = 1 / (255 * stdR);
-  const inv255StdG = 1 / (255 * stdG);
-  const inv255StdB = 1 / (255 * stdB);
-  const biasR = meanR / stdR;
-  const biasG = meanG / stdG;
-  const biasB = meanB / stdB;
-
-  let offset = 0;
-  for (let i = 0; i < HEAD_PLANE; i += 1) {
-    target[baseOffset + i] = (data[offset + 0] ?? 0) * inv255StdR - biasR;
-    target[baseOffset + HEAD_PLANE + i] =
-      (data[offset + 1] ?? 0) * inv255StdG - biasG;
-    target[baseOffset + HEAD_PLANE * 2 + i] =
-      (data[offset + 2] ?? 0) * inv255StdB - biasB;
-    offset += 4;
-  }
+  copyRgbaToHeadChw(data, target, baseOffset);
 }
 
-// Decode tinylens/gender-classifier-small logits where index 0 is female and index 1 is male
+// Decode FairFace logits (0=female, 1=male) with a narrow symmetric unknown band
 function decodeHeadLogits(
   logits: Float32Array,
   base: number,
@@ -161,7 +187,7 @@ function decodeHeadLogits(
   if (femaleProb >= 0.5) {
     return { gender: "female", genderScore: margin, femaleProb };
   }
-  if (femaleProb <= 0.44) {
+  if (femaleProb <= 0.46) {
     return { gender: "male", genderScore: margin, femaleProb };
   }
   return { gender: "unknown", genderScore: margin, femaleProb };

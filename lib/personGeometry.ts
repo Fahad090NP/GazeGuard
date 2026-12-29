@@ -17,10 +17,10 @@ import type {
 
 export const MAX_UPPER_BODY_CHECKS = 4;
 
-// Expand an unmatched face box downward and outward to cover torso and shoulders
+// Expand an unmatched face box upward (matching padFaceBox hair clearance) and downward over torso
 export function expandFaceToBodyBox(face: NormalizedBox): NormalizedBox {
   const x = clamp01(face.x - face.width * 0.85);
-  const y = clamp01(face.y - face.height * 0.35);
+  const y = clamp01(face.y - face.height * 0.55);
   const right = clamp01(face.x + face.width * 1.85);
   const bottom = clamp01(face.y + face.height * 6.5);
   return {
@@ -94,7 +94,10 @@ function matchPersonByVerticalLimit(
       fcy <= p.y + p.height * heightFraction;
     if (!contains) continue;
 
-    const areaScore = 1 / Math.max(0.01, p.width * p.height);
+    const centerDx =
+      Math.abs(fcx - (p.x + p.width / 2)) / Math.max(0.05, p.width);
+    const areaScore =
+      1 / (Math.max(0.01, p.width * p.height) * (1 + centerDx * 0.5));
     if (areaScore > bestScore) {
       bestScore = areaScore;
       bestIdx = idx;
@@ -171,12 +174,16 @@ export function appendRemainingUnclaimed(input: {
   }
 }
 
-// Fuse fast genderage probability with FairFace MobileNetV4 using true margin around 0.5
+// Fuse genderage with FairFace, trusting FairFace 85% on narrow-profile or small (<48px) faces
 export function fuseGenderProbabilities(
   gaProbFemale: number,
   headProbFemale: number,
+  uncertainCrop = false,
 ): { gender: "female" | "male"; genderScore: number; probFemale: number } {
-  const probFemale = clamp01(gaProbFemale * 0.35 + headProbFemale * 0.65);
+  const gaWeight = uncertainCrop ? 0.15 : 0.35;
+  const probFemale = clamp01(
+    gaProbFemale * gaWeight + headProbFemale * (1 - gaWeight),
+  );
   const gender: "female" | "male" = probFemale >= 0.5 ? "female" : "male";
   const genderScore = Math.min(0.99, Math.abs(probFemale - 0.5) * 2);
   return { gender, genderScore, probFemale };
@@ -211,14 +218,13 @@ export function shouldVerifyFaceWithHead(
   isProfile = false,
 ): boolean {
   if (settings.blurFemaleFaces && settings.blurMaleFaces) return false;
+  const uncertainCrop = isProfile || facePixelSize < 48;
   if (settings.blurFemaleFaces) {
-    return checkFemaleHeadGate(
-      probFemale,
-      settings.strictness,
-      isProfile || facePixelSize < 48,
-    );
+    return checkFemaleHeadGate(probFemale, settings.strictness, uncertainCrop);
   }
-  return settings.blurMaleFaces && probFemale > 0.25 && probFemale < 0.96;
+  if (!settings.blurMaleFaces) return false;
+  const upperMale = uncertainCrop ? 0.992 : 0.96;
+  return probFemale > 0.25 && probFemale < upperMale;
 }
 
 // Compute the face-stage bitmask produced by running SCRFD + GenderAge + selective Head verification

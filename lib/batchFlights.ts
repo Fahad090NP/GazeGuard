@@ -11,8 +11,10 @@ import {
   buildFlightKey,
   type CachedPrediction,
   computeBitmapDHash,
+  isCachedPredictionSufficient,
+  lookupPersistentBatch,
   lookupPersistentDHashDetailed,
-  lookupPersistentPrediction,
+  predictionCache,
   storePrediction,
 } from "./predictionStore.ts";
 import type {
@@ -21,6 +23,7 @@ import type {
   GazeGuardSettings,
 } from "./types.ts";
 
+// Shared types tracking deduplicated batch items and decoded bitmap slots
 export interface PendingUniqueItem {
   item: AnalyzeMediaRequest;
   flightKey: string;
@@ -62,7 +65,56 @@ function createFlightEntry(
   };
 }
 
-// Resolve L1/L2 cached hits, attach to in-flight deduplication, and coalesce duplicate batch keys
+function resolveProbedL1Hit(
+  key: string,
+  settings: GazeGuardSettings,
+): CachedPrediction | undefined {
+  const entry = predictionCache.get(key);
+  return entry && isCachedPredictionSufficient(entry, settings)
+    ? entry
+    : undefined;
+}
+
+function resolveBatchCachedHit(
+  item: AnalyzeMediaRequest,
+  idbHits: Record<string, CachedPrediction>,
+  settings: GazeGuardSettings,
+): CachedPrediction | undefined {
+  if (item.mediaKind === "video") return undefined;
+  if (item.cacheProbed) return resolveProbedL1Hit(item.key, settings);
+  return Object.hasOwn(idbHits, item.key)
+    ? Reflect.get(idbHits, item.key)
+    : undefined;
+}
+
+function attachOrCreateSlot(input: {
+  item: AnalyzeMediaRequest;
+  idx: number;
+  settings: GazeGuardSettings;
+  batchByKey: Map<string, PendingUniqueItem>;
+  awaiting: { idx: number; promise: Promise<CachedPrediction> }[];
+  uniqueToRun: PendingUniqueItem[];
+}): void {
+  const cacheable = input.item.mediaKind !== "video";
+  const flightKey = buildFlightKey(input.item.key, input.settings);
+  const existingFlight = cacheable
+    ? inFlightRequests.get(flightKey)
+    : undefined;
+  if (existingFlight) {
+    input.awaiting.push({ idx: input.idx, promise: existingFlight });
+    return;
+  }
+  const sameBatch = cacheable ? input.batchByKey.get(flightKey) : undefined;
+  if (sameBatch) {
+    sameBatch.slotIndices.push(input.idx);
+    return;
+  }
+  const entry = createFlightEntry(input.item, flightKey, input.idx, cacheable);
+  input.uniqueToRun.push(entry);
+  if (cacheable) input.batchByKey.set(flightKey, entry);
+}
+
+// Resolve L1/L2 cached hits in one shared IDB transaction, skipping L2 when already probed
 export async function partitionBatchItems(
   items: readonly AnalyzeMediaRequest[],
   settings: GazeGuardSettings,
@@ -71,18 +123,14 @@ export async function partitionBatchItems(
   const awaiting: { idx: number; promise: Promise<CachedPrediction> }[] = [];
   const uniqueToRun: PendingUniqueItem[] = [];
   const batchByKey = new Map<string, PendingUniqueItem>();
-
-  const persistedHits = await Promise.all(
-    items.map(async (item) =>
-      item.mediaKind === "video"
-        ? undefined
-        : lookupPersistentPrediction(item.key, settings),
-    ),
-  );
+  const toProbe = items
+    .filter((item) => item.mediaKind !== "video" && !item.cacheProbed)
+    .map((item) => item.key);
+  const idbHits =
+    toProbe.length > 0 ? await lookupPersistentBatch(toProbe, settings) : {};
 
   for (const [idx, item] of items.entries()) {
-    const cacheable = item.mediaKind !== "video";
-    const cached = persistedHits.at(idx);
+    const cached = resolveBatchCachedHit(item, idbHits, settings);
     if (cached) {
       results.splice(idx, 1, {
         ok: true,
@@ -94,25 +142,14 @@ export async function partitionBatchItems(
       });
       continue;
     }
-
-    const flightKey = buildFlightKey(item.key, settings);
-    const existingFlight = cacheable
-      ? inFlightRequests.get(flightKey)
-      : undefined;
-    if (existingFlight) {
-      awaiting.push({ idx, promise: existingFlight });
-      continue;
-    }
-
-    const sameBatch = cacheable ? batchByKey.get(flightKey) : undefined;
-    if (sameBatch) {
-      sameBatch.slotIndices.push(idx);
-      continue;
-    }
-
-    const entry = createFlightEntry(item, flightKey, idx, cacheable);
-    uniqueToRun.push(entry);
-    if (cacheable) batchByKey.set(flightKey, entry);
+    attachOrCreateSlot({
+      item,
+      idx,
+      settings,
+      batchByKey,
+      awaiting,
+      uniqueToRun,
+    });
   }
 
   return { awaiting, uniqueToRun };
@@ -170,6 +207,7 @@ export function commitSingleSlot(input: {
   }
 }
 
+// Reject pending flight and propagate bitmap decode errors to all shared slots
 function failDecodeSlot(
   pending: PendingUniqueItem,
   reason: unknown,

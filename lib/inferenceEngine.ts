@@ -63,6 +63,7 @@ import {
   type CachedPrediction,
   computeBitmapDHash,
   hydratePredictionStore,
+  isCachedPredictionSufficient,
   lookupPersistentDHashDetailed,
   lookupPersistentPrediction,
   predictionCache,
@@ -218,7 +219,7 @@ function buildFaceSummaries(input: {
     probFemale: number;
     age: number;
   }[];
-  headByIndex: ReadonlyMap<number, number>;
+  headByIndex: ReadonlyMap<number, { prob: number; uncertainCrop: boolean }>;
 }): DetectedFaceSummary[] {
   return input.scrfdFaces.map((face, idx): DetectedFaceSummary => {
     const normBox = input.rawBoxes.at(idx) ?? {
@@ -228,10 +229,14 @@ function buildFaceSummaries(input: {
       height: 0.1,
     };
     const ga = input.gaPredictions.at(idx);
-    const headProb = input.headByIndex.get(idx);
+    const headEntry = input.headByIndex.get(idx);
     const resolved =
-      ga && headProb !== undefined
-        ? fuseGenderProbabilities(ga.probFemale, headProb)
+      ga && headEntry !== undefined
+        ? fuseGenderProbabilities(
+            ga.probFemale,
+            headEntry.prob,
+            headEntry.uncertainCrop,
+          )
         : ga;
 
     return {
@@ -268,8 +273,11 @@ async function classifyDetectedFaces(
   });
 
   const gaPredictions = await classifyFaceBatchGenderAge(gaItems);
-  const headByIndex = new Map<number, number>();
-  const headIndices: number[] = [];
+  const headByIndex = new Map<
+    number,
+    { prob: number; uncertainCrop: boolean }
+  >();
+  const headTargets: { idx: number; uncertainCrop: boolean }[] = [];
   const headCrops: HeadCropRect[] = [];
 
   for (const [idx, ga] of gaPredictions.entries()) {
@@ -282,15 +290,20 @@ async function classifyDetectedFaces(
     if (!shouldVerifyFaceWithHead(ga.probFemale, settings, faceSize, profile)) {
       continue;
     }
-    headIndices.push(idx);
+    headTargets.push({ idx, uncertainCrop: profile || faceSize < 48 });
     headCrops.push(buildFaceHeadCrop(bitmap, pxBox, item.keypoints));
   }
 
   // Batch all borderline faces into one WebGPU/WASM MobileNetV4 FairFace call
   const headResults = await classifyHeadBatchGender(headCrops);
-  for (const [pos, faceIdx] of headIndices.entries()) {
+  for (const [pos, target] of headTargets.entries()) {
     const head = headResults.at(pos);
-    if (head) headByIndex.set(faceIdx, head.femaleProb);
+    if (head) {
+      headByIndex.set(target.idx, {
+        prob: head.femaleProb,
+        uncertainCrop: target.uncertainCrop,
+      });
+    }
   }
 
   return {
@@ -604,7 +617,13 @@ export async function analyzeMediaPayload(
   const cacheable = request.mediaKind !== "video";
 
   if (cacheable) {
-    const cached = await lookupPersistentPrediction(request.key, settings);
+    const l1 = predictionCache.get(request.key);
+    let cached: CachedPrediction | undefined;
+    if (l1 !== undefined && isCachedPredictionSufficient(l1, settings)) {
+      cached = l1;
+    } else if (!request.cacheProbed) {
+      cached = await lookupPersistentPrediction(request.key, settings);
+    }
     if (cached) {
       return {
         ok: true,

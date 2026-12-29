@@ -1,4 +1,4 @@
-// Spatial Atlas 640x640 guttered grid packing, prominence ranking, and coordinate mapping.
+// Spatial Atlas 640x640 adaptive guttered grid packing, proportional pairs, and coordinate mapping.
 
 import { SCRFD_ATLAS_SIZE } from "./constants.ts";
 import type { ScrfdFaceDetection } from "./faceDetector.ts";
@@ -51,30 +51,144 @@ function getAtlasSurface(): {
   return { canvas: atlasCanvas, ctx: atlasCtx };
 }
 
-function resolveGridShape(
-  sizes: readonly { width: number; height: number }[],
-): { cols: number; rows: number } {
-  if (sizes.length <= 1) return { cols: 1, rows: 1 };
-  if (sizes.length === 2) {
-    const avgAspect =
-      sizes.reduce(
-        (sum, s) => sum + Math.max(1, s.width) / Math.max(1, s.height),
-        0,
-      ) / 2;
-
-    // Stack two landscape images 1x2 (640x316 each) for 3.1x more pixels than 2x1
-    return avgAspect > 1.15 ? { cols: 1, rows: 2 } : { cols: 2, rows: 1 };
-  }
-  const cols = sizes.length <= 4 ? 2 : 3;
-  return { cols, rows: Math.ceil(sizes.length / cols) };
+function fitInBox(
+  width: number,
+  height: number,
+  boxW: number,
+  boxH: number,
+): { scale: number; dw: number; dh: number } {
+  const scale = Math.min(boxW / Math.max(1, width), boxH / Math.max(1, height));
+  return {
+    scale,
+    dw: Math.max(1, Math.round(width * scale)),
+    dh: Math.max(1, Math.round(height * scale)),
+  };
 }
 
-// Compute guttered grid cell placements inside an ATLAS_SIZE x ATLAS_SIZE canvas
+// Score candidate cols x rows layout by worst-case downscale ratio and total filled area
+function scoreGridLayout(
+  sizes: readonly { width: number; height: number }[],
+  cols: number,
+  rows: number,
+  atlasSize: number,
+): { minScale: number; totalArea: number } {
+  const gutter = cols > 1 || rows > 1 ? ATLAS_GUTTER_PX : 0;
+  const cellW = Math.floor((atlasSize - gutter * (cols - 1)) / cols);
+  const cellH = Math.floor((atlasSize - gutter * (rows - 1)) / rows);
+  let minScale = Number.POSITIVE_INFINITY;
+  let totalArea = 0;
+
+  for (const s of sizes) {
+    const fitted = fitInBox(s.width, s.height, cellW, cellH);
+    if (fitted.scale < minScale) minScale = fitted.scale;
+    totalArea += fitted.dw * fitted.dh;
+  }
+  return { minScale, totalArea };
+}
+
+function isBetterGridScore(
+  next: { minScale: number; totalArea: number },
+  best: { minScale: number; totalArea: number },
+): boolean {
+  if (next.minScale > best.minScale + 1e-4) return true;
+  return (
+    Math.abs(next.minScale - best.minScale) <= 1e-4 &&
+    next.totalArea > best.totalArea
+  );
+}
+
+function buildGridCandidates(
+  n: number,
+): readonly (readonly [number, number])[] {
+  if (n === 2) {
+    return [
+      [1, 2],
+      [2, 1],
+    ];
+  }
+  const half = Math.ceil(n / 2);
+  return [
+    [1, n],
+    [n, 1],
+    [2, half],
+    [half, 2],
+  ];
+}
+
+// Pick grid shape maximizing minimum cell scale (gains +37% on 3x 16:9 and +30% on 4x 21:9)
+function resolveGridShape(
+  sizes: readonly { width: number; height: number }[],
+  atlasSize: number,
+): { cols: number; rows: number } {
+  const n = sizes.length;
+  if (n <= 1) return { cols: 1, rows: 1 };
+  const [first, ...rest] = buildGridCandidates(n);
+  let bestCols = first?.[0] ?? 2;
+  let bestRows = first?.[1] ?? Math.ceil(n / 2);
+  let bestScore = scoreGridLayout(sizes, bestCols, bestRows, atlasSize);
+  for (const [cols, rows] of rest) {
+    const score = scoreGridLayout(sizes, cols, rows, atlasSize);
+    if (isBetterGridScore(score, bestScore)) {
+      bestCols = cols;
+      bestRows = rows;
+      bestScore = score;
+    }
+  }
+  return { cols: bestCols, rows: bestRows };
+}
+
+// Pack mixed landscape+portrait pairs proportionally for up to +58% worst-case area
+function computeMixedPairLayout(
+  sizes: readonly { width: number; height: number }[],
+  atlasSize: number,
+): AtlasCell[] | undefined {
+  const s0 = sizes.at(0);
+  const s1 = sizes.at(1);
+  if (!s0 || !s1) return undefined;
+  const a0 = Math.max(1, s0.width) / Math.max(1, s0.height);
+  const a1 = Math.max(1, s1.width) / Math.max(1, s1.height);
+  if ((a0 >= 1.25 && a1 <= 0.85) || (a1 >= 1.25 && a0 <= 0.85)) {
+    const availW = atlasSize - ATLAS_GUTTER_PX;
+    const w0 = Math.round(availW * (a0 / (a0 + a1)));
+    const clampedW0 = Math.min(availW - 180, Math.max(180, w0));
+    const clampedW1 = availW - clampedW0;
+    const f0 = fitInBox(s0.width, s0.height, clampedW0, atlasSize);
+    const f1 = fitInBox(s1.width, s1.height, clampedW1, atlasSize);
+    const mixedMin = Math.min(f0.scale, f1.scale);
+    const grid = resolveGridShape(sizes, atlasSize);
+    const gridScore = scoreGridLayout(sizes, grid.cols, grid.rows, atlasSize);
+    if (mixedMin > gridScore.minScale * 1.05) {
+      return [
+        {
+          index: 0,
+          dx: Math.floor((clampedW0 - f0.dw) / 2),
+          dy: Math.floor((atlasSize - f0.dh) / 2),
+          dw: f0.dw,
+          dh: f0.dh,
+        },
+        {
+          index: 1,
+          dx: clampedW0 + ATLAS_GUTTER_PX + Math.floor((clampedW1 - f1.dw) / 2),
+          dy: Math.floor((atlasSize - f1.dh) / 2),
+          dw: f1.dw,
+          dh: f1.dh,
+        },
+      ];
+    }
+  }
+  return undefined;
+}
+
+// Compute adaptive guttered cell placements inside an ATLAS_SIZE x ATLAS_SIZE canvas
 export function computeAtlasLayout(
   sizes: readonly { width: number; height: number }[],
   atlasSize = ATLAS_SIZE,
 ): AtlasCell[] {
-  const { cols, rows } = resolveGridShape(sizes);
+  if (sizes.length === 2) {
+    const mixed = computeMixedPairLayout(sizes, atlasSize);
+    if (mixed) return mixed;
+  }
+  const { cols, rows } = resolveGridShape(sizes, atlasSize);
   const gutter = cols > 1 || rows > 1 ? ATLAS_GUTTER_PX : 0;
   const cellW = Math.floor((atlasSize - gutter * (cols - 1)) / cols);
   const cellH = Math.floor((atlasSize - gutter * (rows - 1)) / rows);
@@ -83,12 +197,7 @@ export function computeAtlasLayout(
   for (const [index, size] of sizes.entries()) {
     const col = index % cols;
     const row = Math.floor(index / cols);
-    const scale = Math.min(
-      cellW / Math.max(1, size.width),
-      cellH / Math.max(1, size.height),
-    );
-    const dw = Math.max(1, Math.round(size.width * scale));
-    const dh = Math.max(1, Math.round(size.height * scale));
+    const { dw, dh } = fitInBox(size.width, size.height, cellW, cellH);
     const originX = col * (cellW + gutter);
     const originY = row * (cellH + gutter);
     const dx = originX + Math.floor((cellW - dw) / 2);
@@ -130,7 +239,7 @@ export function mapBoxToCell(
 
   let chosen: AtlasCell | undefined;
   let nearest: AtlasCell | undefined;
-  let nearestDist = ATLAS_GUTTER_PX * ATLAS_GUTTER_PX;
+  let nearestDist = ATLAS_GUTTER_PX * ATLAS_GUTTER_PX * 4;
   for (const cell of cells) {
     if (
       cx >= cell.dx &&
@@ -142,7 +251,7 @@ export function mapBoxToCell(
       break;
     }
 
-    // Rescue detections whose center falls inside a narrow cell gutter
+    // Rescue detections whose center falls inside gutters or slightly past cell borders
     const nearX = Math.min(Math.max(cx, cell.dx), cell.dx + cell.dw);
     const nearY = Math.min(Math.max(cy, cell.dy), cell.dy + cell.dh);
     const dist = (cx - nearX) ** 2 + (cy - nearY) ** 2;
@@ -175,7 +284,7 @@ function prominenceScore(confidence: number, box: NormalizedBox): number {
   return confidence * Math.sqrt(Math.max(0.0001, box.width * box.height));
 }
 
-// Group SCRFD faces by cell and keep top 6 foreground faces ranked by confidence * sqrt(area)
+// Group SCRFD faces by cell and keep top 12 foreground faces ranked by confidence * sqrt(area)
 export function groupScrfdFacesByCell(
   faces: readonly ScrfdFaceDetection[],
   cells: readonly AtlasCell[],
@@ -219,7 +328,6 @@ export function groupScrfdFacesByCell(
     }
   }
 
-  // Keep top 12 foreground faces per cell so back-row women in crowd shots remain checked
   for (const bucket of grouped) {
     if (bucket.length <= 12) continue;
     bucket.sort(

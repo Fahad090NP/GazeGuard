@@ -109,6 +109,7 @@ export interface AnalyzeMediaRequest {
   dataUrl?: string;
   priority?: RequestPriority;
   videoId?: string;
+  cacheProbed?: boolean;
 }
 
 export interface AnalyzeMediaResponse {

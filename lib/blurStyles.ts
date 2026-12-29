@@ -427,3 +427,82 @@ export function insetPixelRect(
     height: Math.max(0, rect.height - meta.insetTop - meta.insetBottom),
   };
 }
+
+interface OverlayStyleCache {
+  transform: string;
+  width: string;
+  height: string;
+}
+
+const lastOverlayStyles = new WeakMap<HTMLDivElement, OverlayStyleCache>();
+
+// Skip unchanged transform/size writes so stationary overlays avoid style invalidation
+function writeOverlayStyle(
+  overlay: HTMLDivElement,
+  transform: string,
+  width: string,
+  height: string,
+): void {
+  const prev = lastOverlayStyles.get(overlay);
+  if (
+    prev?.transform === transform &&
+    prev.width === width &&
+    prev.height === height
+  ) {
+    return;
+  }
+  overlay.style.transform = transform;
+  overlay.style.width = width;
+  overlay.style.height = height;
+  lastOverlayStyles.set(overlay, { transform, width, height });
+}
+
+export interface OverlayMeasurement {
+  contentRect: PixelRect;
+  clipRect: PixelRect;
+  mirroredX: boolean;
+  hidden: boolean;
+}
+
+// Compute clipped, mirrored overlay coordinates and commit changed CSS geometry only
+export function positionSingleOverlay(
+  overlay: HTMLDivElement,
+  box: NormalizedBox,
+  item: OverlayMeasurement,
+): void {
+  if (item.hidden) {
+    if (overlay.style.display !== "none") overlay.style.display = "none";
+    return;
+  }
+  const clipRight = item.clipRect.left + item.clipRect.width;
+  const clipBottom = item.clipRect.top + item.clipRect.height;
+  const mappedX = item.mirroredX ? 1 - box.x - box.width : box.x;
+  const rawW = box.width * item.contentRect.width;
+  const rawH = box.height * item.contentRect.height;
+  const widthTarget = Math.max(12, rawW);
+  const heightTarget = Math.max(12, rawH);
+  const rawLeft =
+    item.contentRect.left +
+    mappedX * item.contentRect.width -
+    (widthTarget - rawW) * 0.5;
+  const rawTop =
+    item.contentRect.top +
+    box.y * item.contentRect.height -
+    (heightTarget - rawH) * 0.5;
+
+  const left = Math.max(rawLeft, item.clipRect.left);
+  const top = Math.max(rawTop, item.clipRect.top);
+  const width = Math.min(rawLeft + widthTarget, clipRight) - left;
+  const height = Math.min(rawTop + heightTarget, clipBottom) - top;
+  if (width < 6 || height < 6) {
+    if (overlay.style.display !== "none") overlay.style.display = "none";
+    return;
+  }
+  if (overlay.style.display !== "block") overlay.style.display = "block";
+  writeOverlayStyle(
+    overlay,
+    `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`,
+    `${width.toFixed(2)}px`,
+    `${height.toFixed(2)}px`,
+  );
+}

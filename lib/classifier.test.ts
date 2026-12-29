@@ -64,6 +64,16 @@ describe("evaluateNsfw", () => {
 
     expect(result.matched).toBe(true);
   });
+
+  // Verify high drawing score yields to combined explicit + suggestive mass when neutral is low
+  it("allows combined NSFW mass to override the drawing veto", () => {
+    const result = evaluateNsfw(
+      { porn: 0.18, hentai: 0.08, sexy: 0.27, neutral: 0.05, drawing: 0.66 },
+      0.6,
+    );
+
+    expect(result.matched).toBe(true);
+  });
 });
 
 // Verify face area, confidence, and gender filters

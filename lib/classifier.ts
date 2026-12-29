@@ -21,26 +21,31 @@ export function evaluateNsfw(
   const sexyThreshold = Math.max(0.14, 0.56 - strictness * 0.4);
   const neutralRatio = Math.max(0.32, 0.92 - strictness * 0.55);
   const outweighsNeutral = scores.sexy > scores.neutral * neutralRatio;
+  const sexyTriggered = scores.sexy >= sexyThreshold && outweighsNeutral;
 
-  // Protect clean drawings/icons while allowing explicit hentai or suggestive art through
+  // Catch combined suggestive + explicit probability mass with a strictness-scaled neutral ceiling
+  const combinedNsfw = explicitScore + scores.sexy;
+  const combinedThreshold = Math.max(0.34, 0.78 - strictness * 0.45);
+  const neutralCeiling = Math.max(0.32, 0.65 - strictness * 0.3);
+  const combinedTriggered =
+    combinedNsfw >= combinedThreshold && scores.neutral < neutralCeiling;
+
+  // Protect clean drawings/icons while allowing explicit, suggestive, or combined NSFW art through
   if (
     scores.drawing >= 0.65 &&
     explicitScore < explicitThreshold &&
-    !(scores.sexy >= Math.max(0.28, sexyThreshold) && outweighsNeutral)
+    !sexyTriggered &&
+    !combinedTriggered
   ) {
     return { matched: false, confidence: 0 };
   }
   if (explicitScore >= explicitThreshold) {
     return { matched: true, confidence: Math.min(1, explicitScore) };
   }
-  if (scores.sexy >= sexyThreshold && outweighsNeutral) {
+  if (sexyTriggered) {
     return { matched: true, confidence: scores.sexy };
   }
-
-  // Catch combined suggestive + explicit probability mass when neutral confidence is low
-  const combinedNsfw = explicitScore + scores.sexy;
-  const combinedThreshold = Math.max(0.34, 0.78 - strictness * 0.45);
-  if (combinedNsfw >= combinedThreshold && scores.neutral < 0.45) {
+  if (combinedTriggered) {
     return { matched: true, confidence: Math.min(1, combinedNsfw) };
   }
 
@@ -50,24 +55,19 @@ export function evaluateNsfw(
 function isAmbiguousFemaleFallback(
   face: DetectedFaceSummary,
   settings: GazeGuardSettings,
+  faceThreshold: number,
 ): boolean {
-  const minConf = settings.strictness >= 0.75 ? 0.32 : 0.45;
   if (
     settings.strictness < 0.5 ||
     !settings.blurFemaleFaces ||
     settings.blurMaleFaces ||
-    face.confidence < minConf
+    face.confidence < faceThreshold
   ) {
     return false;
   }
 
-  // Blur near-50/50 borderline detections in modest mode and wider ambiguity at high strictness
-  let ambiguousLimit = 0.08;
-  if (settings.strictness >= 0.85) {
-    ambiguousLimit = 0.18;
-  } else if (settings.strictness >= 0.75) {
-    ambiguousLimit = 0.12;
-  }
+  // Continuously widen the near-50/50 ambiguity band from 0.06 at 0.50 to 0.16 at 1.00
+  const ambiguousLimit = 0.06 + (settings.strictness - 0.5) * 0.2;
   return face.gender === "unknown" || face.genderScore < ambiguousLimit;
 }
 
@@ -75,6 +75,7 @@ function isTargetGender(
   face: DetectedFaceSummary,
   settings: GazeGuardSettings,
   genderThreshold: number,
+  faceThreshold: number,
 ): boolean {
   // When both genders are enabled, every adult face or unclaimed person is a blur target
   if (settings.blurFemaleFaces && settings.blurMaleFaces) {
@@ -89,7 +90,9 @@ function isTargetGender(
     settings.blurMaleFaces &&
     face.genderScore >= genderThreshold;
   return (
-    matchedFemale || matchedMale || isAmbiguousFemaleFallback(face, settings)
+    matchedFemale ||
+    matchedMale ||
+    isAmbiguousFemaleFallback(face, settings, faceThreshold)
   );
 }
 
@@ -114,7 +117,7 @@ export function evaluateFaces(
     return { matched: false, confidence: 0, regions: [] };
   }
 
-  const minAreaRatio = Math.max(0.0003, 0.0018 - settings.strictness * 0.0018);
+  const minAreaRatio = Math.max(0.0003, 0.0018 - settings.strictness * 0.0015);
   const faceThreshold = Math.max(0.22, 0.52 - settings.strictness * 0.3);
 
   // Calibrated to 2 * |p - 0.5| from fused genderage + MobileNetV4 FairFace probabilities
@@ -130,7 +133,7 @@ export function evaluateFaces(
         minAreaRatio,
         settings.strictness,
       ) ||
-      !isTargetGender(face, settings, genderThreshold)
+      !isTargetGender(face, settings, genderThreshold, faceThreshold)
     ) {
       continue;
     }

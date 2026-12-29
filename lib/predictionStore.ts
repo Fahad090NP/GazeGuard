@@ -156,27 +156,40 @@ function popcount32(value: number): number {
   return Math.imul(x, 0x01_01_01_01) >>> 24;
 }
 
+interface ParsedDHash {
+  hi: number;
+  lo: number;
+  aspect: number;
+}
+
+const parsedDHashCache = new LruCache<string, ParsedDHash>(DHASH_CACHE_LIMIT);
+
+function parseDHash(hash: string): ParsedDHash | undefined {
+  const cached = parsedDHashCache.get(hash);
+  if (cached) return cached;
+  if (hash.length < 18) return undefined;
+  const aspect = Number.parseInt(hash.slice(17), 10);
+  if (!Number.isFinite(aspect)) return undefined;
+  const parsed: ParsedDHash = {
+    hi: Number.parseInt(hash.slice(0, 8), 16) >>> 0,
+    lo: Number.parseInt(hash.slice(8, 16), 16) >>> 0,
+    aspect,
+  };
+  parsedDHashCache.set(hash, parsed);
+  return parsed;
+}
+
+function parsedDHashDistance(a: ParsedDHash, b: ParsedDHash): number {
+  if (Math.abs(a.aspect - b.aspect) > 1) return Number.POSITIVE_INFINITY;
+  return popcount32((a.hi ^ b.hi) >>> 0) + popcount32((a.lo ^ b.lo) >>> 0);
+}
+
 // Compute Hamming distance between two 64-bit dHashes, returning Infinity when aspect buckets drift
 export function dHashHammingDistance(a: string, b: string): number {
-  if (a.length < 18 || b.length < 18) return Number.POSITIVE_INFINITY;
-  const aspectA = Number.parseInt(a.slice(17), 10);
-  const aspectB = Number.parseInt(b.slice(17), 10);
-  if (
-    !Number.isFinite(aspectA) ||
-    !Number.isFinite(aspectB) ||
-    Math.abs(aspectA - aspectB) > 1
-  ) {
-    return Number.POSITIVE_INFINITY;
-  }
-  const hiDiff =
-    (Number.parseInt(a.slice(0, 8), 16) ^
-      Number.parseInt(b.slice(0, 8), 16)) >>>
-    0;
-  const loDiff =
-    (Number.parseInt(a.slice(8, 16), 16) ^
-      Number.parseInt(b.slice(8, 16), 16)) >>>
-    0;
-  return popcount32(hiDiff) + popcount32(loDiff);
+  const pa = parseDHash(a);
+  const pb = parseDHash(b);
+  if (!pa || !pb) return Number.POSITIVE_INFINITY;
+  return parsedDHashDistance(pa, pb);
 }
 
 function getDHashContext(): CanvasRenderingContext2D | undefined {
@@ -472,6 +485,7 @@ export async function lookupPersistentPrediction(
   if (l1 !== undefined) {
     return isCachedPredictionSufficient(l1, settings) ? l1 : undefined;
   }
+  if (key.startsWith("canvas:") || key.startsWith("blob:")) return undefined;
 
   const db = await openPredictionDb();
   if (!db) return undefined;
@@ -494,10 +508,14 @@ function findNearProtectiveDHash(
   dHash: string,
   settings: GazeGuardSettings,
 ): CachedPrediction | undefined {
+  const target = parseDHash(dHash);
+  if (!target) return undefined;
   let bestEntry: CachedPrediction | undefined;
   let bestDist = DHASH_MAX_HAMMING + 1;
   for (const [storedHash, entry] of dHashCache.entries()) {
-    const dist = dHashHammingDistance(dHash, storedHash);
+    const parsed = parseDHash(storedHash);
+    if (!parsed) continue;
+    const dist = parsedDHashDistance(target, parsed);
     if (
       dist < bestDist &&
       isCachedPredictionSufficient(entry, settings) &&

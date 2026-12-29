@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 
 import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
+import { isVideoFrameStale } from "./videoTracks.ts";
 
 describe("updateVideoTracks", () => {
   it("matches overlapping boxes via IoU and preserves missed tracks briefly", () => {
@@ -56,6 +57,24 @@ describe("updateVideoTracks", () => {
     const jumpRatio = jumpDelta / 0.15;
     expect(smoothRatio).toBeGreaterThan(jumpRatio);
     expect(jumpDelta).toBeLessThan(0.05);
+  });
+
+  // Track velocity forward on brief occlusion and scale stale tolerance with slow CPU RTT
+  it("predicts velocity across missed frames and scales stale drift with RTT", () => {
+    const t1 = updateVideoTracks(
+      [],
+      [{ x: 0.1, y: 0.2, width: 0.2, height: 0.3 }],
+    );
+    const t2 = updateVideoTracks(t1, [
+      { x: 0.15, y: 0.2, width: 0.2, height: 0.3 },
+    ]);
+    const t3 = updateVideoTracks(t2, []);
+    expect((t3[0]?.vx ?? 0) > 0).toBe(true);
+    expect((t3[0]?.box.x ?? 0) > (t2[0]?.box.x ?? 0)).toBe(true);
+
+    expect(isVideoFrameStale(1.2, 1, 1200, 5000)).toBe(false);
+    expect(isVideoFrameStale(2.5, 1, 1200, 5000)).toBe(true);
+    expect(isVideoFrameStale(0.1, 1, 6000, 5000)).toBe(true);
   });
 });
 

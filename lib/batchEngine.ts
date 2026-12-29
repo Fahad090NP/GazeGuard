@@ -118,13 +118,16 @@ function toFaceSummary(entry: CellFaceEntry): DetectedFaceSummary {
   };
 }
 
-// Gather round-robin faces across cells, skipping overflow beyond MAX_BATCH_FACES
+// Collect borderline, small, or profile face crops for secondary FairFace verification
 function collectHeadTargets(
   bitmaps: readonly ImageBitmap[],
   groupedFaces: readonly CellFaceEntry[][],
   settings: GazeGuardSettings,
-): { headTargets: CellFaceEntry[]; headCrops: HeadCropRect[] } {
-  const headTargets: CellFaceEntry[] = [];
+): {
+  headTargets: { entry: CellFaceEntry; uncertainCrop: boolean }[];
+  headCrops: HeadCropRect[];
+} {
+  const headTargets: { entry: CellFaceEntry; uncertainCrop: boolean }[] = [];
   const headCrops: HeadCropRect[] = [];
   for (const [cellIdx, bucket] of groupedFaces.entries()) {
     const bitmap = bitmaps.at(cellIdx);
@@ -134,17 +137,13 @@ function collectHeadTargets(
       const pxBox = toBitmapBox(entry.cropBox, bitmap);
       const kps = scaleKeypoints(entry.normKeypoints, bitmap);
       const profile = isNarrowProfileFace(kps, pxBox[2]);
+      const faceSize = Math.max(pxBox[2], pxBox[3]);
       if (
-        !shouldVerifyFaceWithHead(
-          entry.probFemale,
-          settings,
-          Math.max(pxBox[2], pxBox[3]),
-          profile,
-        )
+        !shouldVerifyFaceWithHead(entry.probFemale, settings, faceSize, profile)
       ) {
         continue;
       }
-      headTargets.push(entry);
+      headTargets.push({ entry, uncertainCrop: profile || faceSize < 48 });
       headCrops.push(buildFaceHeadCrop(bitmap, pxBox, kps));
     }
   }
@@ -180,13 +179,17 @@ async function runBatchedGenderStage(
     settings,
   );
   const headResults = await classifyHeadBatchGender(headCrops);
-  for (const [pos, entry] of headTargets.entries()) {
+  for (const [pos, target] of headTargets.entries()) {
     const head = headResults.at(pos);
     if (!head) continue;
-    const fused = fuseGenderProbabilities(entry.probFemale, head.femaleProb);
-    entry.gender = fused.gender;
-    entry.genderScore = fused.genderScore;
-    entry.probFemale = fused.probFemale;
+    const fused = fuseGenderProbabilities(
+      target.entry.probFemale,
+      head.femaleProb,
+      target.uncertainCrop,
+    );
+    target.entry.gender = fused.gender;
+    target.entry.genderScore = fused.genderScore;
+    target.entry.probFemale = fused.probFemale;
   }
 }
 
@@ -519,7 +522,36 @@ async function runSingleBitmapFallback(
   return { raw, stagesRun };
 }
 
-// Run either the lightweight NSFW-only batch or the full 640x640 guttered Spatial Atlas pipeline
+// Split 4-image high-aspect batches into two 1x2 atlases for 3.16x more pixels per cell
+function shouldSplitHighAspectBatch(bitmaps: readonly ImageBitmap[]): boolean {
+  if (bitmaps.length !== 4) return false;
+  let wideCount = 0;
+  for (const bitmap of bitmaps) {
+    const aspect = Math.max(1, bitmap.width) / Math.max(1, bitmap.height);
+    if (aspect >= 1.6) wideCount += 1;
+  }
+  return wideCount >= 3;
+}
+
+async function runAtlasChunk(
+  bitmaps: readonly ImageBitmap[],
+  settings: GazeGuardSettings,
+): Promise<CachedPrediction[]> {
+  const { canvas: atlas, cells, rgba } = packAtlas(bitmaps);
+  const scrfdResult = await detectFacesScrfd(atlas, ATLAS_SIZE, rgba);
+  const groupedFaces = groupScrfdFacesByCell(scrfdResult.faces, cells);
+  await runBatchedGenderStage(bitmaps, groupedFaces, settings);
+  return resolveBatchCells({
+    bitmaps,
+    atlasCanvas: atlas,
+    atlasRgba: rgba,
+    cells,
+    groupedFaces,
+    settings,
+  });
+}
+
+// Run either the lightweight NSFW-only batch or adaptive Spatial Atlas pipeline
 async function runBatchInference(
   valid: readonly DecodedUniqueItem[],
   settings: GazeGuardSettings,
@@ -542,19 +574,12 @@ async function runBatchInference(
   if (bitmaps.length === 1 && firstBitmap) {
     return [await runSingleBitmapFallback(firstBitmap, settings)];
   }
-
-  const { canvas: atlas, cells, rgba } = packAtlas(bitmaps);
-  const scrfdResult = await detectFacesScrfd(atlas, ATLAS_SIZE, rgba);
-  const groupedFaces = groupScrfdFacesByCell(scrfdResult.faces, cells);
-  await runBatchedGenderStage(bitmaps, groupedFaces, settings);
-  return resolveBatchCells({
-    bitmaps,
-    atlasCanvas: atlas,
-    atlasRgba: rgba,
-    cells,
-    groupedFaces,
-    settings,
-  });
+  if (shouldSplitHighAspectBatch(bitmaps)) {
+    const firstHalf = await runAtlasChunk(bitmaps.slice(0, 2), settings);
+    const secondHalf = await runAtlasChunk(bitmaps.slice(2, 4), settings);
+    return [...firstHalf, ...secondHalf];
+  }
+  return runAtlasChunk(bitmaps, settings);
 }
 
 // Execute batch inference under timeout and priority scheduling while measuring pure inference time

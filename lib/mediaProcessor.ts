@@ -119,7 +119,7 @@ function getReusableOffscreen(
   let entry = reusableOffscreens.get(owner);
   if (!entry) {
     const offscreen = new OffscreenCanvas(width, height);
-    const offCtx = offscreen.getContext("2d");
+    const offCtx = offscreen.getContext("2d", { alpha: false });
     if (!offCtx) return undefined;
     entry = { canvas: offscreen, ctx: offCtx };
     reusableOffscreens.set(owner, entry);
@@ -130,42 +130,71 @@ function getReusableOffscreen(
   return entry;
 }
 
-// Reuse a per-video OffscreenCanvas and fast base64 encoding to eliminate per-frame GC churn
-export async function captureVideoFrameAsync(
+// Draw a video frame once onto the opaque reusable OffscreenCanvas without clearRect overhead
+export function drawVideoFrameToOffscreen(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
-  ctx: CanvasRenderingContext2D,
-): Promise<string | undefined> {
-  if (video.videoWidth <= 0 || video.videoHeight <= 0) return undefined;
-  if (typeof OffscreenCanvas === "undefined") {
-    return captureVideoFrameDataUrl(video, canvas, ctx);
+): OffscreenCanvas | undefined {
+  if (
+    video.videoWidth <= 0 ||
+    video.videoHeight <= 0 ||
+    typeof OffscreenCanvas === "undefined"
+  ) {
+    return undefined;
   }
   try {
     const dims = scaledDimensions(video.videoWidth, video.videoHeight);
     const surface = getReusableOffscreen(canvas, dims.width, dims.height);
-    if (!surface) return captureVideoFrameDataUrl(video, canvas, ctx);
-    surface.ctx.clearRect(0, 0, dims.width, dims.height);
+    if (!surface) return undefined;
     surface.ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    const blob = await surface.canvas.convertToBlob({
-      type: "image/jpeg",
-      quality: VIDEO_JPEG_QUALITY,
-    });
-    return await blobToJpegDataUrl(blob);
+    return surface.canvas;
   } catch {
     reusableOffscreens.delete(canvas);
     return undefined;
   }
 }
 
-// Compute a 16x16 luma fingerprint for cheap video frame-similarity skipping
-export function captureFrameSignature(
+// Encode an already-drawn OffscreenCanvas frame to JPEG data URL via fast base64
+export async function encodeOffscreenFrame(
+  offscreen: OffscreenCanvas,
+  owner: HTMLCanvasElement,
+): Promise<string | undefined> {
+  try {
+    const blob = await offscreen.convertToBlob({
+      type: "image/jpeg",
+      quality: VIDEO_JPEG_QUALITY,
+    });
+    return await blobToJpegDataUrl(blob);
+  } catch {
+    reusableOffscreens.delete(owner);
+    return undefined;
+  }
+}
+
+// Reuse a per-video OffscreenCanvas and fast base64 encoding to eliminate per-frame GC churn
+export async function captureVideoFrameAsync(
   video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+): Promise<string | undefined> {
+  const offscreen = drawVideoFrameToOffscreen(video, canvas);
+  if (!offscreen) return captureVideoFrameDataUrl(video, canvas, ctx);
+  return encodeOffscreenFrame(offscreen, canvas);
+}
+
+// Compute a 16x16 luma fingerprint from a video or already-drawn OffscreenCanvas
+export function captureFrameSignature(
+  source: HTMLVideoElement | OffscreenCanvas,
   sigCtx: CanvasRenderingContext2D,
   target: Uint8Array,
 ): boolean {
-  if (video.videoWidth <= 0 || video.videoHeight <= 0) return false;
+  const width =
+    source instanceof HTMLVideoElement ? source.videoWidth : source.width;
+  const height =
+    source instanceof HTMLVideoElement ? source.videoHeight : source.height;
+  if (width <= 0 || height <= 0) return false;
   try {
-    sigCtx.drawImage(video, 0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
+    sigCtx.drawImage(source, 0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     const { data } = sigCtx.getImageData(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     let offset = 0;
     for (let i = 0; i < FRAME_SIG_PIXELS; i += 1) {

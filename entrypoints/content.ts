@@ -10,7 +10,6 @@ import {
   markPendingBlur,
   reevaluateTrackedElements,
   registerShadowRoot,
-  resetElementBlurState,
   syncBlurStyles,
   syncOnDomRemoval,
   toggleManualReveal,
@@ -18,20 +17,19 @@ import {
 import { SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   captureBlobUrlAsync,
-  CONTENT_MUTATION_OPTIONS,
   extractStaticPayload,
   getAncestorOriginList,
+  getContentMutationOptions,
   getElementSize,
   getImageCacheKey,
   getQuickElementSignature,
   handleMissingStaticPayload,
   isGazeGuardOverlayNode,
-  isResponsiveImageMutation,
   isUnloadedZeroImage,
   readUnderlyingBackgroundImage,
+  readUnderlyingBackgroundImages,
   requiresVisibleRescan,
   resolveMediaMutationTarget,
-  resolveMutatedImageSrc,
   type StaticPayload,
   stripGazeGuardClasses,
 } from "@/lib/contentMedia.ts";
@@ -42,6 +40,7 @@ import {
   getQueueGeneration,
   getScannedSignature,
   hasScannedSignature,
+  invalidateMutatedImage,
   sendAnalyzeRequest,
   setContentQueueContext,
   setScannedSignature,
@@ -197,37 +196,6 @@ function analyzeStaticElement(
   queueWithBlobSupport({ element, payload, signature, probes });
 }
 
-function invalidateMutatedImage(
-  target: HTMLImageElement,
-  attributeName: string | null,
-  settings: GazeGuardSettings,
-  active: boolean,
-): boolean {
-  if (isResponsiveImageMutation(target, attributeName)) {
-    deleteScannedSignature(target);
-    if (active && settings.blurImages) {
-      resetElementBlurState(target);
-      markPendingBlur(target, settings);
-    }
-    return true;
-  }
-  const nextSrc = resolveMutatedImageSrc(target);
-  if (!nextSrc || isSkippableUrl(nextSrc)) return false;
-  const cacheKey = getImageCacheKey(nextSrc);
-  const nextSig = `image:${cacheKey}`;
-  if (getScannedSignature(target) === nextSig) return false;
-  deleteScannedSignature(target);
-  if (
-    active &&
-    settings.blurImages &&
-    !tryApplyCachedPrediction(target, cacheKey, nextSig, settings)
-  ) {
-    resetElementBlurState(target);
-    markPendingBlur(target, settings);
-  }
-  return false;
-}
-
 export default defineContentScript({
   matches: ["*://*/*"],
   matchAboutBlank: true,
@@ -282,7 +250,7 @@ export default defineContentScript({
     const visibleElements = new Set<MediaElement>();
     const inViewportElements = new WeakSet<MediaElement>();
     const observedElements = new WeakSet<MediaElement>();
-    const observedShadows = new WeakSet<ShadowRoot>();
+    const observedShadows = new Set<ShadowRoot>();
     const knownCustomElements = new Set<HTMLElement>();
     const pendingClassChecks = new Set<HTMLElement>();
     let classCheckRaf = 0;
@@ -410,13 +378,13 @@ export default defineContentScript({
       { rootMargin: "2500px" },
     );
 
-    // Register load and error listeners so broken images clear preload blur immediately
+    // Register load/error listeners; viewportObserver tracks direct media and confirmed backgrounds
     const observeElement = (element: MediaElement): void => {
       if (observedElements.has(element) || isGazeGuardOverlayNode(element)) {
         return;
       }
       observedElements.add(element);
-      viewportObserver.observe(element);
+      if (isDirectMediaElement(element)) viewportObserver.observe(element);
       intersectionObserver.observe(element);
       if (element instanceof HTMLImageElement) {
         element.addEventListener("load", () => {
@@ -451,14 +419,21 @@ export default defineContentScript({
         if (observedShadows.has(shadow)) continue;
         observedShadows.add(shadow);
         registerShadowRoot(shadow);
-        mutationObserver.observe(shadow, CONTENT_MUTATION_OPTIONS);
+        mutationObserver.observe(
+          shadow,
+          getContentMutationOptions(settings.blurBackgrounds),
+        );
       }
     };
 
     // Clear stale background blurs when the real underlying site background transitions to none
-    const checkBackgroundElement = (target: HTMLElement): void => {
+    const checkBackgroundElement = (
+      target: HTMLElement,
+      preReadBg?: string,
+    ): void => {
       if (!target.isConnected) return;
-      const bgUrl = extractBackgroundUrl(readUnderlyingBackgroundImage(target));
+      const bg = preReadBg ?? readUnderlyingBackgroundImage(target);
+      const bgUrl = extractBackgroundUrl(bg);
       if (!bgUrl || isSkippableUrl(bgUrl)) {
         if (
           hasScannedSignature(target) ||
@@ -470,12 +445,13 @@ export default defineContentScript({
         return;
       }
       if (!observedElements.has(target)) observeElement(target);
+      viewportObserver.observe(target);
       if (visibleElements.has(target) && isSiteActive()) {
         processElement(target, true);
       }
     };
 
-    // Run background-container CSS checks inside one animation frame per batch
+    // Run batched background-container CSS reads in one style recalc per frame
     const scheduleClassCheck = (target: HTMLElement): void => {
       pendingClassChecks.add(target);
       if (classCheckRaf !== 0) return;
@@ -483,8 +459,9 @@ export default defineContentScript({
         classCheckRaf = 0;
         const batch = [...pendingClassChecks];
         pendingClassChecks.clear();
-        for (const el of batch) {
-          checkBackgroundElement(el);
+        const bgs = readUnderlyingBackgroundImages(batch);
+        for (const [idx, el] of batch.entries()) {
+          checkBackgroundElement(el, bgs.at(idx));
         }
       });
     };
@@ -650,12 +627,22 @@ export default defineContentScript({
       setInterval(reportBadgeCount, 2000);
     }
 
+    // Reconfigure mutation observer options when background blurring toggles
+    const syncMutationOptions = (blurBackgrounds: boolean): void => {
+      const opts = getContentMutationOptions(blurBackgrounds);
+      mutationObserver.observe(document.documentElement, opts);
+      for (const shadow of observedShadows) {
+        if (shadow.host.isConnected) {
+          mutationObserver.observe(shadow, opts);
+        } else {
+          observedShadows.delete(shadow);
+        }
+      }
+    };
+
     // Start observing immediately at document_start as HTML streams in
     observeNode(document.documentElement);
-    mutationObserver.observe(
-      document.documentElement,
-      CONTENT_MUTATION_OPTIONS,
-    );
+    syncMutationOptions(settings.blurBackgrounds);
     document.addEventListener("DOMContentLoaded", rescanCustomElementShadows, {
       once: true,
     });
@@ -743,6 +730,9 @@ export default defineContentScript({
       settings = next;
       setContentQueueContext(next, isSiteActive);
       siteWhitelisted = isWhitelistedSite(nextRaw.whitelist);
+      if (prev.blurBackgrounds !== next.blurBackgrounds) {
+        syncMutationOptions(next.blurBackgrounds);
+      }
       armSnoozeTimer(nextRaw);
       const nowActive = isSiteActive();
       const hasInsufficientStages = reevaluateTrackedElements(

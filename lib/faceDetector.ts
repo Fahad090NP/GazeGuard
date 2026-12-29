@@ -4,14 +4,18 @@ import * as ort from "onnxruntime-web/webgpu";
 
 import { SCRFD_SINGLE_SIZE } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
-import { boxIouCoords } from "./math.ts";
 
 // Match classifier strictness 1.0 floor (0.22) and high crowd cap for 2x2 atlases
 const SCRFD_SCORE_THRESHOLD = 0.22;
 const SCRFD_NMS_IOU_THRESHOLD = 0.4;
 const SCRFD_MAX_FACES = 64;
 const STRIDES = [8, 16, 32] as const;
-const SCRFD_INV_128 = 1 / 128;
+
+// Precomputed [0..255] -> [-1..1] LUT eliminates ~1.2M multiplies per 640x640 batch
+const SCRFD_LUT = Float32Array.from(
+  { length: 256 },
+  (_, i) => (i - 127.5) / 128,
+);
 
 export interface ScrfdFaceDetection {
   confidence: number;
@@ -25,7 +29,12 @@ interface RawScrfdCandidate {
   y1: number;
   x2: number;
   y2: number;
-  keypoints: readonly (readonly [number, number])[];
+  area: number;
+  stride: number;
+  cx: number;
+  cy: number;
+  kps: Float32Array;
+  kOff: number;
 }
 
 interface ScrfdSurface {
@@ -75,11 +84,15 @@ function normalizeRgbaToScrfdChw(
   chw: Float32Array,
   pixelCount: number,
 ): void {
+  if (rgba.length < pixelCount * 4) return;
+  const gBase = pixelCount;
+  const bBase = pixelCount * 2;
   let offset = 0;
   for (let i = 0; i < pixelCount; i += 1) {
-    chw[i + 0] = ((rgba[offset + 0] ?? 0) - 127.5) * SCRFD_INV_128;
-    chw[pixelCount + i] = ((rgba[offset + 1] ?? 0) - 127.5) * SCRFD_INV_128;
-    chw[2 * pixelCount + i] = ((rgba[offset + 2] ?? 0) - 127.5) * SCRFD_INV_128;
+    // eslint-disable-next-line security/detect-object-injection -- bounded RGBA and 256-entry LUT indices
+    chw[i] = SCRFD_LUT[rgba[offset + 0] ?? 0] ?? 0;
+    chw[gBase + i] = SCRFD_LUT[rgba[offset + 1] ?? 0] ?? 0;
+    chw[bBase + i] = SCRFD_LUT[rgba[offset + 2] ?? 0] ?? 0;
     offset += 4;
   }
 }
@@ -193,28 +206,12 @@ function decodeAnchor(
     y1,
     x2,
     y2,
-    keypoints: [
-      [
-        cx + sampleFloat(kps, kOff + 0) * stride,
-        cy + sampleFloat(kps, kOff + 1) * stride,
-      ],
-      [
-        cx + sampleFloat(kps, kOff + 2) * stride,
-        cy + sampleFloat(kps, kOff + 3) * stride,
-      ],
-      [
-        cx + sampleFloat(kps, kOff + 4) * stride,
-        cy + sampleFloat(kps, kOff + 5) * stride,
-      ],
-      [
-        cx + sampleFloat(kps, kOff + 6) * stride,
-        cy + sampleFloat(kps, kOff + 7) * stride,
-      ],
-      [
-        cx + sampleFloat(kps, kOff + 8) * stride,
-        cy + sampleFloat(kps, kOff + 9) * stride,
-      ],
-    ],
+    area: (x2 - x1) * (y2 - y1),
+    stride,
+    cx,
+    cy,
+    kps,
+    kOff,
   });
 }
 
@@ -239,19 +236,60 @@ function decodeStrideCandidates(
   }
 }
 
+// Compute scalar IoU directly inside NMS with zero throwaway tuple allocations
+function candidateIou(a: RawScrfdCandidate, b: RawScrfdCandidate): number {
+  const ix = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+  if (ix <= 0) return 0;
+  const iy = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+  if (iy <= 0) return 0;
+  const inter = ix * iy;
+  const union = a.area + b.area - inter;
+  return union > 0 ? inter / union : 0;
+}
+
+// Decode 5 facial landmarks only for surviving post-NMS candidates
+function decodeCandidateKeypoints(
+  c: RawScrfdCandidate,
+): readonly (readonly [number, number])[] {
+  const { cx, cy, stride, kps, kOff } = c;
+  return [
+    [
+      cx + sampleFloat(kps, kOff + 0) * stride,
+      cy + sampleFloat(kps, kOff + 1) * stride,
+    ],
+    [
+      cx + sampleFloat(kps, kOff + 2) * stride,
+      cy + sampleFloat(kps, kOff + 3) * stride,
+    ],
+    [
+      cx + sampleFloat(kps, kOff + 4) * stride,
+      cy + sampleFloat(kps, kOff + 5) * stride,
+    ],
+    [
+      cx + sampleFloat(kps, kOff + 6) * stride,
+      cy + sampleFloat(kps, kOff + 7) * stride,
+    ],
+    [
+      cx + sampleFloat(kps, kOff + 8) * stride,
+      cy + sampleFloat(kps, kOff + 9) * stride,
+    ],
+  ];
+}
+
+// Suppress overlapping lower-confidence candidates with scalar precomputed-area IoU
 function applyNms(candidates: RawScrfdCandidate[]): RawScrfdCandidate[] {
   if (candidates.length <= 1) return candidates;
   candidates.sort((a, b) => b.confidence - a.confidence);
   const kept: RawScrfdCandidate[] = [];
 
   for (const candidate of candidates) {
-    const overlaps = kept.some(
-      (prev) =>
-        boxIouCoords(
-          [prev.x1, prev.y1, prev.x2, prev.y2],
-          [candidate.x1, candidate.y1, candidate.x2, candidate.y2],
-        ) > SCRFD_NMS_IOU_THRESHOLD,
-    );
+    let overlaps = false;
+    for (const prev of kept) {
+      if (candidateIou(prev, candidate) > SCRFD_NMS_IOU_THRESHOLD) {
+        overlaps = true;
+        break;
+      }
+    }
     if (!overlaps) {
       kept.push(candidate);
       if (kept.length >= SCRFD_MAX_FACES) break;
@@ -320,6 +358,7 @@ export async function detectFacesScrfd(
       inputSize,
     );
 
+    // Decode 5-point keypoints only for kept NMS survivors to skip ~90% of pre-NMS allocations
     const faces = applyNms(candidates).map((c) => ({
       confidence: c.confidence,
       box: [
@@ -328,7 +367,7 @@ export async function detectFacesScrfd(
         Math.max(1, c.x2 - c.x1),
         Math.max(1, c.y2 - c.y1),
       ] as const,
-      keypoints: c.keypoints,
+      keypoints: decodeCandidateKeypoints(c),
     }));
 
     // Return detections in letterboxed canvas coordinates alongside layout metrics

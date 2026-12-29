@@ -172,48 +172,63 @@ interface FaceRenderInput {
   baseOffset: number;
 }
 
-// Render a 1.5x centered face crop (de-rotated when non-profile eyes are tilted) into NCHW floats
+// Render a 1.5x centered face crop (using fast 9-arg sub-rect when unrotated) into NCHW floats
 function renderFaceToChw(input: FaceRenderInput): void {
   const { ctx, source, box, keypoints, target, baseOffset } = input;
   const [bx, by, bw, bh] = box;
-  const side = Math.max(bw, bh) * CROP_SCALE;
+  const side = Math.max(1, Math.max(bw, bh) * CROP_SCALE);
   const cx = bx + bw / 2;
   const cy = by + bh * 0.5;
   const angle = computeSafeEyeRollAngle(keypoints, bw);
 
-  ctx.save();
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = "#808080";
   ctx.fillRect(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
-  const scale = GENDER_INPUT_SIZE / Math.max(1, side);
-  ctx.translate(GENDER_INPUT_SIZE / 2, GENDER_INPUT_SIZE / 2);
   if (Math.abs(angle) > 0.08 && Math.abs(angle) < 0.85) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const scale = GENDER_INPUT_SIZE / side;
+    ctx.translate(GENDER_INPUT_SIZE / 2, GENDER_INPUT_SIZE / 2);
     ctx.rotate(-angle);
+    ctx.scale(scale, scale);
+    ctx.drawImage(source, -cx, -cy);
+    ctx.restore();
+  } else {
+    const half = side * 0.5;
+    ctx.drawImage(
+      source,
+      cx - half,
+      cy - half,
+      side,
+      side,
+      0,
+      0,
+      GENDER_INPUT_SIZE,
+      GENDER_INPUT_SIZE,
+    );
   }
-  ctx.scale(scale, scale);
-  ctx.drawImage(source, -cx, -cy);
-  ctx.restore();
 
   // Convert RGBA HWC bytes to RGB NCHW float32 [0..255] expected by InsightFace genderage
   const { data } = ctx.getImageData(0, 0, GENDER_INPUT_SIZE, GENDER_INPUT_SIZE);
-  const plane = GENDER_PLANE;
+  if (data.length < GENDER_PLANE * 4) return;
+  const gBase = baseOffset + GENDER_PLANE;
+  const bBase = gBase + GENDER_PLANE;
   let offset = 0;
-  for (let i = 0; i < plane; i += 1) {
+  for (let i = 0; i < GENDER_PLANE; i += 1) {
     target[baseOffset + i] = data[offset + 0] ?? 0;
-    target[baseOffset + plane + i] = data[offset + 1] ?? 0;
-    target[baseOffset + 2 * plane + i] = data[offset + 2] ?? 0;
+    target[gBase + i] = data[offset + 1] ?? 0;
+    target[bBase + i] = data[offset + 2] ?? 0;
     offset += 4;
   }
 }
 
-// Softmax gender logits into female probability and scale age to years
-function decodeGenderAgeRaw(logits: Float32Array): {
-  probFemale: number;
-  age: number;
-} {
-  const femaleLogit = logits[0] ?? 0;
-  const maleLogit = logits[1] ?? 0;
-  const ageScaled = logits[2] ?? 0;
+// Softmax gender logits into female probability and scale age to years without subarray allocs
+function decodeGenderAgeAt(
+  logits: Float32Array,
+  base: number,
+): { probFemale: number; age: number } {
+  const femaleLogit = logits.at(base) ?? 0;
+  const maleLogit = logits.at(base + 1) ?? 0;
+  const ageScaled = logits.at(base + 2) ?? 0;
 
   const maxLogit = Math.max(femaleLogit, maleLogit);
   const expFemale = Math.exp(femaleLogit - maxLogit);
@@ -292,7 +307,7 @@ export async function classifyFaceBatchGenderAge(
     }
     const logits = outputTensor.data as Float32Array;
     return items.map((_, idx) => {
-      const raw = decodeGenderAgeRaw(logits.subarray(idx * 3, idx * 3 + 3));
+      const raw = decodeGenderAgeAt(logits, idx * 3);
       return toGenderPrediction(raw.probFemale, raw.age);
     });
   } finally {

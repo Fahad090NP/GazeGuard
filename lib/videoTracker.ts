@@ -12,6 +12,8 @@ import {
   captureFrameSignature,
   captureVideoFrameAsync,
   computeFrameDiffStats,
+  drawVideoFrameToOffscreen,
+  encodeOffscreenFrame,
   FRAME_SIGNATURE_LENGTH,
 } from "./mediaProcessor.ts";
 import {
@@ -29,10 +31,12 @@ import {
   createVideoCanvases,
   currentVideoSrc,
   evaluateBlackFrameStreak,
+  exitPiPIfBlurredVideo,
   isDrmProtectedVideo,
   isPausedWithPosterCovered,
   isScrollAffectingVideo,
   isVideoFrameStale,
+  resolveEffectiveFps,
   updateVideoTracks,
   type VideoTrack,
 } from "./videoTracks.ts";
@@ -127,19 +131,11 @@ function ensureVisibilityListener(): void {
 }
 
 function exitPiPIfBlurred(state: VideoState): void {
-  if (
-    !state.isBlurred ||
-    state.video.classList.contains("gg-revealed") ||
-    !state.options.isSiteActive() ||
-    !state.options.getSettings().blurVideos ||
-    document.pictureInPictureElement !== state.video ||
-    typeof document.exitPictureInPicture !== "function"
-  ) {
-    return;
-  }
-  document.exitPictureInPicture().catch((error: unknown) => {
-    console.warn("videoTracker: exitPictureInPicture failed", error);
-  });
+  exitPiPIfBlurredVideo(
+    state.video,
+    state.isBlurred,
+    state.options.isSiteActive() && state.options.getSettings().blurVideos,
+  );
 }
 
 function resolveNegativeThreshold(state: VideoState): number {
@@ -290,12 +286,12 @@ function isWithinSkipThresholds(
 }
 
 // Check localized block motion, detect hard scene cuts, and guard against Widevine black frames
-function canSkipUnchangedFrame(state: VideoState, now: number): boolean {
-  state.hasCurrSig = captureFrameSignature(
-    state.video,
-    state.sigCtx,
-    state.currSig,
-  );
+function canSkipUnchangedFrame(
+  state: VideoState,
+  now: number,
+  source: HTMLVideoElement | OffscreenCanvas = state.video,
+): boolean {
+  state.hasCurrSig = captureFrameSignature(source, state.sigCtx, state.currSig);
   if (!state.hasCurrSig) return false;
   if (handleBlackFrameCheck(state)) return true;
   if (!state.lastResponse || !state.hasPrevSig) return false;
@@ -462,6 +458,37 @@ function shouldBypassCapture(state: VideoState, frameSrc: string): boolean {
   return true;
 }
 
+function isForcedEncodeTick(state: VideoState, now: number): boolean {
+  if (!state.lastResponse || !state.hasPrevSig) return true;
+  const recheck =
+    state.tracks.length > 0
+      ? TRACK_RECHECK_INTERVAL_MS
+      : FRAME_RECHECK_INTERVAL_MS;
+  if (now - state.lastAnalyzedMs >= recheck) return true;
+  return (
+    state.isBlurred &&
+    state.negativeStreak > 0 &&
+    !state.lastResponse.decision.shouldBlur
+  );
+}
+
+// Draw video once onto OffscreenCanvas when encoding is expected to skip duplicate GPU decode
+async function captureSamplePayload(
+  state: VideoState,
+  now: number,
+): Promise<{ dataUrl?: string; skipped: boolean }> {
+  const offscreen = isForcedEncodeTick(state, now)
+    ? drawVideoFrameToOffscreen(state.video, state.canvas)
+    : undefined;
+  if (canSkipUnchangedFrame(state, now, offscreen ?? state.video)) {
+    return { skipped: true };
+  }
+  const dataUrl = offscreen
+    ? await encodeOffscreenFrame(offscreen, state.canvas)
+    : await captureVideoFrameAsync(state.video, state.canvas, state.ctx);
+  return dataUrl ? { dataUrl, skipped: false } : { skipped: false };
+}
+
 async function sampleVideoFrame(
   state: VideoState,
   analyze: AnalyzeFn,
@@ -469,12 +496,8 @@ async function sampleVideoFrame(
 ): Promise<void> {
   const frameSrc = currentVideoSrc(state.video);
   if (shouldBypassCapture(state, frameSrc)) return;
-
   const loopKey = buildLoopCacheKey(state.video, frameSrc);
-  if (
-    tryApplyLoopCacheHit(state, loopKey, now) ||
-    canSkipUnchangedFrame(state, now)
-  ) {
+  if (tryApplyLoopCacheHit(state, loopKey, now)) {
     state.lastSampleMs = now;
     return;
   }
@@ -486,12 +509,9 @@ async function sampleVideoFrame(
   state.cachedArea = state.video.clientWidth * state.video.clientHeight;
   const frameTime = state.video.currentTime;
   try {
-    const dataUrl = await captureVideoFrameAsync(
-      state.video,
-      state.canvas,
-      state.ctx,
-    );
-    if (!dataUrl) {
+    const captured = await captureSamplePayload(state, now);
+    if (captured.skipped) return;
+    if (!captured.dataUrl) {
       handleCaptureFailure(state, frameSrc, now);
       return;
     }
@@ -501,7 +521,7 @@ async function sampleVideoFrame(
       state,
       analyze,
       frameSrc,
-      dataUrl,
+      dataUrl: captured.dataUrl,
       now,
       frameTime,
       epoch,
@@ -510,35 +530,6 @@ async function sampleVideoFrame(
   } finally {
     if (state.inFlightEpoch === epoch) state.inFlightEpoch = undefined;
   }
-}
-
-// Compare video playback state, audibility, and cached area for FPS priority
-function isPriorityOverVideo(state: VideoState, other: VideoState): boolean {
-  if (
-    other === state ||
-    !other.visible ||
-    other.video.paused ||
-    other.video.ended
-  ) {
-    return false;
-  }
-  const isAudible = !state.video.muted && state.video.volume > 0;
-  const otherAudible = !other.video.muted && other.video.volume > 0;
-  if (isAudible !== otherAudible) return otherAudible;
-  const areaDiff = other.cachedArea - state.cachedArea;
-  const tolerance = Math.max(1, state.cachedArea) * 0.1;
-  if (areaDiff > tolerance) return true;
-  return Math.abs(areaDiff) <= tolerance && other.videoNumId < state.videoNumId;
-}
-
-// Prioritize one unmuted or largest visible playing video using cached areas (zero sync layout loop)
-function resolveEffectiveFps(state: VideoState, maxFps: number): number {
-  for (const other of activeVideoStates) {
-    if (isPriorityOverVideo(state, other)) {
-      return Math.min(maxFps, SECONDARY_VIDEO_MAX_FPS);
-    }
-  }
-  return maxFps;
 }
 
 interface TickPlan {
@@ -550,13 +541,17 @@ function isVideoInactive(
   state: VideoState,
   settings: GazeGuardSettings,
 ): boolean {
-  const video = state.video;
+  const { video } = state;
   if (state.taintedSrc && state.taintedSrc === currentVideoSrc(video)) {
     return true;
   }
-  if (!state.visible || video.ended || video.readyState < 2) return true;
-  if (isPausedWithPosterCovered(video, settings.blurImages)) return true;
-  return video.paused && state.initialSampled;
+  return (
+    !state.visible ||
+    video.ended ||
+    video.readyState < 2 ||
+    isPausedWithPosterCovered(video, settings.blurImages) ||
+    (video.paused && state.initialSampled)
+  );
 }
 
 // Schedule next tick using adaptive latency interval and scroll-container gating
@@ -570,7 +565,12 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
 
   const targetFps = Math.max(
     1,
-    resolveEffectiveFps(state, settings.maxVideoFps),
+    resolveEffectiveFps(
+      state,
+      activeVideoStates,
+      settings.maxVideoFps,
+      SECONDARY_VIDEO_MAX_FPS,
+    ),
   );
   const baseInterval = 1000 / targetFps;
   const adaptiveInterval =

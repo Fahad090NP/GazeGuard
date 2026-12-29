@@ -62,12 +62,37 @@ describe("Spatial Atlas layout and coordinate mapping", () => {
     expect(cells[0]?.dw).toBeGreaterThan(500);
     expect(cells[1]?.dy).toBeGreaterThan(316);
   });
+
+  // Select 1x3 stack for three 16:9 frames and proportional split for mixed pairs
+  it("picks adaptive grids for 3x 16:9 and proportional splits for mixed pairs", () => {
+    const triple = computeAtlasLayout(
+      [
+        { width: 1280, height: 720 },
+        { width: 1280, height: 720 },
+        { width: 1280, height: 720 },
+      ],
+      640,
+    );
+    expect(triple).toHaveLength(3);
+    expect(triple[0]?.dw).toBeGreaterThan(350);
+
+    const mixed = computeAtlasLayout(
+      [
+        { width: 1280, height: 720 },
+        { width: 720, height: 1280 },
+      ],
+      640,
+    );
+    expect(mixed).toHaveLength(2);
+    expect((mixed[0]?.dw ?? 0) > (mixed[1]?.dw ?? 0)).toBe(true);
+  });
 });
 
 // Verify multi-crop NSFW covers 100% of wide, tall, and ultrawide frames
 describe("computeNsfwCropWindows", () => {
-  it("uses 1 crop for near-square media and 2 overlapping crops for 16:9 / 9:16 frames", () => {
+  it("uses 1 crop for near-square/4:3 media and 2 overlapping crops for 16:9 / 9:16 frames", () => {
     expect(computeNsfwCropWindows(500, 480)).toHaveLength(1);
+    expect(computeNsfwCropWindows(800, 600)).toHaveLength(1);
 
     const wide = computeNsfwCropWindows(1280, 720);
     expect(wide).toEqual([
@@ -121,6 +146,10 @@ describe("gender probability fusion and gating", () => {
 
     const confirmedMale = fuseGenderProbabilities(0.08, 0.05);
     expect(confirmedMale.gender).toBe("male");
+
+    // Weight FairFace higher (0.85) on small or narrow-profile uncertain crops
+    const uncertain = fuseGenderProbabilities(0.2, 0.8, true);
+    expect(uncertain.probFemale).toBeCloseTo(0.2 * 0.15 + 0.8 * 0.85, 5);
 
     // Ensure female probability at exactly 0.50 classifies female with true zero margin
     const borderlineFifty = fuseGenderProbabilities(0.5, 0.5);
