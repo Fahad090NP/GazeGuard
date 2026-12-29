@@ -159,7 +159,7 @@ export function updateVideoTracks(
 const MAX_LOOP_DURATION_S = 15;
 
 export function currentVideoSrc(video: HTMLVideoElement): string {
-  return video.currentSrc || video.src || "";
+  return video.currentSrc || video.src;
 }
 
 export function buildLoopCacheKey(

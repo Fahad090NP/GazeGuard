@@ -248,7 +248,7 @@ export function ActiveSiteCard({
   onUpdateSiteProfile: (next: SiteProfile) => void;
   onClearSiteProfile: () => void;
 }>): ReactElement {
-  let actionLabel: string = strings.rescanPage;
+  let actionLabel = strings.rescanPage;
   if (!tabConnected) {
     actionLabel = strings.reloadTab;
   } else if (rescanDone) {

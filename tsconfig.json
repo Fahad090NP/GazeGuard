@@ -1,4 +1,4 @@
-// TypeScript 6 configuration targeting ES2025 with ESNext standard library.
+// TypeScript 6 configuration targeting ESNext with ESNext standard library.
 
 {
   "extends": "./.wxt/tsconfig.json",

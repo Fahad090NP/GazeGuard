@@ -634,12 +634,19 @@ export function applyDecision(
   element.classList.add(CLASS_BLUR);
 }
 
-function isBlurredNode(node: unknown): node is MediaElement {
-  if (!(node instanceof HTMLElement || isSvgImageElement(node))) return false;
+// Check active blur classes without narrowing typed MediaElement values to never
+function hasBlurClass(node: MediaElement): boolean {
   return (
     node.classList.contains(CLASS_BLUR) ||
     node.classList.contains(CLASS_BG_COVER) ||
     node.classList.contains(CLASS_REGION_BLUR)
+  );
+}
+
+function isBlurredNode(node: unknown): node is MediaElement {
+  return (
+    (node instanceof HTMLElement || isSvgImageElement(node)) &&
+    hasBlurClass(node)
   );
 }
 
@@ -732,7 +739,7 @@ function reevaluateElement(
   const entry = trackedPredictions.get(element);
   if (!entry) return false;
   if (!isCachedPredictionSufficient(entry, settings)) {
-    if (!isBlurredNode(element)) markPendingBlur(element, settings);
+    if (!hasBlurClass(element)) markPendingBlur(element, settings);
     return true;
   }
   applyDecision(element, evaluatePrediction(entry.raw, settings));
