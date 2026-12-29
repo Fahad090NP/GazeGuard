@@ -1,6 +1,6 @@
 // InsightFace SCRFD-500M ONNX face detector supporting dynamic resolutions and raw ImageData fast path.
 
-import * as ort from "onnxruntime-web/webgpu";
+import * as ort from "onnxruntime-web/jspi";
 
 import { SCRFD_SINGLE_SIZE } from "./constants.ts";
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";

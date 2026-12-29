@@ -1,6 +1,6 @@
 // Batched MobileNetV4 FP16 ONNX NSFW classifier with WebGPU buckets, LUT normalization, and crop fit.
 
-import * as ort from "onnxruntime-web/webgpu";
+import * as ort from "onnxruntime-web/jspi";
 
 import { MODEL_INPUT_SIZE, ZERO_NSFW } from "./constants.ts";
 import {

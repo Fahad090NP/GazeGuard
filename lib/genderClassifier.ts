@@ -1,6 +1,6 @@
 // ONNX InsightFace gender and age classifier with shared WebGPU/WASM session management.
 
-import * as ort from "onnxruntime-web/webgpu";
+import * as ort from "onnxruntime-web/jspi";
 
 const GENDER_INPUT_SIZE = 96;
 

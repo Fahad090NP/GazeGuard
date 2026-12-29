@@ -1,6 +1,6 @@
 // YOLOv10n ONNX NMS-free person detector with shared 640x640 ImageData fast path.
 
-import * as ort from "onnxruntime-web/webgpu";
+import * as ort from "onnxruntime-web/jspi";
 
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
 import { clamp01 } from "./math.ts";

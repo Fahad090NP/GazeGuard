@@ -2,7 +2,7 @@
 
 import { defineConfig } from "wxt";
 
-// Strip duplicate Vite-emitted ORT WASM assets since /ort/ serves asyncify
+// Strip duplicate Vite-emitted ORT WASM assets since /ort/ serves JSPI
 export default defineConfig({
   modules: ["@wxt-dev/module-react"],
   vite: () => ({
@@ -27,7 +27,7 @@ export default defineConfig({
     short_name: "GazeGuard",
     description:
       "Privacy-first local AI filter that blurs women, faces, and NSFW content in images and videos—100% offline, zero tracking.",
-    minimum_chrome_version: "119",
+    minimum_chrome_version: "137",
     permissions: ["storage", "offscreen", "contextMenus"],
     host_permissions: ["*://*/*"],
     commands: {

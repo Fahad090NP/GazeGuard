@@ -1,6 +1,6 @@
 // MobileNetV4 FP16 ONNX classifier for batched FairFace head and upper-body gender detection.
 
-import * as ort from "onnxruntime-web/webgpu";
+import * as ort from "onnxruntime-web/jspi";
 
 import {
   computeSafeEyeRollAngle,

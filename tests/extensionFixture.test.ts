@@ -23,7 +23,7 @@ describe("bundled local models", () => {
       "public/models/det_500m.onnx",
       "public/models/yolov10n.onnx",
       "public/models/nsfw_mobilenetv4.onnx",
-      "public/ort/ort-wasm-simd-threaded.asyncify.wasm",
+      "public/ort/ort-wasm-simd-threaded.jspi.wasm",
     ];
 
     for (const relPath of required) {
