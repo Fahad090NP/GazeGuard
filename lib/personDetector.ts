@@ -1,22 +1,32 @@
-// YOLOv10n ONNX NMS-free person detector with shared 640x640 ImageData fast path.
+// MIT-licensed YOLOv9-Wholebody34-T ONNX single-pass body and gender detector with greedy NMS.
 
 import * as ort from "onnxruntime-web/jspi";
 
 import { createOrtSession, runOrtSession } from "./genderClassifier.ts";
-import { clamp01 } from "./math.ts";
-import type { NormalizedBox } from "./types.ts";
+import { boxIou, clamp01 } from "./math.ts";
+import type { DetectedFaceSummary, NormalizedBox } from "./types.ts";
 
 const YOLO_INPUT_SIZE = 640;
+const YOLO_ANCHORS = 8400;
 const YOLO_PERSON_THRESHOLD = 0.28;
-const YOLO_MAX_DETECTIONS = 300;
+const YOLO_NMS_IOU = 0.45;
 const YOLO_MAX_PERSONS = 32;
-const YOLO_PERSON_CLASS_ID = 0;
+
+// Wholebody34 class indices inside output tensor [1, 4+34, 8400] (body/male/female share box)
+const CLASS_BODY = 0;
+const CLASS_MALE = 3;
+const CLASS_FEMALE = 4;
+
 const YOLO_LUT = Float32Array.from({ length: 256 }, (_, i) => i / 255);
 const yoloChwBuffer = new Float32Array(3 * YOLO_INPUT_SIZE * YOLO_INPUT_SIZE);
 
 export interface PersonDetection {
   confidence: number;
   box: NormalizedBox;
+  gender?: "female" | "male" | "unknown";
+  genderScore?: number;
+  femaleScore?: number;
+  maleScore?: number;
 }
 
 let yoloSessionPromise: Promise<ort.InferenceSession> | undefined;
@@ -30,7 +40,7 @@ function getYoloContext(): CanvasRenderingContext2D {
     yoloCanvas.height = YOLO_INPUT_SIZE;
     const ctx = yoloCanvas.getContext("2d", { willReadFrequently: true });
     if (!ctx) {
-      throw new Error("Failed to acquire 2D context for YOLO person detector");
+      throw new Error("Failed to acquire 2D context for YOLO detector");
     }
     ctx.imageSmoothingQuality = "high";
     yoloCtx = ctx;
@@ -38,14 +48,14 @@ function getYoloContext(): CanvasRenderingContext2D {
   return yoloCtx;
 }
 
-// Lazily load and cache the local YOLOv10n ONNX session
+// Lazily load and cache the local MIT-licensed YOLOv9-Wholebody34-T FP32 ONNX session
 export function getPersonDetectorSession(): Promise<ort.InferenceSession> {
-  yoloSessionPromise ??= createOrtSession("/models/yolov10n.onnx").catch(
-    (error: unknown) => {
-      yoloSessionPromise = undefined;
-      throw error;
-    },
-  );
+  yoloSessionPromise ??= createOrtSession(
+    "/models/yolov9_t_wholebody34.onnx",
+  ).catch((error: unknown) => {
+    yoloSessionPromise = undefined;
+    throw error;
+  });
   return yoloSessionPromise;
 }
 
@@ -65,16 +75,18 @@ function normalizeRgbaToYoloChw(rgba: Uint8ClampedArray): void {
   }
 }
 
-function buildYoloTensor(
-  bitmap: ImageBitmap | HTMLCanvasElement,
-  preReadRgba?: Uint8ClampedArray,
-): {
+interface YoloPrepared {
   tensor: ort.Tensor;
   offsetX: number;
   offsetY: number;
   targetWidth: number;
   targetHeight: number;
-} {
+}
+
+function buildYoloTensor(
+  bitmap: ImageBitmap | HTMLCanvasElement,
+  preReadRgba?: Uint8ClampedArray,
+): YoloPrepared {
   // Reuse pre-read 640x640 atlas pixels directly to avoid a second 1.6MB canvas readback
   if (
     preReadRgba &&
@@ -96,10 +108,10 @@ function buildYoloTensor(
     };
   }
 
+  // Letterbox non-640x640 sources with neutral gray so aspect ratio stays intact
   const ctx = getYoloContext();
   ctx.fillStyle = "#727272";
   ctx.fillRect(0, 0, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE);
-
   const scale = Math.min(
     YOLO_INPUT_SIZE / Math.max(1, bitmap.width),
     YOLO_INPUT_SIZE / Math.max(1, bitmap.height),
@@ -109,7 +121,6 @@ function buildYoloTensor(
   const offsetX = Math.floor((YOLO_INPUT_SIZE - targetWidth) / 2);
   const offsetY = Math.floor((YOLO_INPUT_SIZE - targetHeight) / 2);
   ctx.drawImage(bitmap, offsetX, offsetY, targetWidth, targetHeight);
-
   const { data } = ctx.getImageData(0, 0, YOLO_INPUT_SIZE, YOLO_INPUT_SIZE);
   normalizeRgbaToYoloChw(data);
   return {
@@ -126,7 +137,7 @@ function buildYoloTensor(
   };
 }
 
-interface YoloLayout {
+export interface YoloDecodeLayout {
   offsetX: number;
   offsetY: number;
   targetWidth: number;
@@ -136,58 +147,104 @@ interface YoloLayout {
   scoreThreshold: number;
 }
 
-// Normalize YOLO letterbox coordinates back into [0..1] image space
-function normCoord(
-  output: Float32Array,
-  idx: number,
-  offset: number,
-  span: number,
-): number {
-  return clamp01(((output.at(idx) ?? 0) - offset) / span);
+function classifyAnchorGender(
+  femaleScore: number,
+  maleScore: number,
+): { gender: "female" | "male" | "unknown"; genderScore: number } {
+  const total = femaleScore + maleScore;
+  if (total < 0.04) return { gender: "unknown", genderScore: 0 };
+  const probFemale = femaleScore / total;
+  return {
+    gender: probFemale >= 0.5 ? "female" : "male",
+    genderScore: Math.min(0.99, Math.abs(probFemale - 0.5) * 2),
+  };
 }
 
-function parsePersonBox(
+function decodeAnchorBox(
   output: Float32Array,
-  base: number,
-  layout: YoloLayout,
-): PersonDetection | undefined {
-  const score = output.at(base + 4) ?? 0;
-  const classId = Math.round(output.at(base + 5) ?? -1);
-  if (classId !== YOLO_PERSON_CLASS_ID || score < layout.scoreThreshold) {
-    return undefined;
-  }
-
-  const x1 = normCoord(output, base, layout.offsetX, layout.targetWidth);
-  const y1 = normCoord(output, base + 1, layout.offsetY, layout.targetHeight);
-  const x2 = normCoord(output, base + 2, layout.offsetX, layout.targetWidth);
-  const y2 = normCoord(output, base + 3, layout.offsetY, layout.targetHeight);
-  const width = x2 - x1;
-  const height = y2 - y1;
-
-  // Reject tiny noisy detections scaled appropriately for single images or 2x2 atlases
+  anchor: number,
+  layout: YoloDecodeLayout,
+): NormalizedBox | undefined {
+  const cx = output.at(anchor) ?? 0;
+  const cy = output.at(YOLO_ANCHORS + anchor) ?? 0;
+  const halfW = (output.at(2 * YOLO_ANCHORS + anchor) ?? 0) * 0.5;
+  const halfH = (output.at(3 * YOLO_ANCHORS + anchor) ?? 0) * 0.5;
+  const x = clamp01((cx - halfW - layout.offsetX) / layout.targetWidth);
+  const y = clamp01((cy - halfH - layout.offsetY) / layout.targetHeight);
+  const width = clamp01((cx + halfW - layout.offsetX) / layout.targetWidth) - x;
+  const height =
+    clamp01((cy + halfH - layout.offsetY) / layout.targetHeight) - y;
   return width < layout.minWidth || height < layout.minHeight
     ? undefined
-    : { confidence: score, box: { x: x1, y: y1, width, height } };
+    : { x, y, width, height };
 }
 
-// Decode NMS-free [1, 300, 6] YOLOv10 detections ([x1, y1, x2, y2, score, classId])
-function decodePersonBoxes(
+// Read shared body/male/female scores at one anchor for consistent gender-box pairing
+function readAnchorCandidate(
   output: Float32Array,
-  layout: YoloLayout,
-): PersonDetection[] {
-  const persons: PersonDetection[] = [];
+  anchor: number,
+  layout: YoloDecodeLayout,
+): PersonDetection | undefined {
+  const bodyScore = output.at((4 + CLASS_BODY) * YOLO_ANCHORS + anchor) ?? 0;
+  const maleScore = output.at((4 + CLASS_MALE) * YOLO_ANCHORS + anchor) ?? 0;
+  const femaleScore =
+    output.at((4 + CLASS_FEMALE) * YOLO_ANCHORS + anchor) ?? 0;
+  const confidence = Math.max(bodyScore, femaleScore, maleScore);
+  if (confidence < layout.scoreThreshold) return undefined;
 
-  for (let i = 0; i < YOLO_MAX_DETECTIONS; i += 1) {
-    const det = parsePersonBox(output, i * 6, layout);
-    if (!det) continue;
-    persons.push(det);
-    if (persons.length >= YOLO_MAX_PERSONS) break;
-  }
+  const box = decodeAnchorBox(output, anchor, layout);
+  if (!box) return undefined;
 
-  return persons;
+  const { gender, genderScore } = classifyAnchorGender(femaleScore, maleScore);
+  return { confidence, box, gender, genderScore, femaleScore, maleScore };
 }
 
-// Detect full-body person bounding boxes in normalized [0..1] image coordinates
+function applyGreedyNms(
+  candidates: readonly PersonDetection[],
+  iouThreshold: number,
+): PersonDetection[] {
+  const sorted = candidates.toSorted((a, b) => b.confidence - a.confidence);
+  const kept: PersonDetection[] = [];
+  for (const cand of sorted) {
+    if (
+      kept.some((existing) => boxIou(existing.box, cand.box) >= iouThreshold)
+    ) {
+      continue;
+    }
+    kept.push(cand);
+    if (kept.length >= YOLO_MAX_PERSONS) break;
+  }
+  return kept;
+}
+
+// Decode raw [1, 38, 8400] YOLOv9-Wholebody34 predictions using shared body/male/female anchors
+export function decodeWholebody34Boxes(
+  output: Float32Array,
+  layout: YoloDecodeLayout,
+): PersonDetection[] {
+  const candidates: PersonDetection[] = [];
+  for (let a = 0; a < YOLO_ANCHORS; a += 1) {
+    const det = readAnchorCandidate(output, a, layout);
+    if (det) candidates.push(det);
+  }
+  return applyGreedyNms(candidates, YOLO_NMS_IOU);
+}
+
+// Convert wholebody detections directly into policy summaries (age 25 keeps both girls & women covered)
+export function personsToFaceSummaries(
+  persons: readonly PersonDetection[],
+): DetectedFaceSummary[] {
+  return persons.map((person) => ({
+    confidence: person.confidence,
+    gender: person.gender ?? "unknown",
+    genderScore: person.genderScore ?? 0,
+    age: 25,
+    boxAreaRatio: person.box.width * person.box.height,
+    box: person.box,
+  }));
+}
+
+// Detect body, female, and male bounding boxes in a single MIT-licensed CNN forward pass
 export async function detectPersonsYolo(
   bitmap: ImageBitmap | HTMLCanvasElement,
   minBoxRatio = 0.03,
@@ -203,19 +260,15 @@ export async function detectPersonsYolo(
     const outputs = await runOrtSession(session, {
       [inputName]: prepared.tensor,
     });
-
-    // Release output tensor and decode normalized boxes with caller-specified size floor
     outputTensor = Object.values(outputs)[0];
     const data = outputTensor?.data as Float32Array | undefined;
-    const layout: YoloLayout = {
+    const layout: YoloDecodeLayout = {
       ...prepared,
       minWidth: minBoxRatio,
       minHeight: minBoxRatio * 1.33,
       scoreThreshold,
     };
-
-    // Return filtered detections and always dispose native ORT tensors in finally
-    return data ? decodePersonBoxes(data, layout) : [];
+    return data ? decodeWholebody34Boxes(data, layout) : [];
   } finally {
     outputTensor?.dispose();
     prepared.tensor.dispose();

@@ -1,7 +1,6 @@
 // Spatial Atlas 640x640 adaptive guttered grid packing, proportional pairs, and coordinate mapping.
 
 import { SCRFD_ATLAS_SIZE } from "./constants.ts";
-import type { ScrfdFaceDetection } from "./faceDetector.ts";
 import { clamp01 } from "./math.ts";
 import type { PersonDetection } from "./personDetector.ts";
 import type { NormalizedBox } from "./types.ts";
@@ -15,18 +14,6 @@ export interface AtlasCell {
   dy: number;
   dw: number;
   dh: number;
-}
-
-export interface CellFaceEntry {
-  face: ScrfdFaceDetection;
-  normBox: NormalizedBox;
-  cropBox: NormalizedBox;
-  normKeypoints: readonly (readonly [number, number])[];
-  gaClassified: boolean;
-  gender: "male" | "female" | "unknown";
-  genderScore: number;
-  probFemale: number;
-  age: number;
 }
 
 let atlasCanvas: HTMLCanvasElement | undefined;
@@ -288,62 +275,7 @@ function prominenceScore(confidence: number, box: NormalizedBox): number {
   return confidence * Math.sqrt(Math.max(0.0001, box.width * box.height));
 }
 
-// Group SCRFD faces by cell and keep top 12 foreground faces ranked by confidence * sqrt(area)
-export function groupScrfdFacesByCell(
-  faces: readonly ScrfdFaceDetection[],
-  cells: readonly AtlasCell[],
-): CellFaceEntry[][] {
-  const grouped: CellFaceEntry[][] = cells.map(() => []);
-
-  for (const face of faces) {
-    const mapped = mapBoxToCell(
-      {
-        x: face.box[0] / ATLAS_SIZE,
-        y: face.box[1] / ATLAS_SIZE,
-        width: face.box[2] / ATLAS_SIZE,
-        height: face.box[3] / ATLAS_SIZE,
-      },
-      cells,
-    );
-    if (!mapped) continue;
-    const cell = cells.at(mapped.cellIndex);
-    const bucket = grouped.at(mapped.cellIndex);
-    if (!bucket || !cell) continue;
-    const cropBox: NormalizedBox = {
-      x: (face.box[0] - cell.dx) / cell.dw,
-      y: (face.box[1] - cell.dy) / cell.dh,
-      width: Math.max(0.01, face.box[2] / cell.dw),
-      height: Math.max(0.01, face.box[3] / cell.dh),
-    };
-    bucket.push({
-      face,
-      normBox: mapped.localBox,
-      cropBox,
-      normKeypoints: face.keypoints.map(
-        ([kx, ky]) =>
-          [(kx - cell.dx) / cell.dw, (ky - cell.dy) / cell.dh] as const,
-      ),
-      gaClassified: false,
-      gender: "unknown",
-      genderScore: 0,
-      probFemale: 0.5,
-      age: 0,
-    });
-  }
-
-  for (const bucket of grouped) {
-    if (bucket.length <= 12) continue;
-    bucket.sort(
-      (a, b) =>
-        prominenceScore(b.face.confidence, b.normBox) -
-        prominenceScore(a.face.confidence, a.normBox),
-    );
-    bucket.length = 12;
-  }
-  return grouped;
-}
-
-// Partition atlas-level YOLOv10n person detections back into owning cells ranked by prominence
+// Partition atlas-level YOLOv9-Wholebody34 detections back into owning cells preserving gender
 export function groupAtlasPersonsByCell(
   atlasPersons: readonly PersonDetection[],
   cells: readonly AtlasCell[],
@@ -354,7 +286,7 @@ export function groupAtlasPersonsByCell(
     const mapped = mapBoxToCell(person.box, cells);
     if (!mapped || !needSet.has(mapped.cellIndex)) continue;
     personsByCell.at(mapped.cellIndex)?.push({
-      confidence: person.confidence,
+      ...person,
       box: mapped.localBox,
     });
   }

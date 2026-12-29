@@ -4,8 +4,9 @@ Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, 
 
 ## Highlights
 
-- **Zero-Leak Local AI Pipeline**: Five ONNX models bundled locally under `public/models/` run via `onnxruntime-web` WebGPU with automatic CPU WASM fallback—no external APIs or telemetry.
-- **640x640 Guttered Spatial Atlas**: Packs up to 4 images into one atlas pass with 8px gutters, 1x2 landscape stacking, prominence ranking, and zero-copy RGBA reuse between `SCRFD-500M` and `YOLOv10n`.
+- **Zero-Leak Local AI Pipeline**: Two ONNX models bundled locally under `public/models/` run via `onnxruntime-web` WebGPU
+  (FP32-native detector + in-memory FP16→FP32 NSFW upcast on non-`f16` GPUs) with automatic CPU WASM fallback—no external APIs or telemetry.
+- **640x640 Guttered Spatial Atlas**: Packs up to 4 images into one atlas pass with 8px gutters, 1x2 landscape stacking, prominence ranking, and zero-copy RGBA reuse for `YOLOv9-Wholebody34-T`.
 - **Stage-Bitmask Multi-Tier Caching**: Combines an L1 in-memory LRU, L1.5 persistent 64-bit perceptual dHash (matching rotated CDN tokens across reloads),
   L2 persistent IndexedDB cache (`10k` entries, 10-day TTL), and microtask bulk pre-probing so already-scanned images never re-run AI inference on page load.
 - **Real-Time Video Engine**: Uses `requestVideoFrameCallback`, adaptive latency pacing, off-main-thread `OffscreenCanvas` JPEG capture,
@@ -14,13 +15,11 @@ Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, 
   text-safe background covers, Shadow DOM, `<svg><image>`, iframe support, separate image/video hover-reveal, timed snooze (`5m/15m/1h`),
   live tab badge counts, per-site mode overrides & whitelisting, live light/dark themes, and 4 languages (`en`, `ar`, `ur`, `tr` with RTL).
 
-## Models (FP16 Local Bundle — 15.9 MB Total)
+## Models (Local Bundle — 12.6 MB Total)
 
-- `det_500m.onnx`: SCRFD-500M FP16 face detector with 5-point landmarks (`480`/`640` dynamic sizing, `1.22 MB`).
-- `genderage.onnx`: InsightFace FP16 fast gender and age classifier (`96x96`, fused `Conv+BN`, `0.62 MB`).
-- `gender_head.onnx`: MobileNetV4 FairFace FP16 head and upper-body gender classifier (`224x224`, dynamic batch, `4.77 MB`).
+- `yolov9_t_wholebody34.onnx`: **MIT-licensed** single-pass `YOLOv9-Wholebody34-T` FP32 CNN detector (`640x640`, `7.81 MB`)
+  detecting bodies, females, and males in one pass with zero `GridSample`/`TopK` ops.
 - `nsfw_mobilenetv4.onnx`: 5-class FP16 dynamic-batch MobileNetV4 NSFW classifier (`[B,3,224,224]`, multi-crop full-axis coverage, `4.78 MB`).
-- `yolov10n.onnx`: NMS-free FP16 YOLOv10n person detector (`640x640`, `4.52 MB`) for headless/profile body coverage and Smart Region boxes.
 
 ## Requirements & Installation
 
