@@ -405,13 +405,26 @@ const UI_CHROME_ROLES = new Set([
   "scrollbar",
 ]);
 
+const YOUTUBE_MEDIA_CLASSES = [
+  "ytp-tooltip-bg",
+  "ytp-cued-thumbnail-overlay-image",
+  "ytp-videowall-still-image",
+  "ytp-modern-videowall-still-image",
+  "ytp-ce-covering-image",
+  "ytp-autonav-endscreen-upnext-thumbnail",
+  "ytp-suggestion-image",
+];
+
+// Allow YouTube thumbnail/storyboard surfaces while skipping player control chrome
+export function isYouTubeMediaClass(cls: string): boolean {
+  return YOUTUBE_MEDIA_CLASSES.some((token) => cls.includes(token));
+}
+
 function isPlayerChromeElement(el: HTMLElement): boolean {
   const role = el.getAttribute("role");
   if (role && UI_CHROME_ROLES.has(role)) return true;
   const cls = typeof el.className === "string" ? el.className : "";
-
-  // Keep storyboard preview tooltip background eligible while skipping controls/progress bars
-  return cls.includes("ytp-") && !cls.includes("ytp-tooltip-bg");
+  return cls.includes("ytp-") && !isYouTubeMediaClass(cls);
 }
 
 // Detect elements likely to carry a CSS background image without forcing layout or style recalc

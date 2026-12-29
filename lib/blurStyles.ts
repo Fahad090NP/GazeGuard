@@ -211,7 +211,8 @@ ${pendingRule}
   position: absolute !important;
   top: 0 !important;
   left: 0 !important;
-  pointer-events: none !important;${regionBody}
+  pointer-events: none !important;
+  contain: layout style !important;${regionBody}
   will-change: transform !important;
 }
 .${OVERLAY_FIXED_CLASS} .${CLASS_REGION_OVERLAY} {
@@ -525,14 +526,14 @@ export function positionSingleOverlay(
     if (overlay.style.display !== "none") overlay.style.display = "none";
     return;
   }
-  const ox = item.originLeft ?? 0;
+  const ox = item.originLeft ?? 0; // Round to whole pixels to prevent sub-pixel layout churn
   const oy = item.originTop ?? 0;
   if (overlay.style.display !== "block") overlay.style.display = "block";
   writeOverlayStyle(
     overlay,
-    `translate3d(${(left - ox).toFixed(2)}px, ${(top - oy).toFixed(2)}px, 0)`,
-    `${width.toFixed(2)}px`,
-    `${height.toFixed(2)}px`,
+    `translate3d(${String(Math.round(left - ox))}px, ${String(Math.round(top - oy))}px, 0)`,
+    `${String(Math.round(width))}px`,
+    `${String(Math.round(height))}px`,
   );
 }
 
@@ -543,6 +544,51 @@ export interface AncestorMeta {
   clipAncestors: HTMLElement[];
   usesFixed: boolean;
   stackingZ: number;
+  parent: HTMLElement | undefined;
+  host: HTMLElement;
+}
+
+export function buildOverlayRootKey(usesFixed: boolean, z: number): string {
+  return `${usesFixed ? "f" : "d"}:${String(z)}`;
+}
+
+const VIEWPORT_MARGIN_PX = 240;
+
+export function isRectOutsideViewport(
+  r: DOMRect,
+  w: number,
+  h: number,
+): boolean {
+  const m = VIEWPORT_MARGIN_PX;
+  return (
+    r.width < 8 ||
+    r.height < 8 ||
+    r.bottom < -m ||
+    r.top > h + m ||
+    r.right < -m ||
+    r.left > w + m
+  );
+}
+
+// Resolve whether overlays mount on documentElement or a custom non-video fullscreen container
+export function resolveActiveOverlayHost(): {
+  host: HTMLElement;
+  inCustomFs: boolean;
+} {
+  const fs = document.fullscreenElement;
+  const inCustomFs =
+    fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement);
+  return { host: inCustomFs ? fs : document.documentElement, inCustomFs };
+}
+
+export function isAncestorMetaValid(
+  element: Element,
+  meta: AncestorMeta,
+): boolean {
+  return (
+    (element.parentElement ?? undefined) === meta.parent &&
+    meta.host === resolveActiveOverlayHost().host
+  );
 }
 
 // Mount or reuse a z-layered overlay root under host so headers/dropdowns stay above blur boxes
@@ -610,29 +656,46 @@ function isElementPinned(elStyle: CSSStyleDeclaration): boolean {
   );
 }
 
-// Track clip ancestors, scroll mode, and outermost root stacking z-index relative to <html>
+function stepAncestorMeta(
+  parent: HTMLElement,
+  clipAncestors: HTMLElement[],
+): {
+  usesFixed: boolean;
+  stackingZ: number;
+  nextParent: HTMLElement | undefined;
+} {
+  const style = getComputedStyle(parent);
+  if (
+    CLIP_OVERFLOW_MODES.has(style.overflowX) ||
+    CLIP_OVERFLOW_MODES.has(style.overflowY)
+  ) {
+    clipAncestors.push(parent);
+  }
+  const nextParent = nextAncestorElement(parent);
+  return {
+    usesFixed: isFixedOrScrollContainer(parent, style),
+    stackingZ: readPositiveZIndex(style, nextParent),
+    nextParent,
+  };
+}
+
+// Track clip ancestors, scroll mode, and outermost root stacking z-index relative to active host
 export function inspectAncestorMeta(element: Element): AncestorMeta {
   const clipAncestors: HTMLElement[] = [];
   const elStyle = getComputedStyle(element);
-  let usesFixed = isElementPinned(elStyle);
+  const { host, inCustomFs } = resolveActiveOverlayHost();
+  const directParent = element.parentElement ?? undefined;
+  let usesFixed = isElementPinned(elStyle) || inCustomFs;
   let parent = nextAncestorElement(element);
   let stackingZ = readPositiveZIndex(elStyle, parent);
   for (let depth = 0; parent && depth < 48; depth += 1) {
-    if (parent === document.documentElement) break;
-    const style = getComputedStyle(parent);
-    if (
-      CLIP_OVERFLOW_MODES.has(style.overflowX) ||
-      CLIP_OVERFLOW_MODES.has(style.overflowY)
-    ) {
-      clipAncestors.push(parent);
-    }
-    if (isFixedOrScrollContainer(parent, style)) usesFixed = true;
-    const nextParent = nextAncestorElement(parent);
-    const parentZ = readPositiveZIndex(style, nextParent);
-    if (parentZ > 0) stackingZ = parentZ;
-    parent = nextParent;
+    if (parent === host || parent === document.documentElement) break;
+    const step = stepAncestorMeta(parent, clipAncestors);
+    if (step.usesFixed) usesFixed = true;
+    if (step.stackingZ > 0) stackingZ = step.stackingZ;
+    parent = step.nextParent;
   }
-  return { clipAncestors, usesFixed, stackingZ };
+  return { clipAncestors, usesFixed, stackingZ, parent: directParent, host };
 }
 
 // Clip doc-flow overlays to overflow ancestors only (viewport clips naturally on the GPU)

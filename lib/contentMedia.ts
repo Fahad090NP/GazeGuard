@@ -10,6 +10,7 @@ import {
   extractBackgroundUrl,
   isSkippableUrl,
   isSvgImageElement,
+  isYouTubeMediaClass,
   type MediaElement,
 } from "./domScanner.ts";
 import { LruCache } from "./lruCache.ts";
@@ -17,6 +18,7 @@ import { captureImageDataUrl, hashMediaData } from "./mediaProcessor.ts";
 import { type BooleanSettingKey, getBooleanSetting } from "./storage.ts";
 import type { GazeGuardSettings } from "./types.ts";
 import { parseUrlOrigin } from "./url.ts";
+import { findSiblingPosterUrl } from "./videoTracks.ts";
 
 const CAPTURE_CACHE_LIMIT = 12;
 const CAPTURE_CACHE_MAX_URL_LENGTH = 2048;
@@ -316,7 +318,7 @@ export function isIgnorableClassChange(
   oldValue: MutationRecord["oldValue"],
 ): boolean {
   return (
-    (curClass.includes("ytp-") && !curClass.includes("ytp-tooltip-bg")) ||
+    (curClass.includes("ytp-") && !isYouTubeMediaClass(curClass)) ||
     (typeof oldValue === "string" &&
       (oldValue.includes("gg-") || curClass.includes("gg-")) &&
       stripGazeGuardClasses(oldValue) === stripGazeGuardClasses(curClass))
@@ -420,14 +422,73 @@ const RESCAN_BOOLEAN_KEYS: readonly BooleanSettingKey[] = [
   "blurNsfw",
 ];
 
-// Detect newly crossed strictness or min-size thresholds requiring fresh model passes
+// Detect newly lowered min-size threshold requiring fresh media discovery passes
 function crossedGateThreshold(
   prev: GazeGuardSettings,
   next: GazeGuardSettings,
 ): boolean {
-  if (next.minMediaSizePx < prev.minMediaSizePx) return true;
-  if (prev.strictness < 0.45 && next.strictness >= 0.45) return true;
-  return prev.strictness < 0.75 && next.strictness >= 0.75;
+  return next.minMediaSizePx < prev.minMediaSizePx;
+}
+
+function extractYouTubeVideoId(pageHref: string): string | undefined {
+  try {
+    const parsed = new URL(pageHref);
+    if (!parsed.hostname.includes("youtube.com")) return undefined;
+    const vParam = parsed.searchParams.get("v");
+    if (vParam && /^[\w-]{6,15}$/.test(vParam)) return vParam;
+    const shortsMatch = /^\/shorts\/([\w-]{6,15})/.exec(parsed.pathname);
+    return shortsMatch?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+// Collect normalized cache keys from nearby posters and YouTube watch/shorts thumbnail URLs
+export function collectVideoPreDetectKeys(
+  video: HTMLVideoElement,
+  pageHref: string,
+): string[] {
+  const keys = new Set<string>();
+  const poster = findSiblingPosterUrl(video);
+  if (poster) keys.add(getImageCacheKey(poster));
+  const ytId = extractYouTubeVideoId(pageHref);
+  if (ytId) {
+    keys.add(getImageCacheKey(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`));
+    keys.add(getImageCacheKey(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`));
+  }
+  return [...keys];
+}
+
+// Check whether a message sender belongs to this extension runtime
+export function isOwnExtensionSender(sender: unknown): boolean {
+  const senderId = (sender as { id?: string } | undefined)?.id;
+  return !senderId || senderId === browser.runtime.id;
+}
+
+// Coalesce video pre-detection cache lookup before invoking seed callback
+export function findVideoPreDetectHit<T>(
+  video: HTMLVideoElement,
+  pageHref: string,
+  lookup: (key: string) => T | undefined,
+): T | undefined {
+  for (const key of collectVideoPreDetectKeys(video, pageHref)) {
+    const cached = lookup(key);
+    if (cached !== undefined) return cached;
+  }
+  return undefined;
+}
+
+export function shouldResetVideosForSettings(
+  prev: GazeGuardSettings,
+  next: GazeGuardSettings,
+): boolean {
+  return (
+    prev.blurMode !== next.blurMode ||
+    prev.blurFemaleFaces !== next.blurFemaleFaces ||
+    prev.blurMaleFaces !== next.blurMaleFaces ||
+    prev.blurNsfw !== next.blurNsfw ||
+    prev.blurVideos !== next.blurVideos
+  );
 }
 
 const DETECTION_STAGE_KEYS: readonly BooleanSettingKey[] = [

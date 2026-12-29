@@ -86,6 +86,7 @@ describe("buildBlurCss", () => {
       `.${CLASS_BG_COVER}:not(.gg-revealed):not([data-gg-hover-revealed="true"])`,
     );
     expect(baseCss).toContain("clip-path: inset(0) !important;");
+    expect(baseCss).toContain("contain: layout style !important;");
     expect(baseCss).not.toContain("2147483647");
     expect(baseCss).not.toMatch(
       /\.gg-blur-pending\s*\{[^}]*filter:[^}]*!important/,

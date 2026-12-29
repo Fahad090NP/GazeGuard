@@ -31,7 +31,7 @@ describe("requiresVisibleRescan", () => {
       ),
     ).toBe(true);
 
-    // Crossing the YOLO (0.45) or strict-head (0.75) strictness gates requires rescan
+    // Changing strictness alone re-evaluates cached Wholebody34 predictions in memory without rescanning
     expect(
       requiresVisibleRescan(
         { ...DEFAULT_SETTINGS, strictness: 0.4 },
@@ -39,7 +39,7 @@ describe("requiresVisibleRescan", () => {
         true,
         true,
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       requiresVisibleRescan(
         { ...DEFAULT_SETTINGS, strictness: 0.7 },
@@ -47,7 +47,7 @@ describe("requiresVisibleRescan", () => {
         true,
         true,
       ),
-    ).toBe(true);
+    ).toBe(false);
 
     // Turning off a short-circuiting stage while another detection stage remains active rescans
     expect(

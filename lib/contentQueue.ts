@@ -9,13 +9,16 @@ import {
 import { evaluatePrediction } from "./classifier.ts";
 import { MAX_BATCH_SIZE } from "./constants.ts";
 import {
+  captureBlobUrlAsync,
   captureImageFallbackDataUrl,
   getImageCacheKey,
   isResponsiveImageMutation,
   resolveMutatedImageSrc,
+  type StaticPayload,
 } from "./contentMedia.ts";
 import { isSkippableUrl, type MediaElement } from "./domScanner.ts";
 import { LruCache } from "./lruCache.ts";
+import { buildMediaKey } from "./mediaProcessor.ts";
 import {
   type CachedPrediction,
   isCachedPredictionSufficient,
@@ -505,6 +508,74 @@ export function enqueueElementAnalysis(item: QueuedAnalysis): void {
 
   probeScheduled = true;
   queueMicrotask(flushCacheProbe);
+}
+
+export interface VisibilityProbes {
+  isInViewport: () => boolean;
+  isVisible: () => boolean;
+}
+
+function enqueueStaticPayload(input: {
+  element: MediaElement;
+  payload: StaticPayload;
+  signature: string;
+  probes: VisibilityProbes;
+  dataUrl?: string;
+}): void {
+  const resolvedDataUrl = input.dataUrl ?? input.payload.dataUrl;
+  enqueueElementAnalysis({
+    element: input.element,
+    cacheKey: input.payload.keySrc,
+    signature: input.signature,
+    generation: settingsGeneration,
+    isInViewport: input.probes.isInViewport,
+    isVisible: input.probes.isVisible,
+    request: {
+      type: "analyzeMedia",
+      key: buildMediaKey(input.payload.keySrc, input.element),
+      mediaKind: input.payload.mediaKind,
+      src: input.payload.src,
+      ...(resolvedDataUrl && { dataUrl: resolvedDataUrl }),
+    },
+  });
+}
+
+// Capture page-origin blob: backgrounds/posters in content script before queueing to offscreen
+export function queueStaticWithBlobSupport(input: {
+  element: MediaElement;
+  payload: StaticPayload;
+  signature: string;
+  probes: VisibilityProbes;
+}): void {
+  const needsBlobCapture =
+    input.payload.src.startsWith("blob:") && !input.payload.dataUrl;
+  if (!needsBlobCapture) {
+    enqueueStaticPayload(input);
+    return;
+  }
+
+  const startGen = settingsGeneration;
+  captureBlobUrlAsync(input.payload.src)
+    .then((dataUrl) => {
+      if (
+        startGen !== settingsGeneration ||
+        !input.element.isConnected ||
+        scannedSignatures.get(input.element) !== input.signature
+      ) {
+        return;
+      }
+      enqueueStaticPayload({ ...input, ...(dataUrl && { dataUrl }) });
+    })
+    .catch((error: unknown) => {
+      console.warn("contentQueue: blob media capture failed", error);
+      enqueueStaticPayload(input);
+    });
+}
+
+export function getCachedPagePrediction(
+  cacheKey: string,
+): CachedPrediction | undefined {
+  return pagePredictionCache.get(cacheKey);
 }
 
 // Reuse stage-sufficient page-local predictions immediately without waking offscreen

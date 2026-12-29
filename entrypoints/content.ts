@@ -10,14 +10,15 @@ import {
   markPendingBlur,
   reevaluateTrackedElements,
   registerShadowRoot,
+  resetElementBlurState,
   syncBlurStyles,
   syncOnDomRemoval,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
 import { SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
-  captureBlobUrlAsync,
   extractStaticPayload,
+  findVideoPreDetectHit,
   getAncestorOriginList,
   getContentMutationOptions,
   getElementSize,
@@ -26,25 +27,27 @@ import {
   handleMissingStaticPayload,
   isGazeGuardOverlayNode,
   isIgnorableClassChange,
+  isOwnExtensionSender,
   isUnloadedZeroImage,
   readUnderlyingBackgroundImage,
   readUnderlyingBackgroundImages,
   requiresVisibleRescan,
   resolveMediaMutationTarget,
-  type StaticPayload,
+  shouldResetVideosForSettings,
 } from "@/lib/contentMedia.ts";
 import {
   bumpQueueGeneration,
   deleteScannedSignature,
-  enqueueElementAnalysis,
-  getQueueGeneration,
+  getCachedPagePrediction,
   getScannedSignature,
   hasScannedSignature,
   invalidateMutatedImage,
+  queueStaticWithBlobSupport,
   sendAnalyzeRequest,
   setContentQueueContext,
   setScannedSignature,
   tryApplyCachedPrediction,
+  type VisibilityProbes,
 } from "@/lib/contentQueue.ts"; // Batch queue and direct offscreen IPC helpers
 import {
   collectMediaAndShadows,
@@ -58,7 +61,6 @@ import {
   type MediaElement,
   resolveSiteHostnames,
 } from "@/lib/domScanner.ts";
-import { buildMediaKey } from "@/lib/mediaProcessor.ts"; // Media key helper for deduplication
 import {
   isProtectionPaused,
   loadSettings,
@@ -70,15 +72,12 @@ import { isHostnameWhitelisted } from "@/lib/url.ts";
 import {
   isVideoActivelyTracked,
   resetVideoForRescan,
+  seedVideoPreDetection,
   trackVideoElement,
+  wakeTrackedVideos,
 } from "@/lib/videoTracker.ts";
 
-const VISIBLE_PRUNE_THRESHOLD = 250;
-
-interface VisibilityProbes {
-  isInViewport: () => boolean;
-  isVisible: () => boolean;
-}
+const VISIBLE_PRUNE_THRESHOLD = 250; // Bound tracked visible nodes on infinite-scroll SPAs
 
 function tryApplyCachedImage(
   element: MediaElement,
@@ -94,66 +93,6 @@ function tryApplyCachedImage(
     `image:${cacheKey}`,
     settings,
   );
-}
-
-function enqueueStaticPayload(input: {
-  element: MediaElement;
-  payload: StaticPayload;
-  signature: string;
-  probes: VisibilityProbes;
-  dataUrl?: string;
-}): void {
-  const resolvedDataUrl = input.dataUrl ?? input.payload.dataUrl;
-  enqueueElementAnalysis({
-    element: input.element,
-    cacheKey: input.payload.keySrc,
-    signature: input.signature,
-    generation: getQueueGeneration(),
-    isInViewport: input.probes.isInViewport,
-    isVisible: input.probes.isVisible,
-    request: {
-      type: "analyzeMedia",
-      key: buildMediaKey(input.payload.keySrc, input.element),
-      mediaKind: input.payload.mediaKind,
-      src: input.payload.src,
-      ...(resolvedDataUrl && { dataUrl: resolvedDataUrl }),
-    },
-  });
-}
-
-// Capture page-origin blob: backgrounds/posters in content script before queueing to offscreen
-function queueWithBlobSupport(input: {
-  element: MediaElement;
-  payload: StaticPayload;
-  signature: string;
-  probes: VisibilityProbes;
-}): void {
-  const needsBlobCapture =
-    input.payload.src.startsWith("blob:") && !input.payload.dataUrl;
-  if (!needsBlobCapture) {
-    enqueueStaticPayload(input);
-    return;
-  }
-
-  const startGen = getQueueGeneration();
-  captureBlobUrlAsync(input.payload.src)
-    .then((dataUrl) => {
-      if (
-        !input.element.isConnected ||
-        startGen !== getQueueGeneration() ||
-        getScannedSignature(input.element) !== input.signature
-      ) {
-        return;
-      }
-      enqueueStaticPayload({
-        ...input,
-        ...(dataUrl && { dataUrl }),
-      });
-    })
-    .catch((error: unknown) => {
-      console.warn("content: blob media capture failed", error);
-      enqueueStaticPayload(input);
-    });
 }
 
 function analyzeStaticElement(
@@ -193,7 +132,7 @@ function analyzeStaticElement(
   }
 
   markPendingBlur(element, settings);
-  queueWithBlobSupport({ element, payload, signature, probes });
+  queueStaticWithBlobSupport({ element, payload, signature, probes });
 }
 
 export default defineContentScript({
@@ -306,6 +245,14 @@ export default defineContentScript({
             );
           },
         });
+        if (visible) {
+          const cached = findVideoPreDetectHit(
+            video,
+            globalThis.location.href,
+            getCachedPagePrediction,
+          );
+          if (cached) seedVideoPreDetection(video, cached);
+        }
       }
       if (!visible || !settings.blurImages || isVideoActivelyTracked(video)) {
         return;
@@ -430,26 +377,37 @@ export default defineContentScript({
       }
     };
 
+    const clearEmptyBackground = (target: HTMLElement): void => {
+      if (
+        !hasScannedSignature(target) &&
+        !target.classList.contains(CLASS_BG_COVER)
+      ) {
+        return;
+      }
+      deleteScannedSignature(target);
+      clearBlur(target);
+    };
+
     // Clear stale background blurs when the real underlying site background transitions to none
     const checkBackgroundElement = (
       target: HTMLElement,
       preReadBg?: string,
     ): void => {
       if (!target.isConnected) return;
-      const bg = preReadBg ?? readUnderlyingBackgroundImage(target);
-      const bgUrl = extractBackgroundUrl(bg);
+      const bgUrl = extractBackgroundUrl(
+        preReadBg ?? readUnderlyingBackgroundImage(target),
+      );
       if (!bgUrl || isSkippableUrl(bgUrl)) {
-        if (
-          hasScannedSignature(target) ||
-          target.classList.contains(CLASS_BG_COVER)
-        ) {
-          deleteScannedSignature(target);
-          clearBlur(target);
-        }
+        clearEmptyBackground(target);
         return;
       }
       if (!observedElements.has(target)) observeElement(target);
       viewportObserver.observe(target);
+      const prevSig = getScannedSignature(target);
+      if (prevSig && prevSig !== `background:${getImageCacheKey(bgUrl)}`) {
+        resetElementBlurState(target);
+        deleteScannedSignature(target);
+      }
       if (visibleElements.has(target) && isSiteActive()) {
         processElement(target, true);
       }
@@ -512,6 +470,33 @@ export default defineContentScript({
       });
     };
 
+    const handleResolvedMediaChange = (
+      target: HTMLImageElement | HTMLVideoElement | SVGImageElement,
+      attributeName: MutationRecord["attributeName"],
+    ): boolean => {
+      if (target instanceof HTMLImageElement) {
+        const rescan = invalidateMutatedImage(
+          target,
+          attributeName,
+          settings,
+          isSiteActive(),
+        );
+        if (rescan) {
+          scheduleSrcsetRecheck(target);
+          return false;
+        }
+        return target.complete;
+      }
+      if (
+        target instanceof HTMLVideoElement &&
+        (attributeName === "src" || attributeName === "poster")
+      ) {
+        deleteScannedSignature(target);
+        resetVideoForRescan(target);
+      }
+      return true;
+    };
+
     const handleMediaAttributeTarget = (
       rawTarget: Element,
       attributeName: MutationRecord["attributeName"],
@@ -523,20 +508,7 @@ export default defineContentScript({
       const target = resolveMediaMutationTarget(rawTarget);
       if (!target) return;
       if (!observedElements.has(target)) observeElement(target);
-      if (target instanceof HTMLImageElement) {
-        if (
-          invalidateMutatedImage(
-            target,
-            attributeName,
-            settings,
-            isSiteActive(),
-          )
-        ) {
-          scheduleSrcsetRecheck(target);
-          return;
-        }
-        if (!target.complete) return;
-      }
+      if (!handleResolvedMediaChange(target, attributeName)) return;
       if (visibleElements.has(target) && isSiteActive()) {
         processElement(target, true);
       }
@@ -680,8 +652,7 @@ export default defineContentScript({
         sender: unknown,
         sendResponse: (response: unknown) => void,
       ): boolean => {
-        const senderId = (sender as { id?: string } | undefined)?.id;
-        if (senderId && senderId !== browser.runtime.id) return false;
+        if (!isOwnExtensionSender(sender)) return false;
         const msgType = (message as { type?: string } | undefined)?.type;
         if (msgType === "toggleContextMedia") {
           const toggled = Boolean(
@@ -743,12 +714,22 @@ export default defineContentScript({
         hasInsufficientStages ||
         requiresVisibleRescan(prev, next, wasActive, nowActive);
 
+      const resetVisibleVideos = (): void => {
+        if (!shouldResetVideosForSettings(prev, next)) return;
+        for (const el of visibleElements) {
+          if (el instanceof HTMLVideoElement) resetVideoForRescan(el);
+        }
+      };
+
       // Keep in-flight batches alive on visual tweaks; invalidate only on pause or full rescan
       if (!nowActive) {
         bumpQueueGeneration();
       } else if (needsRescan) {
         bumpQueueGeneration();
         rescanVisibleElements();
+      } else {
+        wakeTrackedVideos();
+        resetVisibleVideos();
       }
       reportBadgeCount();
     };

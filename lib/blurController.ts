@@ -3,6 +3,7 @@
 import {
   type AncestorMeta,
   buildBlurCss,
+  buildOverlayRootKey,
   buildPreloadCssText,
   CLASS_BG_COVER,
   CLASS_BLUR,
@@ -19,12 +20,15 @@ import {
   hasBlurClass,
   insetPixelRect,
   inspectAncestorMeta,
+  isAncestorMetaValid,
   isBlurredNode,
+  isRectOutsideViewport,
   mergeOverlappingRegions,
   type OverlayStyleMeta,
   type PixelRect,
   positionSingleOverlay,
   PRELOAD_STYLE_ID,
+  resolveActiveOverlayHost,
   STYLE_ID,
   syncOverlayNodes,
 } from "./blurStyles.ts";
@@ -54,7 +58,6 @@ export {
 } from "./blurStyles.ts";
 
 const PRUNE_THRESHOLD = 250;
-const VIEWPORT_MARGIN_PX = 240;
 
 interface RegionRecord {
   regions: NormalizedBox[];
@@ -87,23 +90,13 @@ let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
 const observedResizeElements = new WeakSet<Element>();
 
-function buildRootKey(usesFixed: boolean, stackingZ: number): string {
-  return `${usesFixed ? "f" : "d"}:${String(stackingZ)}`;
-}
-
 function getOverlayRoot(
   usesFixed: boolean,
   stackingZ: number,
-): {
-  root: HTMLDivElement;
-  rootKey: string;
-} {
-  const fs = document.fullscreenElement;
-  const inCustomFs =
-    fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement);
-  const host = inCustomFs ? fs : document.documentElement;
+): { root: HTMLDivElement; rootKey: string } {
+  const { host, inCustomFs } = resolveActiveOverlayHost();
   const effectiveFixed = usesFixed || inCustomFs;
-  const rootKey = buildRootKey(effectiveFixed, stackingZ);
+  const rootKey = buildOverlayRootKey(effectiveFixed, stackingZ);
   const root = ensureRootNode(
     overlayRoots.get(rootKey),
     effectiveFixed,
@@ -123,7 +116,7 @@ function pruneEmptyOverlayRoot(rootKey: string): void {
 
 function findAncestorMeta(element: MediaElement): AncestorMeta {
   const cached = ancestorMetaCache.get(element);
-  if (cached) return cached;
+  if (cached && isAncestorMetaValid(element, cached)) return cached;
   const meta = inspectAncestorMeta(element);
   ancestorMetaCache.set(element, meta);
   return meta;
@@ -169,21 +162,6 @@ function hideOverlays(record: RegionRecord): void {
   for (const overlay of record.overlays) {
     if (overlay.style.display !== "none") overlay.style.display = "none";
   }
-}
-
-function isOutsideViewport(
-  rect: DOMRect,
-  viewportWidth: number,
-  viewportHeight: number,
-): boolean {
-  return (
-    rect.width < 8 ||
-    rect.height < 8 ||
-    rect.bottom < -VIEWPORT_MARGIN_PX ||
-    rect.top > viewportHeight + VIEWPORT_MARGIN_PX ||
-    rect.right < -VIEWPORT_MARGIN_PX ||
-    rect.left > viewportWidth + VIEWPORT_MARGIN_PX
-  );
 }
 
 // Compute rendered media bounds accounting for object-fit, border/padding, and horizontal mirror
@@ -241,6 +219,15 @@ function positionRegionRecord(item: OverlayMeasurement): void {
 
 const overlayMeasurements: OverlayMeasurement[] = [];
 
+function resolveOriginOffset(
+  usesFixed: boolean,
+  docRect: DOMRect | undefined,
+): { originLeft: number; originTop: number } {
+  return usesFixed
+    ? { originLeft: 0, originTop: 0 }
+    : { originLeft: docRect?.left ?? 0, originTop: docRect?.top ?? 0 };
+}
+
 function measureOverlayRecord(
   element: MediaElement,
   record: RegionRecord,
@@ -248,10 +235,14 @@ function measureOverlayRecord(
   docRect: DOMRect | undefined,
 ): OverlayMeasurement | undefined {
   const rect = element.getBoundingClientRect();
+  const collapsed = rect.width < 8 || rect.height < 8;
 
-  // Reject far off-screen records before clip, visibility, and object-fit reads
-  if (isOutsideViewport(rect, viewport.width, viewport.height)) {
-    if (record.usesFixed) hideOverlays(record);
+  // Always hide zero-sized elements; off-viewport non-zero elements only hide when fixed
+  if (
+    collapsed ||
+    isRectOutsideViewport(rect, viewport.width, viewport.height)
+  ) {
+    if (collapsed || record.usesFixed) hideOverlays(record);
     return undefined;
   }
   const clipRect = getVisibleClipRect(element, rect, record.usesFixed);
@@ -264,8 +255,7 @@ function measureOverlayRecord(
     clipRect,
     mirroredX,
     hidden: isElementHiddenForOverlay(element, rect, clipRect),
-    originLeft: record.usesFixed ? 0 : (docRect?.left ?? 0),
-    originTop: record.usesFixed ? 0 : (docRect?.top ?? 0),
+    ...resolveOriginOffset(record.usesFixed, docRect),
   };
 }
 
@@ -350,13 +340,14 @@ function handleFullscreenChange(): void {
   for (const [element, record] of regionRecords) {
     const meta = findAncestorMeta(element);
     const { root, rootKey } = getOverlayRoot(meta.usesFixed, meta.stackingZ);
-    if (rootKey === record.rootKey) continue;
     const prevKey = record.rootKey;
     record.usesFixed = meta.usesFixed;
     record.stackingZ = meta.stackingZ;
     record.rootKey = rootKey;
-    for (const overlay of record.overlays) root.append(overlay);
-    pruneEmptyOverlayRoot(prevKey);
+    for (const overlay of record.overlays) {
+      if (overlay.parentElement !== root) root.append(overlay);
+    }
+    if (rootKey !== prevKey) pruneEmptyOverlayRoot(prevKey);
   }
   scheduleOverlaySync();
 }
@@ -382,7 +373,7 @@ function clearActiveHover(element: MediaElement): void {
   hoverTimers.delete(element);
   if (activeHoverElement === element) activeHoverElement = undefined;
   if (!element.dataset["ggHoverRevealed"]) return;
-  delete element.dataset["ggHoverRevealed"];
+  delete element.dataset["ggHoverRevealed"]; // Restore overlay immediately when hover ends
   scheduleOverlaySync();
 }
 
@@ -437,6 +428,10 @@ function handleDocumentPointerMove(event: PointerEvent): void {
   if (activeHoverElement) clearActiveHover(activeHoverElement);
 }
 
+function handleMotionEnd(): void {
+  if (regionRecords.size > 0) scheduleOverlaySync();
+}
+
 function ensureOverlayListeners(): void {
   if (listenersAttached) return;
   listenersAttached = true;
@@ -461,9 +456,18 @@ function ensureOverlayListeners(): void {
   globalThis.addEventListener("blur", () => {
     if (activeHoverElement) clearActiveHover(activeHoverElement);
   });
+  document.addEventListener("transitionend", handleMotionEnd, {
+    passive: true,
+    capture: true,
+  });
+  document.addEventListener("animationend", handleMotionEnd, {
+    passive: true,
+    capture: true,
+  });
   resizeObserver = new ResizeObserver((entries) => {
     handleResizeChange(entries);
   });
+  resizeObserver.observe(document.body);
 }
 
 // Remove overlays, prune empty z-layered roots, and reset element region markers
@@ -484,7 +488,7 @@ export function clearRegionOverlays(element: MediaElement): void {
     observedResizeElements.delete(element);
   }
   element.classList.remove(CLASS_REGION_BLUR);
-  delete element.dataset["ggHoverRevealed"];
+  delete element.dataset["ggHoverRevealed"]; // Restore overlay immediately when hover ends
 }
 
 function mountElementOverlays(
@@ -757,7 +761,7 @@ function reevaluateElement(
       ? settings.revealVideosOnHover
       : settings.revealImagesOnHover;
   if (!hoverEnabledForEl && element.dataset["ggHoverRevealed"]) {
-    delete element.dataset["ggHoverRevealed"];
+    delete element.dataset["ggHoverRevealed"]; // Restore overlay immediately when hover ends
   }
   if (!activeForSite || !isMediaTypeEnabled(element, settings)) {
     clearBlur(element);

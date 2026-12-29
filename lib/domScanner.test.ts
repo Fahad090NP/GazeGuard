@@ -7,6 +7,7 @@ import {
   getShadowRoot,
   isEligibleDimensions,
   isSkippableUrl,
+  isYouTubeMediaClass,
   resolveSiteHostnames,
 } from "./domScanner.ts";
 import { buildMediaKey, hashMediaData } from "./mediaProcessor.ts";
@@ -107,5 +108,14 @@ describe("hashMediaData", () => {
       "https://cdn.test/x.jpg",
     );
     expect(getShadowRoot({ tagName: "SVG" } as Element)).toBeUndefined();
+  });
+
+  // Allow YouTube thumbnail/storyboard classes while skipping player control chrome
+  it("recognizes YouTube thumbnail classes without matching player controls", () => {
+    expect(isYouTubeMediaClass("ytp-cued-thumbnail-overlay-image")).toBe(true);
+    expect(isYouTubeMediaClass("ytp-modern-videowall-still-image")).toBe(true);
+    expect(isYouTubeMediaClass("ytp-tooltip-bg")).toBe(true);
+    expect(isYouTubeMediaClass("ytp-progress-bar")).toBe(false);
+    expect(isYouTubeMediaClass("ytp-chrome-bottom")).toBe(false);
   });
 });
