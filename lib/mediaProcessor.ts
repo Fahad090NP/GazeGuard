@@ -4,7 +4,20 @@ import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
 
 const FRAME_SIG_SIZE = 16;
 const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
-const VIDEO_JPEG_QUALITY = 0.62;
+const VIDEO_IMAGE_QUALITY = 0.72;
+
+export interface CaptureResult {
+  dataUrl?: string;
+  tainted?: boolean;
+}
+
+function isSecurityError(error: unknown): boolean {
+  return (
+    typeof DOMException !== "undefined" &&
+    error instanceof DOMException &&
+    error.name === "SecurityError"
+  );
+}
 
 let sharedCaptureCanvas: HTMLCanvasElement | undefined;
 let sharedCaptureCtx: CanvasRenderingContext2D | undefined;
@@ -60,13 +73,20 @@ export function captureImageDataUrl(
   }
 }
 
-// Capture a video frame synchronously as JPEG (fallback when OffscreenCanvas is unavailable)
+function encodeCanvasFallback(canvas: HTMLCanvasElement): string | undefined {
+  const webp = canvas.toDataURL("image/webp", VIDEO_IMAGE_QUALITY);
+  if (webp.startsWith("data:image/webp")) return webp;
+  const jpeg = canvas.toDataURL("image/jpeg", VIDEO_IMAGE_QUALITY);
+  return jpeg.startsWith("data:image/jpeg") ? jpeg : undefined;
+}
+
+// Capture a video frame synchronously, preferring WebP with JPEG fallback and taint detection
 export function captureVideoFrameDataUrl(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
-): string | undefined {
-  if (video.videoWidth <= 0 || video.videoHeight <= 0) return undefined;
+): CaptureResult {
+  if (video.videoWidth <= 0 || video.videoHeight <= 0) return {};
   try {
     const dims = scaledDimensions(video.videoWidth, video.videoHeight);
     if (canvas.width !== dims.width || canvas.height !== dims.height) {
@@ -74,9 +94,10 @@ export function captureVideoFrameDataUrl(
       canvas.height = dims.height;
     }
     ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/jpeg", VIDEO_JPEG_QUALITY);
-  } catch {
-    return undefined;
+    const dataUrl = encodeCanvasFallback(canvas);
+    return dataUrl ? { dataUrl } : {};
+  } catch (error: unknown) {
+    return isSecurityError(error) ? { tainted: true } : {};
   }
 }
 
@@ -89,6 +110,7 @@ interface NativeUint8ToBase64 {
   prototype: { toBase64?: () => string };
 }
 
+// Prefer native Uint8Array.toBase64 when available, falling back to chunked btoa
 function bytesToBase64(bytes: Uint8Array): string {
   const protoToBase64 = (Uint8Array as unknown as NativeUint8ToBase64).prototype
     .toBase64;
@@ -103,11 +125,11 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-async function blobToJpegDataUrl(blob: Blob): Promise<string | undefined> {
+async function blobToDataUrl(blob: Blob): Promise<string | undefined> {
   const buffer = await blob.arrayBuffer();
-  return buffer.byteLength === 0
-    ? undefined
-    : `data:image/jpeg;base64,${bytesToBase64(new Uint8Array(buffer))}`;
+  if (buffer.byteLength === 0) return undefined;
+  const mime = blob.type === "image/webp" ? "image/webp" : "image/jpeg";
+  return `data:${mime};base64,${bytesToBase64(new Uint8Array(buffer))}`;
 }
 
 function getReusableOffscreen(
@@ -135,40 +157,58 @@ function getReusableOffscreen(
 export function drawVideoFrameToOffscreen(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
-): OffscreenCanvas | undefined {
+): { offscreen?: OffscreenCanvas; tainted?: boolean } {
   if (
     typeof OffscreenCanvas === "undefined" ||
     video.videoWidth <= 0 ||
     video.videoHeight <= 0
   ) {
-    return undefined;
+    return {};
   }
   try {
     const dims = scaledDimensions(video.videoWidth, video.videoHeight);
     const surface = getReusableOffscreen(canvas, dims.width, dims.height);
-    if (!surface) return undefined;
+    if (!surface) return {};
     surface.ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    return surface.canvas;
-  } catch {
+    return { offscreen: surface.canvas };
+  } catch (error: unknown) {
     reusableOffscreens.delete(canvas);
-    return undefined;
+    return isSecurityError(error) ? { tainted: true } : {};
   }
 }
 
-// Encode an already-drawn OffscreenCanvas frame to JPEG data URL via fast base64
+async function encodeOffscreenBlob(
+  offscreen: OffscreenCanvas,
+): Promise<Blob | undefined> {
+  try {
+    const webp = await offscreen.convertToBlob({
+      type: "image/webp",
+      quality: VIDEO_IMAGE_QUALITY,
+    });
+    if (webp.type === "image/webp" && webp.size > 0) return webp;
+  } catch (error: unknown) {
+    if (isSecurityError(error)) throw error;
+  }
+  const jpeg = await offscreen.convertToBlob({
+    type: "image/jpeg",
+    quality: VIDEO_IMAGE_QUALITY,
+  });
+  return jpeg.size > 0 ? jpeg : undefined;
+}
+
+// Encode an already-drawn OffscreenCanvas frame to WebP (with JPEG fallback) via fast base64
 export async function encodeOffscreenFrame(
   offscreen: OffscreenCanvas,
   owner: HTMLCanvasElement,
-): Promise<string | undefined> {
+): Promise<CaptureResult> {
   try {
-    const blob = await offscreen.convertToBlob({
-      type: "image/jpeg",
-      quality: VIDEO_JPEG_QUALITY,
-    });
-    return await blobToJpegDataUrl(blob);
-  } catch {
+    const blob = await encodeOffscreenBlob(offscreen);
+    if (!blob) return {};
+    const dataUrl = await blobToDataUrl(blob);
+    return dataUrl ? { dataUrl } : {};
+  } catch (error: unknown) {
     reusableOffscreens.delete(owner);
-    return undefined;
+    return isSecurityError(error) ? { tainted: true } : {};
   }
 }
 
@@ -177,11 +217,23 @@ export async function captureVideoFrameAsync(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
-): Promise<string | undefined> {
-  const offscreen = drawVideoFrameToOffscreen(video, canvas);
-  return offscreen
-    ? encodeOffscreenFrame(offscreen, canvas)
+): Promise<CaptureResult> {
+  const drawn = drawVideoFrameToOffscreen(video, canvas);
+  if (drawn.tainted) return { tainted: true };
+  return drawn.offscreen
+    ? encodeOffscreenFrame(drawn.offscreen, canvas)
     : captureVideoFrameDataUrl(video, canvas, ctx);
+}
+
+function writeLumaSignature(data: Uint8ClampedArray, target: Uint8Array): void {
+  let offset = 0;
+  for (let i = 0; i < FRAME_SIG_PIXELS; i += 1) {
+    const r = data[offset + 0] ?? 0;
+    const g = data[offset + 1] ?? 0;
+    const b = data[offset + 2] ?? 0;
+    target[i + 0] = (r * 77 + g * 150 + b * 29) >> 8;
+    offset += 4;
+  }
 }
 
 // Compute a 16x16 luma fingerprint from a video or already-drawn OffscreenCanvas
@@ -189,26 +241,21 @@ export function captureFrameSignature(
   source: HTMLVideoElement | OffscreenCanvas,
   sigCtx: CanvasRenderingContext2D,
   target: Uint8Array,
-): boolean {
+): { ok: boolean; tainted?: boolean } {
   const width =
     source instanceof HTMLVideoElement ? source.videoWidth : source.width;
   const height =
     source instanceof HTMLVideoElement ? source.videoHeight : source.height;
-  if (width <= 0 || height <= 0) return false;
+  if (width <= 0 || height <= 0) return { ok: false };
   try {
     sigCtx.drawImage(source, 0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     const { data } = sigCtx.getImageData(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
-    let offset = 0;
-    for (let i = 0; i < FRAME_SIG_PIXELS; i += 1) {
-      const r = data[offset + 0] ?? 0;
-      const g = data[offset + 1] ?? 0;
-      const b = data[offset + 2] ?? 0;
-      target[i + 0] = (r * 77 + g * 150 + b * 29) >> 8;
-      offset += 4;
-    }
-    return true;
-  } catch {
-    return false;
+    writeLumaSignature(data, target);
+    return { ok: true };
+  } catch (error: unknown) {
+    return isSecurityError(error)
+      ? { ok: false, tainted: true }
+      : { ok: false };
   }
 }
 

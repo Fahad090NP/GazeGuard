@@ -4,7 +4,21 @@ import { describe, expect, it } from "bun:test";
 
 import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
-import { isVideoFrameStale } from "./videoTracks.ts";
+import {
+  isPausedWithPosterCovered,
+  isVideoFrameStale,
+  lookupVideoSigCache,
+  storeVideoSigCache,
+  type VideoSigCacheEntry,
+} from "./videoTracks.ts";
+
+function makeMockVideo(poster: string): HTMLVideoElement {
+  return {
+    paused: true,
+    currentTime: 0,
+    poster,
+  } as unknown as HTMLVideoElement;
+}
 
 describe("updateVideoTracks", () => {
   it("matches overlapping boxes via IoU and preserves missed tracks briefly", () => {
@@ -96,5 +110,61 @@ describe("computeFrameDiff", () => {
     const localStats = computeFrameDiffStats(frameA, frameLocal);
     expect(localStats.meanDiff).toBeLessThan(10);
     expect(localStats.maxBlockDiff).toBe(100);
+  });
+
+  // Verify perceptual signature cache matches near-identical frames and rejects cuts
+  it("matches similar 16x16 signatures and respects poster-cover guards", () => {
+    const entries: VideoSigCacheEntry[] = [];
+    const baseSig = new Uint8Array(256).fill(80);
+    const pred = {
+      raw: {
+        nsfw: { porn: 0, hentai: 0, sexy: 0, neutral: 1, drawing: 0 },
+        faces: [],
+      },
+      stagesRun: 1,
+    };
+    storeVideoSigCache(entries, baseSig, pred);
+    expect(lookupVideoSigCache(entries, new Uint8Array(256).fill(82))).toBe(
+      pred,
+    );
+    expect(
+      lookupVideoSigCache(entries, new Uint8Array(256).fill(120)),
+    ).toBeUndefined();
+
+    const realPoster = makeMockVideo("https://example.com/poster.jpg");
+    expect(isPausedWithPosterCovered(realPoster, true, false, false)).toBe(
+      true,
+    );
+    expect(isPausedWithPosterCovered(realPoster, true, true, false)).toBe(
+      false,
+    );
+    expect(isPausedWithPosterCovered(realPoster, true, false, true)).toBe(
+      false,
+    );
+    expect(
+      isPausedWithPosterCovered(
+        makeMockVideo("data:image/svg+xml,<svg/>"),
+        true,
+        false,
+        false,
+      ),
+    ).toBe(false);
+  });
+
+  // Verify missed-frame coasting scales displacement by elapsed dtScale
+  it("scales velocity prediction by elapsed dtMs during missed frames", () => {
+    const t1 = updateVideoTracks(
+      [],
+      [{ x: 0.1, y: 0.1, width: 0.2, height: 0.3 }],
+      200,
+    );
+    const t2 = updateVideoTracks(
+      t1,
+      [{ x: 0.16, y: 0.1, width: 0.2, height: 0.3 }],
+      200,
+    );
+    const shortCoast = updateVideoTracks(t2, [], 100)[0]?.box.x ?? 0;
+    const longCoast = updateVideoTracks(t2, [], 400)[0]?.box.x ?? 0;
+    expect(longCoast).toBeGreaterThan(shortCoast);
   });
 });

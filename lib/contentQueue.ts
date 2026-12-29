@@ -30,6 +30,10 @@ import type {
   LookupCacheBatchRequest,
   LookupCacheBatchResponse,
 } from "./types.ts";
+import {
+  isVideoActivelyTracked,
+  notifyVideoPosterFailed,
+} from "./videoTracker.ts";
 
 const MAX_CONCURRENT_ANALYSES = 2;
 const PAGE_RESPONSE_CACHE_LIMIT = 500;
@@ -168,11 +172,12 @@ function waiterKey(
 }
 
 function isQueuedEntryCurrent(entry: QueuedAnalysis): boolean {
-  return (
-    entry.element.isConnected &&
-    entry.generation === settingsGeneration &&
-    scannedSignatures.get(entry.element) === entry.signature
-  );
+  return entry.element instanceof HTMLVideoElement &&
+    isVideoActivelyTracked(entry.element)
+    ? false
+    : entry.element.isConnected &&
+        entry.generation === settingsGeneration &&
+        scannedSignatures.get(entry.element) === entry.signature;
 }
 
 // Promote a surviving waiter if the original leader element detached or mutated before dispatch
@@ -254,6 +259,27 @@ function markRetryAndClear(element: MediaElement): void {
   clearBlur(element);
 }
 
+function settleTargetElement(
+  entry: QueuedAnalysis,
+  result: AnalyzeMediaResponse | undefined,
+  decision: AnalyzeMediaResponse["decision"] | undefined,
+  keepTimeoutBlur: boolean,
+): void {
+  if (!isQueuedEntryCurrent(entry)) return;
+  if (decision && result) {
+    applyDecision(entry.element, decision, result.raw, result.stagesRun);
+    return;
+  }
+  if (keepTimeoutBlur && result) {
+    applyDecision(entry.element, result.decision);
+    return;
+  }
+  if (entry.element instanceof HTMLVideoElement) {
+    notifyVideoPosterFailed(entry.element);
+  }
+  markRetryAndClear(entry.element);
+}
+
 function applyPredictionToTargets(
   targets: readonly QueuedAnalysis[],
   result: AnalyzeMediaResponse | undefined,
@@ -261,18 +287,8 @@ function applyPredictionToTargets(
 ): void {
   const decision = active ? resolveEffectiveDecision(result) : undefined;
   const keepTimeoutBlur = active && Boolean(result?.decision.shouldBlur);
-
   for (const entry of targets) {
-    if (!isQueuedEntryCurrent(entry)) continue;
-    if (decision && result) {
-      applyDecision(entry.element, decision, result.raw, result.stagesRun);
-      continue;
-    }
-    if (keepTimeoutBlur && result) {
-      applyDecision(entry.element, result.decision);
-      continue;
-    }
-    markRetryAndClear(entry.element);
+    settleTargetElement(entry, result, decision, keepTimeoutBlur);
   }
 }
 

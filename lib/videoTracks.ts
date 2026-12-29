@@ -1,7 +1,19 @@
 // Velocity-predicted IoU video tracker, DRM/black-frame checks, and Shadow-aware scroll gating.
 
+import { isSkippableUrl } from "./domScanner.ts";
 import { boxIou } from "./math.ts";
-import type { NormalizedBox } from "./types.ts";
+import {
+  captureFrameSignature,
+  captureVideoFrameDataUrl,
+  computeFrameDiffStats,
+  drawVideoFrameToOffscreen,
+  encodeOffscreenFrame,
+} from "./mediaProcessor.ts";
+import {
+  type CachedPrediction,
+  isCachedPredictionSufficient,
+} from "./predictionStore.ts";
+import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 
 const TRACK_MATCH_IOU = 0.2;
 const TRACK_STATIONARY_IOU = 0.85;
@@ -39,9 +51,9 @@ export function padTrackBox(box: NormalizedBox, vx = 0, vy = 0): NormalizedBox {
   };
 }
 
-function predictBoxPosition(track: VideoTrack): NormalizedBox {
-  const vx = track.vx ?? 0;
-  const vy = track.vy ?? 0;
+function predictBoxPosition(track: VideoTrack, dtScale = 1): NormalizedBox {
+  const vx = (track.vx ?? 0) * dtScale;
+  const vy = (track.vy ?? 0) * dtScale;
   return {
     x: Math.max(0, Math.min(1 - track.box.width, track.box.x + vx)),
     y: Math.max(0, Math.min(1 - track.box.height, track.box.y + vy)),
@@ -118,12 +130,13 @@ function advanceMatchedTrack(input: {
 function carryForwardUnmatched(
   prevTracks: readonly VideoTrack[],
   matchedPrev: ReadonlySet<number>,
+  dtScale: number,
 ): VideoTrack[] {
   const carried: VideoTrack[] = [];
   for (const [idx, track] of prevTracks.entries()) {
     if (matchedPrev.has(idx) || track.missed >= TRACK_MAX_MISSED) continue;
     carried.push({
-      box: predictBoxPosition(track),
+      box: predictBoxPosition(track, dtScale),
       missed: track.missed + 1,
       vx: (track.vx ?? 0) * 0.5,
       vy: (track.vy ?? 0) * 0.5,
@@ -139,7 +152,9 @@ export function updateVideoTracks(
   dtMs = BASE_DT_MS,
 ): VideoTrack[] {
   const dtScale = Math.max(0.25, Math.min(3, dtMs / BASE_DT_MS));
-  const predictedBoxes = prevTracks.map((track) => predictBoxPosition(track));
+  const predictedBoxes = prevTracks.map((track) =>
+    predictBoxPosition(track, dtScale),
+  );
   const matchedPrev = new Set<number>();
   const nextTracks: VideoTrack[] = [];
 
@@ -165,27 +180,109 @@ export function updateVideoTracks(
   }
 
   // Carry unmatched tracks forward with decayed velocity during brief occlusions
-  nextTracks.push(...carryForwardUnmatched(prevTracks, matchedPrev));
+  nextTracks.push(...carryForwardUnmatched(prevTracks, matchedPrev, dtScale));
   return nextTracks;
 }
 
-const MAX_LOOP_DURATION_S = 15;
+export const MAX_VIDEO_SIG_CACHE = 24;
+const SIG_CACHE_MEAN_THRESHOLD = 3.5;
+const SIG_CACHE_BLOCK_THRESHOLD = 10;
+const CSS_URL_RE = /url\(["']?([^"')]+)["']?\)/i;
+
+export interface VideoSigCacheEntry {
+  sig: Uint8Array;
+  prediction: CachedPrediction;
+}
 
 export function currentVideoSrc(video: HTMLVideoElement): string {
   return video.currentSrc || video.src;
 }
 
-export function buildLoopCacheKey(
+// Build a quarter-second time cache key across all videos with a known source and finite timestamp
+export function buildVideoTimeCacheKey(
   video: HTMLVideoElement,
   frameSrc: string,
 ): string | undefined {
   return !frameSrc ||
-    !video.loop ||
-    !Number.isFinite(video.duration) ||
-    video.duration <= 0 ||
-    video.duration > MAX_LOOP_DURATION_S
+    !Number.isFinite(video.currentTime) ||
+    video.currentTime < 0
     ? undefined
     : `${frameSrc}@${String(Math.floor(video.currentTime * 4))}`;
+}
+
+// Look up a visually matching frame in the bounded 16x16 luma signature cache
+export function lookupVideoSigCache(
+  entries: readonly VideoSigCacheEntry[],
+  currSig: Uint8Array,
+): CachedPrediction | undefined {
+  let best: CachedPrediction | undefined;
+  let bestMean = SIG_CACHE_MEAN_THRESHOLD;
+  for (const entry of entries) {
+    const stats = computeFrameDiffStats(entry.sig, currSig);
+    if (
+      stats.meanDiff >= bestMean ||
+      stats.maxBlockDiff >= SIG_CACHE_BLOCK_THRESHOLD
+    ) {
+      continue;
+    }
+    bestMean = stats.meanDiff;
+    best = entry.prediction;
+  }
+  return best;
+}
+
+// Record a 16x16 frame signature prediction while deduplicating near-identical frames
+export function storeVideoSigCache(
+  entries: VideoSigCacheEntry[],
+  currSig: Uint8Array,
+  prediction: CachedPrediction,
+): void {
+  const copy = new Uint8Array(currSig);
+  for (const entry of entries) {
+    const stats = computeFrameDiffStats(entry.sig, copy);
+    if (stats.meanDiff < 2 && stats.maxBlockDiff < 6) {
+      entry.sig = copy;
+      entry.prediction = prediction;
+      return;
+    }
+  }
+  if (entries.length >= MAX_VIDEO_SIG_CACHE) {
+    entries.shift();
+  }
+  entries.push({ sig: copy, prediction });
+}
+
+function extractCssBgUrl(el: Element): string | undefined {
+  const inline = el instanceof HTMLElement ? el.style.backgroundImage : "";
+  const raw = inline || globalThis.getComputedStyle(el).backgroundImage;
+  const match = CSS_URL_RE.exec(raw);
+  const url = match?.[1]?.trim();
+  return url && !isSkippableUrl(url) ? url : undefined;
+}
+
+function findContainerPosterUrl(container: Element): string | undefined {
+  const ytThumb = container.querySelector(".ytp-cued-thumbnail-overlay-image");
+  if (ytThumb) {
+    const thumbUrl = extractCssBgUrl(ytThumb);
+    if (thumbUrl) return thumbUrl;
+  }
+  const siblingImg = container.querySelector("img");
+  const imgSrc = siblingImg ? siblingImg.currentSrc || siblingImg.src : "";
+  return imgSrc && !isSkippableUrl(imgSrc) ? imgSrc : undefined;
+}
+
+// Locate a poster or YouTube cued thumbnail near a video element for fast pre-detection
+export function findSiblingPosterUrl(
+  video: HTMLVideoElement,
+): string | undefined {
+  if (video.poster && !isSkippableUrl(video.poster)) return video.poster;
+  let container: Element | undefined = video.parentElement ?? undefined;
+  for (let depth = 0; container && depth < 2; depth += 1) {
+    const found = findContainerPosterUrl(container);
+    if (found) return found;
+    container = container.parentElement ?? undefined;
+  }
+  return undefined;
 }
 
 export function isUniformBlackSignature(sig: Uint8Array): boolean {
@@ -314,12 +411,17 @@ export function isVideoFrameStale(
 export function isPausedWithPosterCovered(
   video: HTMLVideoElement,
   blurImages: boolean,
+  hasPlayed = false,
+  posterFailed = false,
 ): boolean {
   return (
     blurImages &&
     video.paused &&
     video.currentTime === 0 &&
-    Boolean(video.poster)
+    !hasPlayed &&
+    !posterFailed &&
+    Boolean(video.poster) &&
+    !isSkippableUrl(video.poster)
   );
 }
 
@@ -330,6 +432,8 @@ export function isVideoInactiveState(
     visible: boolean;
     taintedSrc: string | undefined;
     initialSampled: boolean;
+    hasPlayed?: boolean;
+    posterFailed?: boolean;
   },
   blurImages: boolean,
 ): boolean {
@@ -339,7 +443,12 @@ export function isVideoInactiveState(
     !state.visible ||
     video.ended ||
     video.readyState < 2 ||
-    isPausedWithPosterCovered(video, blurImages) ||
+    isPausedWithPosterCovered(
+      video,
+      blurImages,
+      state.hasPlayed,
+      state.posterFailed,
+    ) ||
     (video.paused && state.initialSampled)
   );
 }
@@ -419,4 +528,237 @@ export function exitPiPIfBlurredVideo(
   document.exitPictureInPicture().catch((error: unknown) => {
     console.warn("videoTracker: exitPictureInPicture failed", error);
   });
+}
+
+// Sampling intervals, localized motion & scene-cut thresholds, and cache bounds
+export const VIDEO_IDLE_CHECK_MS = 1000;
+export const FRAME_DIFF_SKIP_MEAN = 4.5;
+export const FRAME_DIFF_SKIP_BLOCK = 14;
+export const SCENE_CUT_MEAN = 32;
+export const SCENE_CUT_BLOCK = 75;
+export const FRAME_RECHECK_INTERVAL_MS = 1200;
+export const TRACK_RECHECK_INTERVAL_MS = 1200;
+export const VIDEO_SCROLL_SETTLE_MS = 140;
+export const SECONDARY_VIDEO_MAX_FPS = 3;
+export const MAX_VIDEO_TIME_CACHE = 64;
+export const MAX_TAINT_FAILURES = 6;
+export const MAX_BLACK_FRAME_STREAK = 3;
+export const MAX_BLACK_PAUSED_RETRIES = 3;
+export const FIRST_SAMPLE_LATENCY_CAP_MS = 800;
+
+export interface EwmaLatencySample {
+  ok: boolean;
+  cached: boolean;
+  latencyMs: number;
+  rttMs: number;
+}
+
+export function updateVideoEwmaLatency(
+  prevEwma: number,
+  sample: EwmaLatencySample,
+): number {
+  if (!sample.ok || sample.cached) return prevEwma;
+  const raw = sample.latencyMs > 0 ? sample.latencyMs : sample.rttMs;
+  return prevEwma <= 0
+    ? Math.min(FIRST_SAMPLE_LATENCY_CAP_MS, raw)
+    : prevEwma * 0.7 + sample.rttMs * 0.3;
+}
+
+export function computeAdaptiveVideoInterval(
+  targetFps: number,
+  ewmaLatencyMs: number,
+): number {
+  const baseInterval = 1000 / Math.max(1, targetFps);
+  return ewmaLatencyMs > 0
+    ? Math.min(2500, Math.max(baseInterval, ewmaLatencyMs * 1.05))
+    : baseInterval;
+}
+
+export function classifyFrameDiff(
+  stats: { meanDiff: number; maxBlockDiff: number },
+  elapsedMs: number,
+  hasTracks: boolean,
+  clearingBlur: boolean,
+): "cut" | "skip" | "sample" {
+  if (
+    stats.meanDiff >= SCENE_CUT_MEAN ||
+    stats.maxBlockDiff >= SCENE_CUT_BLOCK
+  ) {
+    return "cut";
+  }
+  const recheckInterval = hasTracks
+    ? TRACK_RECHECK_INTERVAL_MS
+    : FRAME_RECHECK_INTERVAL_MS;
+  return !clearingBlur &&
+    elapsedMs < recheckInterval &&
+    stats.meanDiff < FRAME_DIFF_SKIP_MEAN &&
+    stats.maxBlockDiff < FRAME_DIFF_SKIP_BLOCK
+    ? "skip"
+    : "sample";
+}
+
+// Compute the delay before the next video sample or indicate that sampling should run now
+export function computeTickWait(
+  lastSampleMs: number,
+  adaptiveInterval: number,
+  inFlight: boolean,
+  now: number,
+): { nextDelay: number; shouldSample: boolean } {
+  if (inFlight) return { nextDelay: adaptiveInterval, shouldSample: false };
+  const waitMs = lastSampleMs + adaptiveInterval - now;
+  return waitMs > 0
+    ? { nextDelay: waitMs, shouldSample: false }
+    : { nextDelay: adaptiveInterval, shouldSample: true };
+}
+
+export interface VideoPayloadResult {
+  dataUrl?: string;
+  skipped: boolean;
+  tainted?: boolean;
+  retryDelayMs?: number;
+  cachedHit?: CachedPrediction;
+}
+
+export interface VideoCaptureContext {
+  video: HTMLVideoElement;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  sigCtx: CanvasRenderingContext2D;
+  currSig: Uint8Array;
+  hasCurrSig: boolean;
+  blackPausedRetries: number;
+  sigCache: readonly VideoSigCacheEntry[];
+}
+
+function checkSigCacheOrSkip(
+  state: VideoCaptureContext,
+  settings: GazeGuardSettings,
+  canSkip: () => boolean,
+): VideoPayloadResult | undefined {
+  if (
+    state.video.paused &&
+    isUniformBlackSignature(state.currSig) &&
+    state.blackPausedRetries < MAX_BLACK_PAUSED_RETRIES
+  ) {
+    state.blackPausedRetries += 1; // Back off transiently on decoded black frame 0
+    return { skipped: true, retryDelayMs: 250 * state.blackPausedRetries };
+  }
+  state.blackPausedRetries = 0;
+  const hit = lookupVideoSigCache(state.sigCache, state.currSig);
+  if (hit && isCachedPredictionSufficient(hit, settings)) {
+    return { skipped: true, cachedHit: hit };
+  }
+  return canSkip() ? { skipped: true } : undefined;
+}
+
+// Check 16x16 luma signature and cache before drawing/encoding the full capture frame
+export async function captureVideoSamplePayload(
+  state: VideoCaptureContext,
+  settings: GazeGuardSettings,
+  canSkip: () => boolean,
+): Promise<VideoPayloadResult> {
+  const sig = captureFrameSignature(state.video, state.sigCtx, state.currSig);
+  if (sig.tainted) return { skipped: false, tainted: true };
+  state.hasCurrSig = sig.ok;
+  if (sig.ok) {
+    const shortCircuit = checkSigCacheOrSkip(state, settings, canSkip);
+    if (shortCircuit) return shortCircuit;
+  }
+  const drawn = drawVideoFrameToOffscreen(state.video, state.canvas);
+  if (drawn.tainted) return { skipped: false, tainted: true };
+  const encoded = drawn.offscreen
+    ? await encodeOffscreenFrame(drawn.offscreen, state.canvas)
+    : captureVideoFrameDataUrl(state.video, state.canvas, state.ctx);
+  if (encoded.tainted) return { skipped: false, tainted: true };
+  return encoded.dataUrl
+    ? { dataUrl: encoded.dataUrl, skipped: false }
+    : { skipped: false };
+}
+
+export function storeVideoPredictionCaches(
+  state: {
+    timeCache: Map<string, CachedPrediction>;
+    sigCache: VideoSigCacheEntry[];
+    hasPrevSig: boolean;
+    prevSig: Uint8Array;
+  },
+  entry: CachedPrediction,
+  timeKey?: string,
+): void {
+  if (timeKey && state.timeCache.size < MAX_VIDEO_TIME_CACHE) {
+    state.timeCache.set(timeKey, entry);
+  }
+  if (state.hasPrevSig) {
+    storeVideoSigCache(state.sigCache, state.prevSig, entry);
+  }
+}
+
+// Swap the captured frame signature buffer into prevSig after a valid result or cache hit
+export function swapFrameSignatures(state: {
+  prevSig: Uint8Array;
+  currSig: Uint8Array;
+  hasPrevSig: boolean;
+  hasCurrSig: boolean;
+}): void {
+  if (!state.hasCurrSig) {
+    state.hasPrevSig = false;
+    return;
+  }
+  const prev = state.prevSig;
+  state.prevSig = state.currSig;
+  state.currSig = prev;
+  state.hasPrevSig = true;
+  state.hasCurrSig = false;
+}
+
+export function clearVideoTimers(state: {
+  video: HTMLVideoElement;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  rvfcHandle: number | undefined;
+}): void {
+  cancelScheduledVideoTick(state.video, state.timer, state.rvfcHandle);
+  state.timer = undefined;
+  state.rvfcHandle = undefined;
+}
+
+export interface VideoTemporalFields {
+  epoch: number;
+  tracks: VideoTrack[];
+  timeCache: Map<string, CachedPrediction>;
+  sigCache: VideoSigCacheEntry[];
+  positiveStreak: number;
+  negativeStreak: number;
+  lastResponse: unknown;
+  lastSampleMs: number;
+  isBlurred: boolean;
+  initialSampled: boolean;
+  hasPrevSig: boolean;
+  hasCurrSig: boolean;
+  captureFailures: number;
+  blackFrameStreak: number;
+  blackPausedRetries: number;
+}
+
+// Clear temporal tracking, hysteresis streaks, and frame caches on source swaps or rescans
+export function resetVideoTemporalFields(
+  state: VideoTemporalFields,
+  clearCaches = true,
+): void {
+  state.epoch += 1;
+  state.tracks = [];
+  if (clearCaches) {
+    state.timeCache.clear();
+    state.sigCache.length = 0;
+  }
+  state.positiveStreak = 0;
+  state.negativeStreak = 0;
+  state.lastResponse = undefined;
+  state.lastSampleMs = 0;
+  state.isBlurred = false;
+  state.initialSampled = false;
+  state.hasPrevSig = false;
+  state.hasCurrSig = false;
+  state.captureFailures = 0;
+  state.blackFrameStreak = 0;
+  state.blackPausedRetries = 0;
 }

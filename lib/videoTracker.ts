@@ -10,11 +10,7 @@ import {
 import { evaluatePrediction } from "./classifier.ts";
 import { INFERENCE_TIMEOUT_MS, VIDEO_POSITIVE_THRESHOLD } from "./constants.ts";
 import {
-  captureFrameSignature,
-  captureVideoFrameAsync,
   computeFrameDiffStats,
-  drawVideoFrameToOffscreen,
-  encodeOffscreenFrame,
   FRAME_SIGNATURE_LENGTH,
 } from "./mediaProcessor.ts";
 import {
@@ -28,8 +24,12 @@ import type {
 } from "./types.ts";
 import {
   attachVideoScrollListener,
-  buildLoopCacheKey,
-  cancelScheduledVideoTick,
+  buildVideoTimeCacheKey,
+  captureVideoSamplePayload,
+  classifyFrameDiff,
+  clearVideoTimers,
+  computeAdaptiveVideoInterval,
+  computeTickWait,
   createVideoCanvases,
   currentVideoSrc,
   evaluateBlackFrameStreak,
@@ -38,9 +38,19 @@ import {
   isScrollAffectingVideo,
   isVideoFrameStale,
   isVideoInactiveState,
+  MAX_BLACK_FRAME_STREAK,
+  MAX_TAINT_FAILURES, // Pure helpers live in videoTracks.ts to stay compact
+  resetVideoTemporalFields,
   resolveEffectiveFps,
+  SECONDARY_VIDEO_MAX_FPS,
+  storeVideoPredictionCaches,
+  swapFrameSignatures,
+  updateVideoEwmaLatency,
   updateVideoTracks,
-  type VideoTrack,
+  VIDEO_IDLE_CHECK_MS,
+  VIDEO_SCROLL_SETTLE_MS,
+  type VideoPayloadResult,
+  type VideoTemporalFields,
 } from "./videoTracks.ts";
 
 // Re-export pure track matcher and types for unit tests
@@ -61,22 +71,8 @@ export interface TrackVideoOptions {
 
 type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 
-// Sampling intervals, localized motion & scene-cut thresholds, and loop cache bounds
-const IDLE_CHECK_MS = 1000;
-const FRAME_DIFF_SKIP_MEAN = 6.5;
-const FRAME_DIFF_SKIP_BLOCK = 20;
-const SCENE_CUT_MEAN = 32;
-const SCENE_CUT_BLOCK = 75;
-const FRAME_RECHECK_INTERVAL_MS = 2400;
-const TRACK_RECHECK_INTERVAL_MS = 1400;
-const SCROLL_SETTLE_MS = 140;
-const SECONDARY_VIDEO_MAX_FPS = 3;
-const MAX_LOOP_CACHE_ENTRIES = 64;
-const MAX_TAINT_FAILURES = 6;
-const MAX_BLACK_FRAME_STREAK = 3;
-
 // Track per-video sampling, rVFC handle, epoch cancellation, cached area, and temporal state
-interface VideoState {
+interface VideoState extends VideoTemporalFields {
   videoId: string;
   videoNumId: number;
   video: HTMLVideoElement;
@@ -85,29 +81,19 @@ interface VideoState {
   sigCtx: CanvasRenderingContext2D;
   prevSig: Uint8Array;
   currSig: Uint8Array;
-  hasPrevSig: boolean;
-  hasCurrSig: boolean;
   lastAnalyzedMs: number;
   lastResponse: AnalyzeMediaResponse | undefined;
   lastSrc: string;
   taintedSrc: string | undefined;
-  isBlurred: boolean;
   options: VideoLoopOptions;
   visible: boolean;
   inFlightEpoch: number | undefined;
-  epoch: number;
   cachedArea: number;
-  lastSampleMs: number;
   ewmaLatencyMs: number;
-  positiveStreak: number;
-  negativeStreak: number;
-  captureFailures: number;
-  blackFrameStreak: number;
-  initialSampled: boolean;
+  hasPlayed: boolean;
+  posterFailed: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
   rvfcHandle: number | undefined;
-  tracks: VideoTrack[];
-  loopCache: Map<string, CachedPrediction>;
 }
 
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
@@ -165,25 +151,37 @@ function applyPositiveFrame(
   exitPiPIfBlurred(state);
 }
 
-// Clear clean unblurred videos immediately while holding blurred videos across transient drops
+// Clear clean unblurred videos immediately; bypass hysteresis on paused frames and coast live misses
 function applyTemporalDecision(
   state: VideoState,
   shouldBlurFrame: boolean,
   response: AnalyzeMediaResponse,
   dtMs = 200,
 ): void {
+  if (response.decision.reason === "nsfw") state.tracks = [];
   if (shouldBlurFrame) {
     applyPositiveFrame(state, response, dtMs);
     return;
   }
 
-  // Drop active blur state once sustained negative frames clear hysteresis
   state.negativeStreak += 1;
   state.positiveStreak = 0;
   if (
+    !state.video.paused &&
     state.isBlurred &&
     state.negativeStreak < resolveNegativeThreshold(state)
   ) {
+    if (state.tracks.length > 0) {
+      state.tracks = updateVideoTracks(state.tracks, [], dtMs);
+      if (state.tracks.length > 0) {
+        const coasted = {
+          ...response.decision,
+          shouldBlur: true,
+          regions: state.tracks.map((t) => t.box),
+        };
+        applyDecision(state.video, coasted, response.raw, response.stagesRun);
+      }
+    }
     return;
   }
 
@@ -197,44 +195,44 @@ function applyTemporalDecision(
   );
 }
 
-function clearScheduledTick(state: VideoState): void {
-  cancelScheduledVideoTick(state.video, state.timer, state.rvfcHandle);
-  state.timer = undefined;
-  state.rvfcHandle = undefined;
-}
-
 function runTick(state: VideoState): void {
   processTick(state).catch((error: unknown) => {
     console.warn("videoTracker: tick failed", error);
   });
 }
 
-// Prefer requestVideoFrameCallback for active playback; fall back to setTimeout when paused/idle
+// Prefer requestVideoFrameCallback during playback so ticks align with real decoded video frames
 function scheduleNextTick(state: VideoState, delayMs: number): void {
-  clearScheduledTick(state);
+  clearVideoTimers(state);
   if (!state.video.isConnected) {
     activeVideoStates.delete(state);
     return;
   }
-  if (typeof document !== "undefined" && document.hidden) return;
-  if (!state.visible) return;
-
+  if (!state.visible || (typeof document !== "undefined" && document.hidden)) {
+    return;
+  }
   const requestRvfc = (state.video as Partial<HTMLVideoElement>)
     .requestVideoFrameCallback;
   const canUseRvfc =
-    delayMs <= 4 &&
-    !state.video.paused &&
-    !state.video.ended &&
-    typeof requestRvfc === "function";
-
-  if (canUseRvfc) {
+    delayMs <= 250 && !state.video.paused && !state.video.ended;
+  if (canUseRvfc && typeof requestRvfc === "function") {
+    const readyAtMs = performance.now() + Math.max(0, delayMs);
     state.rvfcHandle = requestRvfc.call(state.video, () => {
       state.rvfcHandle = undefined;
+      if (
+        performance.now() < readyAtMs &&
+        state.video.isConnected &&
+        state.visible &&
+        !state.video.paused &&
+        !state.video.ended
+      ) {
+        scheduleNextTick(state, readyAtMs - performance.now());
+        return;
+      }
       runTick(state);
     });
     return;
   }
-
   state.timer = setTimeout(
     () => {
       state.timer = undefined;
@@ -269,50 +267,27 @@ function handleBlackFrameCheck(state: VideoState): boolean {
   return true;
 }
 
-function isWithinSkipThresholds(
-  state: VideoState,
-  stats: { meanDiff: number; maxBlockDiff: number },
-  now: number,
-): boolean {
+// Check localized block motion, detect hard scene cuts, and guard against Widevine black frames
+function canSkipUnchangedFrame(state: VideoState, now: number): boolean {
+  if (handleBlackFrameCheck(state)) return true;
+  if (!state.lastResponse || !state.hasPrevSig) return false;
   const clearingBlur =
     state.isBlurred &&
     state.negativeStreak > 0 &&
-    !state.lastResponse?.decision.shouldBlur;
-  const recheckInterval =
-    state.tracks.length > 0
-      ? TRACK_RECHECK_INTERVAL_MS
-      : FRAME_RECHECK_INTERVAL_MS;
-  return (
-    !clearingBlur &&
-    now - state.lastAnalyzedMs < recheckInterval &&
-    stats.meanDiff < FRAME_DIFF_SKIP_MEAN &&
-    stats.maxBlockDiff < FRAME_DIFF_SKIP_BLOCK
+    !state.lastResponse.decision.shouldBlur;
+  const kind = classifyFrameDiff(
+    computeFrameDiffStats(state.prevSig, state.currSig),
+    now - state.lastAnalyzedMs,
+    state.tracks.length > 0,
+    clearingBlur,
   );
-}
-
-// Check localized block motion, detect hard scene cuts, and guard against Widevine black frames
-function canSkipUnchangedFrame(
-  state: VideoState,
-  now: number,
-  source: HTMLVideoElement | OffscreenCanvas = state.video,
-): boolean {
-  state.hasCurrSig = captureFrameSignature(source, state.sigCtx, state.currSig);
-  if (!state.hasCurrSig) return false;
-  if (handleBlackFrameCheck(state)) return true;
-  if (!state.lastResponse || !state.hasPrevSig) return false;
-
-  // Flush old tracks and overlays immediately on scene cuts so stale boxes never lag into the next shot
-  const stats = computeFrameDiffStats(state.prevSig, state.currSig);
-  if (
-    stats.meanDiff >= SCENE_CUT_MEAN ||
-    stats.maxBlockDiff >= SCENE_CUT_BLOCK
-  ) {
+  if (kind === "cut") {
     if (state.tracks.length > 0) clearRegionOverlays(state.video);
     state.tracks = [];
     state.negativeStreak = 0;
     return false;
   }
-  return isWithinSkipThresholds(state, stats, now);
+  return kind === "skip";
 }
 
 function isVideoFrameStillValid(
@@ -327,18 +302,6 @@ function isVideoFrameStillValid(
     state.options.getSettings().blurVideos &&
     currentVideoSrc(state.video) === frameSrc
   );
-}
-
-function commitCapturedSignature(state: VideoState): void {
-  if (!state.hasCurrSig) {
-    state.hasPrevSig = false;
-    return;
-  }
-  const prev = state.prevSig;
-  state.prevSig = state.currSig;
-  state.currSig = prev;
-  state.hasPrevSig = true;
-  state.hasCurrSig = false;
 }
 
 // Skip audio-only elements so missing dimensions never trigger false taint lockouts
@@ -360,12 +323,17 @@ function handleCaptureFailure(
   state.options.onTaintedPoster?.(state.video);
 }
 
-// Re-evaluate incoming or cached raw predictions against current settings
+function markVideoTainted(state: VideoState, frameSrc: string): void {
+  if (frameSrc) state.taintedSrc = frameSrc;
+  state.options.onTaintedPoster?.(state.video);
+}
+
+// Re-evaluate incoming or cached raw predictions against current settings and populate caches
 function applySampleResult(
   state: VideoState,
   response: AnalyzeMediaResponse,
   now: number,
-  loopKey?: string,
+  options?: { timeKey?: string; fromCache?: boolean },
 ): void {
   const dtMs =
     state.lastAnalyzedMs > 0 ? Math.max(16, now - state.lastAnalyzedMs) : 200;
@@ -376,29 +344,24 @@ function applySampleResult(
     ? { ...response, decision: evaluatePrediction(response.raw, settings) }
     : response;
   state.lastResponse = effective;
-  if (
-    loopKey &&
-    response.raw &&
-    state.loopCache.size < MAX_LOOP_CACHE_ENTRIES
-  ) {
-    state.loopCache.set(loopKey, {
-      raw: response.raw,
-      stagesRun: response.stagesRun ?? 0,
-    });
+  if (response.raw && !options?.fromCache) {
+    storeVideoPredictionCaches(
+      state,
+      { raw: response.raw, stagesRun: response.stagesRun ?? 0 },
+      options?.timeKey,
+    );
   }
   applyTemporalDecision(state, effective.decision.shouldBlur, effective, dtMs);
 }
 
-function tryApplyLoopCacheHit(
+function applyCachedPrediction(
   state: VideoState,
-  loopKey: string | undefined,
+  cached: CachedPrediction,
   now: number,
 ): boolean {
-  if (!loopKey) return false;
-  const cached = state.loopCache.get(loopKey);
   const settings = state.options.getSettings();
-  if (!cached || !isCachedPredictionSufficient(cached, settings)) return false;
-
+  if (!isCachedPredictionSufficient(cached, settings)) return false;
+  if (state.hasCurrSig) swapFrameSignatures(state); // Preserve prevSig when timeCache hits without a fresh sig
   state.lastSampleMs = now;
   applySampleResult(
     state,
@@ -411,6 +374,7 @@ function tryApplyLoopCacheHit(
       latencyMs: 0,
     },
     now,
+    { fromCache: true },
   );
   return true;
 }
@@ -423,9 +387,9 @@ async function analyzeCapturedFrame(input: {
   now: number;
   frameTime: number;
   epoch: number;
-  loopKey: string | undefined;
+  timeKey: string | undefined;
 }): Promise<void> {
-  const { state, analyze, frameSrc, dataUrl, now, frameTime, epoch, loopKey } =
+  const { state, analyze, frameSrc, dataUrl, now, frameTime, epoch, timeKey } =
     input;
   const sentAt = performance.now();
   const response = await analyze({
@@ -437,29 +401,33 @@ async function analyzeCapturedFrame(input: {
     priority: "video",
     videoId: state.videoId,
   });
-  const rttMs = Math.max(10, performance.now() - sentAt);
-  state.ewmaLatencyMs =
-    state.ewmaLatencyMs > 0 ? state.ewmaLatencyMs * 0.7 + rttMs * 0.3 : rttMs;
+  const rttMs = Math.max(10, performance.now() - sentAt); // Only successful uncached replies update EWMA latency
+  state.ewmaLatencyMs = updateVideoEwmaLatency(state.ewmaLatencyMs, {
+    ok: response.ok,
+    cached: response.cached,
+    latencyMs: response.latencyMs,
+    rttMs,
+  });
 
-  // Skip stale frame results if playback moved or a seek incremented epoch
   const stale = isVideoFrameStale(
     Math.abs(state.video.currentTime - frameTime),
     state.video.playbackRate,
     rttMs,
     INFERENCE_TIMEOUT_MS,
   );
-  if (!(
-    !stale &&
-    response.ok &&
-    isVideoFrameStillValid(state, frameSrc, epoch)
-  )) {
-    // Advance timestamp on stale drops so slow playback never stalls in a drop loop
-    if (stale) state.lastAnalyzedMs = now;
+  if (!isVideoFrameStillValid(state, frameSrc, epoch)) return;
+  if (!response.ok) {
+    if (response.decision.shouldBlur)
+      applyDecision(state.video, response.decision);
+    return;
+  }
+  if (stale) {
+    state.lastAnalyzedMs = now;
     return;
   }
 
-  commitCapturedSignature(state);
-  applySampleResult(state, response, now, loopKey);
+  swapFrameSignatures(state);
+  applySampleResult(state, response, now, timeKey ? { timeKey } : undefined);
 }
 
 // Route DRM/EME videos directly to poster fallback instead of classifying black frames
@@ -471,64 +439,71 @@ function shouldBypassCapture(state: VideoState, frameSrc: string): boolean {
     return true;
   }
   if (!isDrmProtectedVideo(state.video)) return false;
-  if (frameSrc) state.taintedSrc = frameSrc;
-  state.options.onTaintedPoster?.(state.video);
+  markVideoTainted(state, frameSrc);
   return true;
 }
 
-// Draw video once onto OffscreenCanvas and derive the 16x16 signature from it (zero double readback)
-async function captureSamplePayload(
+function resolveCapturedPayload(
   state: VideoState,
+  captured: VideoPayloadResult,
+  frameSrc: string,
   now: number,
-): Promise<{ dataUrl?: string; skipped: boolean }> {
-  const offscreen = drawVideoFrameToOffscreen(state.video, state.canvas);
-  if (canSkipUnchangedFrame(state, now, offscreen ?? state.video)) {
-    return { skipped: true };
+): { dataUrl?: string; retryDelayMs?: number } {
+  if (captured.tainted) {
+    markVideoTainted(state, frameSrc);
+    return {};
   }
-  const dataUrl = offscreen
-    ? await encodeOffscreenFrame(offscreen, state.canvas)
-    : await captureVideoFrameAsync(state.video, state.canvas, state.ctx);
-  return dataUrl ? { dataUrl, skipped: false } : { skipped: false };
+  if (captured.cachedHit) {
+    applyCachedPrediction(state, captured.cachedHit, now);
+    return {};
+  }
+  if (captured.skipped) {
+    return captured.retryDelayMs ? { retryDelayMs: captured.retryDelayMs } : {}; // Retry paused black frames before locking
+  }
+  if (!captured.dataUrl) {
+    handleCaptureFailure(state, frameSrc, now);
+    return {};
+  }
+  return { dataUrl: captured.dataUrl };
 }
 
 async function sampleVideoFrame(
   state: VideoState,
   analyze: AnalyzeFn,
   now: number,
-): Promise<void> {
+): Promise<number | undefined> {
   const frameSrc = currentVideoSrc(state.video);
-  if (shouldBypassCapture(state, frameSrc)) return;
-  const loopKey = buildLoopCacheKey(state.video, frameSrc);
-  if (tryApplyLoopCacheHit(state, loopKey, now)) {
-    state.lastSampleMs = now;
-    return;
-  }
+  if (shouldBypassCapture(state, frameSrc)) return undefined;
+  const timeKey = buildVideoTimeCacheKey(state.video, frameSrc);
+  const timeHit = timeKey ? state.timeCache.get(timeKey) : undefined;
+  if (timeHit && applyCachedPrediction(state, timeHit, now)) return undefined;
 
-  // Guard against concurrent epochs and stale capture failures
   const epoch = state.epoch;
   state.inFlightEpoch = epoch;
   state.lastSampleMs = now;
   state.cachedArea = state.video.clientWidth * state.video.clientHeight;
   const frameTime = state.video.currentTime;
   try {
-    const captured = await captureSamplePayload(state, now);
-    if (captured.skipped) return;
-    if (!captured.dataUrl) {
-      handleCaptureFailure(state, frameSrc, now);
-      return;
-    }
-    if (!isVideoFrameStillValid(state, frameSrc, epoch)) return;
+    const captured = await captureVideoSamplePayload(
+      state,
+      state.options.getSettings(),
+      () => canSkipUnchangedFrame(state, now),
+    );
+    const resolved = resolveCapturedPayload(state, captured, frameSrc, now);
+    if (!resolved.dataUrl) return resolved.retryDelayMs;
+    if (!isVideoFrameStillValid(state, frameSrc, epoch)) return undefined;
     state.captureFailures = 0;
     await analyzeCapturedFrame({
       state,
       analyze,
       frameSrc,
-      dataUrl: captured.dataUrl,
+      dataUrl: resolved.dataUrl,
       now,
       frameTime,
       epoch,
-      loopKey,
+      timeKey,
     });
+    return undefined;
   } finally {
     if (state.inFlightEpoch === epoch) state.inFlightEpoch = undefined;
   }
@@ -542,44 +517,37 @@ interface TickPlan {
 // Schedule next tick using adaptive latency interval and scroll-container gating
 function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   if (isVideoInactiveState(state, settings.blurImages)) {
-    return { nextDelay: IDLE_CHECK_MS, shouldSample: false };
+    return { nextDelay: VIDEO_IDLE_CHECK_MS, shouldSample: false };
   }
   if (isScrollAffectingVideo(state.video)) {
-    return { nextDelay: SCROLL_SETTLE_MS, shouldSample: false };
+    return { nextDelay: VIDEO_SCROLL_SETTLE_MS, shouldSample: false };
   }
-
-  const targetFps = Math.max(
-    1,
-    resolveEffectiveFps(
-      state,
-      activeVideoStates,
-      settings.maxVideoFps,
-      SECONDARY_VIDEO_MAX_FPS,
-    ),
+  const targetFps = resolveEffectiveFps(
+    state,
+    activeVideoStates,
+    settings.maxVideoFps,
+    SECONDARY_VIDEO_MAX_FPS,
   );
-  const baseInterval = 1000 / targetFps;
-
-  // Scale interval with EWMA latency while capping at 2.5s so slow GPUs stay responsive
-  const adaptiveInterval =
-    state.ewmaLatencyMs > 0
-      ? Math.min(2500, Math.max(baseInterval, state.ewmaLatencyMs * 1.5))
-      : baseInterval;
-  if (state.inFlightEpoch === state.epoch) {
-    return { nextDelay: adaptiveInterval, shouldSample: false };
-  }
-
-  const waitMs = state.lastSampleMs + adaptiveInterval - performance.now();
-  return waitMs > 0
-    ? { nextDelay: waitMs, shouldSample: false }
-    : { nextDelay: adaptiveInterval, shouldSample: true };
+  const adaptiveInterval = computeAdaptiveVideoInterval(
+    targetFps,
+    state.ewmaLatencyMs,
+  );
+  return computeTickWait(
+    state.lastSampleMs,
+    adaptiveInterval,
+    state.inFlightEpoch === state.epoch,
+    performance.now(),
+  );
 }
 
 async function processTick(state: VideoState): Promise<void> {
-  let nextDelay = IDLE_CHECK_MS;
+  let nextDelay = VIDEO_IDLE_CHECK_MS;
+  let keepScheduling = true;
   try {
     const { video, options } = state;
     if (!video.isConnected) {
       activeVideoStates.delete(state);
+      keepScheduling = false;
       return;
     }
 
@@ -587,41 +555,36 @@ async function processTick(state: VideoState): Promise<void> {
     if (!options.isSiteActive() || !settings.blurVideos) {
       state.isBlurred = false;
       clearBlur(video);
+      keepScheduling = false;
       return;
     }
 
     const plan = planTick(state, settings);
     nextDelay = plan.nextDelay;
     if (plan.shouldSample) {
-      await sampleVideoFrame(state, options.analyze, performance.now());
-      nextDelay = Math.max(
-        0,
-        state.lastSampleMs + plan.nextDelay - performance.now(),
+      const retryDelay = await sampleVideoFrame(
+        state,
+        options.analyze,
+        performance.now(),
       );
+      nextDelay =
+        retryDelay ??
+        Math.max(0, state.lastSampleMs + plan.nextDelay - performance.now());
     }
   } catch (error) {
     console.warn("[GazeGuard] Video tick failed:", error);
   } finally {
-    scheduleNextTick(state, nextDelay);
+    if (keepScheduling) scheduleNextTick(state, nextDelay);
   }
 }
 
 // Reset stale tracks, streaks, and caches on source swaps or seeks
 function resetForNewVideoSource(state: VideoState): void {
-  state.epoch += 1;
+  resetVideoTemporalFields(state);
   state.lastSrc = currentVideoSrc(state.video);
   state.taintedSrc = undefined;
-  state.tracks = [];
-  state.loopCache.clear();
-  state.positiveStreak = 0;
-  state.negativeStreak = 0;
-  state.lastResponse = undefined;
-  state.isBlurred = false;
-  state.initialSampled = false;
-  state.hasPrevSig = false;
-  state.hasCurrSig = false;
-  state.captureFailures = 0;
-  state.blackFrameStreak = 0;
+  state.hasPlayed = false;
+  state.posterFailed = false;
   clearAndResetCanvases(state);
 
   const settings = state.options.getSettings();
@@ -629,47 +592,54 @@ function resetForNewVideoSource(state: VideoState): void {
     resetElementBlurState(state.video);
     markPendingBlur(state.video, settings);
   }
-  if (state.visible && state.video.isConnected) {
-    scheduleNextTick(state, 0);
-  }
+  if (state.visible && state.video.isConnected) scheduleNextTick(state, 0);
 }
 
-// Attach playback, seek, and Picture-in-Picture lifecycle listeners
+// Attach playback, pause, seek, readiness, and Picture-in-Picture lifecycle listeners
 function attachVideoListeners(state: VideoState): void {
   const { video } = state;
-  const triggerImmediateSample = (): void => {
-    if (state.initialSampled && performance.now() - state.lastSampleMs < 250) {
-      return;
-    }
+  const wake = (): void => {
     state.initialSampled = false;
     state.hasPrevSig = false;
     state.captureFailures = 0;
     if (state.visible && video.isConnected) scheduleNextTick(state, 0);
   };
-
+  const wakeIfPaused = (): void => {
+    if (
+      video.paused &&
+      (!state.initialSampled || state.blackPausedRetries > 0) &&
+      state.visible &&
+      video.isConnected
+    ) {
+      scheduleNextTick(state, 0);
+    }
+  };
+  const markPlayed = (): void => {
+    state.hasPlayed = true;
+    wake();
+  };
   video.addEventListener("emptied", () => {
     resetForNewVideoSource(state);
   });
   video.addEventListener("loadeddata", () => {
     state.cachedArea = video.clientWidth * video.clientHeight;
-    if (currentVideoSrc(video) === state.lastSrc) {
-      triggerImmediateSample();
-    } else {
-      resetForNewVideoSource(state);
-    }
+    if (currentVideoSrc(video) === state.lastSrc) wake();
+    else resetForNewVideoSource(state);
   });
+  video.addEventListener("canplay", wakeIfPaused);
+  video.addEventListener("resize", wakeIfPaused);
   video.addEventListener("seeked", () => {
-    // Clear stale tracks and increment epoch on seek so older responses are ignored
-    state.epoch += 1;
-    state.tracks = [];
-    state.blackFrameStreak = 0;
-    state.positiveStreak = 0;
-    state.negativeStreak = 0;
-    state.lastResponse = undefined;
-    triggerImmediateSample();
+    clearRegionOverlays(video); // Drop stale boxes immediately on seek
+    resetVideoTemporalFields(state, false);
+    if (state.visible && video.isConnected) scheduleNextTick(state, 0);
   });
-  video.addEventListener("play", triggerImmediateSample);
-  video.addEventListener("playing", triggerImmediateSample);
+  video.addEventListener("pause", () => {
+    state.epoch += 1;
+    state.lastSampleMs = 0;
+    wake();
+  });
+  video.addEventListener("play", markPlayed);
+  video.addEventListener("playing", markPlayed);
   video.addEventListener("enterpictureinpicture", () => {
     exitPiPIfBlurred(state);
   });
@@ -683,20 +653,46 @@ export function isVideoActivelyTracked(video: HTMLVideoElement): boolean {
 export function resetVideoForRescan(video: HTMLVideoElement): void {
   const state = trackers.get(video);
   if (!state) return;
-  state.epoch += 1;
-  state.loopCache.clear();
-  state.blackFrameStreak = 0;
-  state.isBlurred = false;
-  state.positiveStreak = 0;
-  state.negativeStreak = 0;
-  state.hasPrevSig = false;
-  state.hasCurrSig = false;
-  state.initialSampled = false;
-  state.lastResponse = undefined;
-  state.tracks = [];
-  if (state.visible && video.isConnected) {
-    scheduleNextTick(state, 0);
+  resetVideoTemporalFields(state);
+  if (state.visible && video.isConnected) scheduleNextTick(state, 0);
+}
+
+export function wakeTrackedVideos(): void {
+  for (const state of activeVideoStates) {
+    if (!state.video.isConnected) {
+      activeVideoStates.delete(state);
+      continue;
+    }
+    if (state.visible) scheduleNextTick(state, 0);
   }
+}
+
+export function notifyVideoPosterFailed(video: HTMLVideoElement): void {
+  const state = trackers.get(video);
+  if (!state) return;
+  state.posterFailed = true;
+  if (state.visible && video.isConnected) scheduleNextTick(state, 0);
+}
+
+// Seed an immediate preview decision from a cached thumbnail before the first video frame decodes
+export function seedVideoPreDetection(
+  video: HTMLVideoElement,
+  cached: CachedPrediction,
+): void {
+  const state = trackers.get(video);
+  if (!state || state.initialSampled || state.lastResponse) return;
+  const settings = state.options.getSettings();
+  if (!state.options.isSiteActive() || !settings.blurVideos) return;
+  const decision = evaluatePrediction(cached.raw, settings);
+  state.lastResponse = {
+    ok: true,
+    decision,
+    raw: cached.raw,
+    stagesRun: cached.stagesRun,
+    cached: true,
+    latencyMs: 0,
+  };
+  applyDecision(video, decision, cached.raw, cached.stagesRun);
 }
 
 function toLoopOptions(o: TrackVideoOptions): VideoLoopOptions {
@@ -724,7 +720,7 @@ function resumeTrackedVideo(
     return;
   }
   activeVideoStates.delete(existing);
-  clearScheduledTick(existing);
+  clearVideoTimers(existing);
 }
 
 // Start or resume tracking for one video element while pruning detached entries
@@ -772,11 +768,15 @@ export function trackVideoElement(options: TrackVideoOptions): void {
     negativeStreak: 0,
     captureFailures: 0,
     blackFrameStreak: 0,
+    blackPausedRetries: 0,
+    hasPlayed: !options.video.paused || options.video.currentTime > 0,
+    posterFailed: false,
     initialSampled: false,
     timer: undefined,
     rvfcHandle: undefined,
     tracks: [],
-    loopCache: new Map(),
+    timeCache: new Map(),
+    sigCache: [],
   };
 
   // Attach lifecycle listeners and kick off immediate first-frame sampling
