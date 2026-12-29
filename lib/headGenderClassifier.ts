@@ -62,7 +62,7 @@ function getHeadBatchBuffer(bucket: number): Float32Array {
   return headBatchBuffer.subarray(0, needed);
 }
 
-// Lazily load and cache the local MobileNetV4 FP32 FairFace gender ONNX session
+// Lazily load and cache the local MobileNetV4 FP16 FairFace gender ONNX session
 export function getHeadGenderSession(): Promise<ort.InferenceSession> {
   headSessionPromise ??= createOrtSession("/models/gender_head.onnx").catch(
     (error: unknown) => {

@@ -2,6 +2,8 @@
 
 import * as ort from "onnxruntime-web/jspi";
 
+import { upcastOnnxFp16ToFp32 } from "./onnxFp32.ts";
+
 const GENDER_INPUT_SIZE = 96;
 
 // Match InsightFace attribute.py 1.5x face scale so forehead, hair, and hijab remain visible
@@ -86,17 +88,18 @@ function getCropSurface(): CanvasRenderingContext2D {
 
 let ortCreateQueue: Promise<unknown> = Promise.resolve();
 let ortRunQueue: Promise<unknown> = Promise.resolve();
-let webGpuAvailablePromise: Promise<boolean> | undefined;
+export type WebGpuMode = "f16" | "fp32" | "none";
+let webGpuModePromise: Promise<WebGpuMode> | undefined;
 
 interface WebGpuAdapterLike {
   features?: { has: (feature: string) => boolean };
 }
 
-// Require WebGPU shader-f16 support because all bundled ONNX models use FP16 weights
-export function hasWebGpu(): Promise<boolean> {
-  webGpuAvailablePromise ??= (async () => {
+// Detect native f16 WebGPU, fp32 WebGPU (via in-memory upcast), or CPU WASM fallback
+export function getWebGpuMode(): Promise<WebGpuMode> {
+  webGpuModePromise ??= (async (): Promise<WebGpuMode> => {
     stripWindowsWebGpuPowerPreference();
-    if (!("gpu" in navigator)) return false;
+    if (!("gpu" in navigator)) return "none";
     try {
       const gpu = (
         navigator as unknown as {
@@ -104,42 +107,62 @@ export function hasWebGpu(): Promise<boolean> {
         }
       ).gpu;
       const adapter = await gpu.requestAdapter();
-      return Boolean(adapter?.features?.has("shader-f16"));
+      if (!adapter) return "none";
+      return adapter.features?.has("shader-f16") ? "f16" : "fp32";
     } catch {
-      return false;
+      return "none";
     }
   })();
-  return webGpuAvailablePromise;
+  return webGpuModePromise;
+}
+
+export async function hasWebGpu(): Promise<boolean> {
+  return (await getWebGpuMode()) !== "none";
 }
 
 function createWithProviders(
-  modelUrl: string,
+  source: string | Uint8Array,
   executionProviders: readonly string[],
 ): Promise<ort.InferenceSession> {
-  return ort.InferenceSession.create(modelUrl, {
+  return ort.InferenceSession.create(source as string, {
     executionProviders,
     graphOptimizationLevel: "all",
     logSeverityLevel: 3,
   });
 }
 
-// Create an ONNX session on WebGPU (when f16-capable), falling back cleanly to WASM on any GPU failure
+async function loadFp32ModelBytes(modelUrl: string): Promise<Uint8Array> {
+  const response = await fetch(modelUrl);
+  if (!response.ok) {
+    throw new Error(
+      `Failed to fetch model ${modelUrl}: ${String(response.status)}`,
+    );
+  }
+  return upcastOnnxFp16ToFp32(new Uint8Array(await response.arrayBuffer()));
+}
+
+// Create an ONNX session on f16 WebGPU, upcasted fp32 WebGPU, or WASM fallback on any GPU failure
 export function createOrtSession(
   modelPath: string,
 ): Promise<ort.InferenceSession> {
   const task = ortCreateQueue.then(async () => {
-    const useWebGpu = await hasWebGpu();
+    const mode = await getWebGpuMode();
     ensureOrtWasmEnv();
     const modelUrl = browser.runtime.getURL(
       modelPath as Parameters<typeof browser.runtime.getURL>[0],
     );
-    if (!useWebGpu) return createWithProviders(modelUrl, ["wasm"]);
+    if (mode === "none") return createWithProviders(modelUrl, ["wasm"]);
+    const source =
+      mode === "fp32" ? await loadFp32ModelBytes(modelUrl) : modelUrl;
     try {
-      return await createWithProviders(modelUrl, ["webgpu", "wasm"]);
+      return await createWithProviders(source, ["webgpu", "wasm"]);
     } catch (error: unknown) {
-      console.warn("ort: WebGPU session failed, falling back to WASM", error);
-      webGpuAvailablePromise = Promise.resolve(false);
-      return createWithProviders(modelUrl, ["wasm"]);
+      console.warn(
+        `ort: WebGPU (${mode}) session failed, falling back to WASM`,
+        error,
+      );
+      webGpuModePromise = Promise.resolve("none");
+      return createWithProviders(source, ["wasm"]);
     }
   });
   ortCreateQueue = task.catch((error: unknown) => {
@@ -161,7 +184,7 @@ export function runOrtSession(
   feeds: Record<string, ort.Tensor>,
 ): Promise<ort.InferenceSession.OnnxValueMapType> {
   const task = ortRunQueue.then(async () => {
-    if (!(await hasWebGpu())) await yieldToExtensionUi();
+    if ((await getWebGpuMode()) === "none") await yieldToExtensionUi();
     return session.run(feeds);
   });
   ortRunQueue = task.catch((error: unknown) => {
