@@ -1,6 +1,7 @@
 // Full-element blur, text-safe background covers, Shadow DOM styling, region overlays, and reveal.
 
 import {
+  type AncestorMeta,
   buildBlurCss,
   buildPreloadCssText,
   CLASS_BG_COVER,
@@ -12,9 +13,13 @@ import {
   CLASS_REGION_OVERLAY,
   CLASS_REVEALED,
   computeRenderedContentBox,
+  computeVisibleClipRect,
+  ensureRootNode,
   extractOverlayStyleMeta,
   insetPixelRect,
+  inspectAncestorMeta,
   mergeOverlappingRegions,
+  OVERLAY_FIXED_ROOT_ID,
   OVERLAY_ROOT_ID,
   type OverlayStyleMeta,
   type PixelRect,
@@ -47,15 +52,17 @@ export {
   CLASS_REGION_OVERLAY,
   computeRenderedContentBox,
   mergeOverlappingRegions,
+  OVERLAY_FIXED_ROOT_ID,
   OVERLAY_ROOT_ID,
 } from "./blurStyles.ts";
 
 const PRUNE_THRESHOLD = 250;
-const CLIP_OVERFLOW_MODES = new Set(["hidden", "clip", "scroll", "auto"]);
+const VIEWPORT_MARGIN_PX = 240;
 
 interface RegionRecord {
   regions: NormalizedBox[];
   overlays: HTMLDivElement[];
+  usesFixed: boolean;
 }
 
 // Weak and bounded registries tracking blurred elements, Shadow DOMs, and fullscreen fallbacks
@@ -66,7 +73,7 @@ const regionRecords = new Map<MediaElement, RegionRecord>();
 const fullscreenFallbackVideos = new Set<HTMLVideoElement>();
 const hoverAttached = new WeakSet<MediaElement>();
 const hoverTimers = new WeakMap<MediaElement, ReturnType<typeof setTimeout>>();
-let clipAncestorsCache = new WeakMap<MediaElement, HTMLElement[]>();
+let ancestorMetaCache = new WeakMap<MediaElement, AncestorMeta>();
 let objectFitCache = new WeakMap<MediaElement, OverlayStyleMeta>();
 
 let activeHoverDelayMs = 650;
@@ -77,84 +84,52 @@ let trackedAddsSincePrune = 0;
 let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
-let overlayRoot: HTMLDivElement | undefined;
+let docOverlayRoot: HTMLDivElement | undefined;
+let fixedOverlayRoot: HTMLDivElement | undefined;
 
-// Mount overlays inside non-replaced fullscreen containers (videos use native fallback below)
-function getOverlayHost(): HTMLElement {
+function getOverlayRoot(usesFixed: boolean): HTMLDivElement {
   const fs = document.fullscreenElement;
-  return fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement)
-    ? fs
-    : document.documentElement;
-}
-
-function getOverlayRoot(): HTMLDivElement {
-  const host = getOverlayHost();
-  if (overlayRoot?.isConnected) {
-    if (overlayRoot.parentElement !== host) host.append(overlayRoot);
-    return overlayRoot;
+  if (
+    usesFixed ||
+    (fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement))
+  ) {
+    const host =
+      fs instanceof HTMLElement && !(fs instanceof HTMLVideoElement)
+        ? fs
+        : document.documentElement;
+    fixedOverlayRoot = ensureRootNode(
+      fixedOverlayRoot,
+      OVERLAY_FIXED_ROOT_ID,
+      host,
+    );
+    return fixedOverlayRoot;
   }
-  const existing = document.querySelector(`#${OVERLAY_ROOT_ID}`);
-  overlayRoot =
-    existing instanceof HTMLDivElement
-      ? existing
-      : document.createElement("div");
-  overlayRoot.id = OVERLAY_ROOT_ID;
-  host.append(overlayRoot);
-  return overlayRoot;
+  docOverlayRoot = ensureRootNode(
+    docOverlayRoot,
+    OVERLAY_ROOT_ID,
+    document.documentElement,
+  );
+  return docOverlayRoot;
 }
 
-// Walk across open ShadowRoot host boundaries so overlays clip cleanly inside shadow trees
-function nextAncestorElement(node: Element): HTMLElement | undefined {
-  if (node.parentElement) return node.parentElement;
-  const root = node.getRootNode();
-  return root instanceof ShadowRoot && root.host instanceof HTMLElement
-    ? root.host
-    : undefined;
-}
-
-function findClipAncestors(element: MediaElement): HTMLElement[] {
-  const cached = clipAncestorsCache.get(element);
+function findAncestorMeta(element: MediaElement): AncestorMeta {
+  const cached = ancestorMetaCache.get(element);
   if (cached) return cached;
-
-  const ancestors: HTMLElement[] = [];
-  let parent = nextAncestorElement(element);
-  for (let depth = 0; parent && depth < 48; depth += 1) {
-    const style = getComputedStyle(parent);
-    if (
-      CLIP_OVERFLOW_MODES.has(style.overflowX) ||
-      CLIP_OVERFLOW_MODES.has(style.overflowY)
-    ) {
-      ancestors.push(parent);
-    }
-    parent = nextAncestorElement(parent);
-  }
-  clipAncestorsCache.set(element, ancestors);
-  return ancestors;
+  const meta = inspectAncestorMeta(element);
+  ancestorMetaCache.set(element, meta);
+  return meta;
 }
 
-// Clip against overflow ancestors inside the active fullscreen subtree only
-function getVisibleClipRect(element: MediaElement, rect: DOMRect): PixelRect {
-  let left = Math.max(0, rect.left);
-  let top = Math.max(0, rect.top);
-  let right = Math.min(window.innerWidth, rect.right);
-  let bottom = Math.min(window.innerHeight, rect.bottom);
-  const fsEl = document.fullscreenElement;
-
-  for (const parent of findClipAncestors(element)) {
-    if (fsEl && !fsEl.contains(parent)) break;
-    const pRect = parent.getBoundingClientRect();
-    left = Math.max(left, pRect.left);
-    top = Math.max(top, pRect.top);
-    right = Math.min(right, pRect.right);
-    bottom = Math.min(bottom, pRect.bottom);
-  }
-
-  return {
-    left,
-    top,
-    width: Math.max(0, right - left),
-    height: Math.max(0, bottom - top),
-  };
+function getVisibleClipRect(
+  element: MediaElement,
+  rect: DOMRect,
+  usesFixed: boolean,
+): PixelRect {
+  return computeVisibleClipRect(
+    findAncestorMeta(element).clipAncestors,
+    rect,
+    usesFixed,
+  );
 }
 
 // Hide overlays when hidden by CSS visibility, offscreen, native-video fullscreen, or revealed
@@ -195,10 +170,10 @@ function isOutsideViewport(
   return (
     rect.width < 8 ||
     rect.height < 8 ||
-    rect.bottom < 0 ||
-    rect.top > viewportHeight ||
-    rect.right < 0 ||
-    rect.left > viewportWidth
+    rect.bottom < -VIEWPORT_MARGIN_PX ||
+    rect.top > viewportHeight + VIEWPORT_MARGIN_PX ||
+    rect.right < -VIEWPORT_MARGIN_PX ||
+    rect.left > viewportWidth + VIEWPORT_MARGIN_PX
   );
 }
 
@@ -243,6 +218,8 @@ interface OverlayMeasurement {
   clipRect: PixelRect;
   mirroredX: boolean;
   hidden: boolean;
+  originLeft: number;
+  originTop: number;
 }
 
 // Position each overlay within the element's rendered, mirrored, and clipped bounds
@@ -255,44 +232,69 @@ function positionRegionRecord(item: OverlayMeasurement): void {
 
 const overlayMeasurements: OverlayMeasurement[] = [];
 
-// Batch all DOM geometry reads before style writes to prevent layout thrashing
-function syncAllOverlays(): void {
-  syncRafId = 0;
+function measureOverlayRecord(
+  element: MediaElement,
+  record: RegionRecord,
+  viewport: { width: number; height: number },
+  docRect: DOMRect | undefined,
+): OverlayMeasurement | undefined {
+  const rect = element.getBoundingClientRect();
+
+  // Reject far off-screen records before clip, visibility, and object-fit reads
+  if (isOutsideViewport(rect, viewport.width, viewport.height)) {
+    if (record.usesFixed) hideOverlays(record);
+    return undefined;
+  }
+  const clipRect = getVisibleClipRect(element, rect, record.usesFixed);
+  const { contentRect, mirroredX } = resolveMediaContentRect(element, rect);
+  return {
+    element,
+    record,
+    rect,
+    contentRect,
+    clipRect,
+    mirroredX,
+    hidden: isElementHiddenForOverlay(element, rect, clipRect),
+    originLeft: record.usesFixed ? 0 : (docRect?.left ?? 0),
+    originTop: record.usesFixed ? 0 : (docRect?.top ?? 0),
+  };
+}
+
+// Batch DOM geometry reads before style writes; doc-flow overlays use invariant doc coordinates
+function syncOverlays(onlyFixed: boolean): void {
+  if (!onlyFixed) syncRafId = 0;
   if (regionRecords.size === 0) return;
-  const viewportWidth = window.innerWidth;
-  const viewportHeight = window.innerHeight;
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  const docRect = onlyFixed
+    ? undefined
+    : getOverlayRoot(false).getBoundingClientRect();
   const measurements = overlayMeasurements;
   measurements.length = 0;
 
   for (const [element, record] of regionRecords) {
+    if (onlyFixed && !record.usesFixed) continue;
     if (!element.isConnected) {
       clearRegionOverlays(element);
       continue;
     }
-    const rect = element.getBoundingClientRect();
-
-    // Reject off-screen records before clip, visibility, and object-fit reads
-    if (isOutsideViewport(rect, viewportWidth, viewportHeight)) {
-      hideOverlays(record);
-      continue;
-    }
-    const clipRect = getVisibleClipRect(element, rect);
-    const { contentRect, mirroredX } = resolveMediaContentRect(element, rect);
-    measurements.push({
-      element,
-      record,
-      rect,
-      contentRect,
-      clipRect,
-      mirroredX,
-      hidden: isElementHiddenForOverlay(element, rect, clipRect),
-    });
+    const item = measureOverlayRecord(element, record, viewport, docRect);
+    if (item) measurements.push(item);
   }
 
   for (const item of measurements) {
     positionRegionRecord(item);
   }
   measurements.length = 0;
+}
+
+function syncAllOverlays(): void {
+  syncOverlays(false);
+}
+
+function handleScrollSync(): void {
+  // Doc-flow overlays scroll on the GPU compositor with zero JS; sync fixed/container overlays inline
+  syncOverlays(true);
+  scheduleOverlaySync();
 }
 
 function scheduleOverlaySync(): void {
@@ -326,11 +328,14 @@ function syncFullscreenVideoFallbacks(): void {
 
 function handleFullscreenChange(): void {
   objectFitCache = new WeakMap();
-  clipAncestorsCache = new WeakMap();
+  ancestorMetaCache = new WeakMap();
   syncFullscreenVideoFallbacks();
-  if (overlayRoot?.isConnected) {
-    const host = getOverlayHost();
-    if (overlayRoot.parentElement !== host) host.append(overlayRoot);
+  for (const [element, record] of regionRecords) {
+    const nextFixed = findAncestorMeta(element).usesFixed;
+    if (nextFixed === record.usesFixed) continue;
+    record.usesFixed = nextFixed;
+    const targetRoot = getOverlayRoot(nextFixed);
+    for (const overlay of record.overlays) targetRoot.append(overlay);
   }
   scheduleOverlaySync();
 }
@@ -341,11 +346,11 @@ function handleResizeChange(entries?: readonly ResizeObserverEntry[]): void {
     for (const entry of entries) {
       const target = entry.target as MediaElement;
       objectFitCache.delete(target);
-      clipAncestorsCache.delete(target);
+      ancestorMetaCache.delete(target);
     }
   } else {
     objectFitCache = new WeakMap();
-    clipAncestorsCache = new WeakMap();
+    ancestorMetaCache = new WeakMap();
   }
   scheduleOverlaySync();
 }
@@ -353,7 +358,7 @@ function handleResizeChange(entries?: readonly ResizeObserverEntry[]): void {
 function ensureOverlayListeners(): void {
   if (listenersAttached) return;
   listenersAttached = true;
-  globalThis.addEventListener("scroll", scheduleOverlaySync, {
+  globalThis.addEventListener("scroll", handleScrollSync, {
     passive: true,
     capture: true,
   });
@@ -459,10 +464,14 @@ function applyRegionOverlays(
   resizeObserver?.unobserve(element);
 
   const mergedRegions = mergeOverlappingRegions(regions);
-  const root = getOverlayRoot();
+  const { usesFixed } = findAncestorMeta(element);
+  const root = getOverlayRoot(usesFixed);
   const previous = regionRecords.get(element)?.overlays ?? [];
   const overlays = syncOverlayNodes(root, previous, mergedRegions.length);
-  regionRecords.set(element, { regions: mergedRegions, overlays });
+  for (const overlay of overlays) {
+    if (overlay.parentElement !== root) root.append(overlay);
+  }
+  regionRecords.set(element, { regions: mergedRegions, overlays, usesFixed });
   element.classList.add(CLASS_REGION_BLUR);
   if (
     element instanceof HTMLVideoElement &&

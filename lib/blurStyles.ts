@@ -7,6 +7,7 @@ import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 export const STYLE_ID = "gazeguard-style";
 export const PRELOAD_STYLE_ID = "gazeguard-preload-style";
 export const OVERLAY_ROOT_ID = "gazeguard-overlay-root";
+export const OVERLAY_FIXED_ROOT_ID = "gazeguard-fixed-overlay-root";
 export const CLASS_BLUR = "gg-blur";
 export const CLASS_BG_COVER = "gg-bg-cover";
 export const CLASS_REGION_BLUR = "gg-region-blur";
@@ -176,6 +177,16 @@ ${pendingRule}
   transition: filter 0.14s ease !important;
 }
 #${OVERLAY_ROOT_ID} {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 0 !important;
+  height: 0 !important;
+  pointer-events: none !important;
+  z-index: ${OVERLAY_TOKENS.overlayZIndex} !important;
+  overflow: visible !important;
+}
+#${OVERLAY_FIXED_ROOT_ID} {
   position: fixed !important;
   inset: 0 !important;
   pointer-events: none !important;
@@ -183,11 +194,14 @@ ${pendingRule}
   overflow: hidden !important;
 }
 .${CLASS_REGION_OVERLAY} {
-  position: fixed !important;
+  position: absolute !important;
   top: 0 !important;
   left: 0 !important;
   pointer-events: none !important;${regionBody}
   will-change: transform !important;
+}
+#${OVERLAY_FIXED_ROOT_ID} .${CLASS_REGION_OVERLAY} {
+  position: fixed !important;
 }
 ${hoverRule}
 `;
@@ -457,6 +471,8 @@ export interface OverlayMeasurement {
   clipRect: PixelRect;
   mirroredX: boolean;
   hidden: boolean;
+  originLeft?: number;
+  originTop?: number;
 }
 
 // Compute clipped, mirrored overlay coordinates and commit changed CSS geometry only
@@ -493,11 +509,116 @@ export function positionSingleOverlay(
     if (overlay.style.display !== "none") overlay.style.display = "none";
     return;
   }
+  const ox = item.originLeft ?? 0;
+  const oy = item.originTop ?? 0;
   if (overlay.style.display !== "block") overlay.style.display = "block";
   writeOverlayStyle(
     overlay,
-    `translate3d(${left.toFixed(2)}px, ${top.toFixed(2)}px, 0)`,
+    `translate3d(${(left - ox).toFixed(2)}px, ${(top - oy).toFixed(2)}px, 0)`,
     `${width.toFixed(2)}px`,
     `${height.toFixed(2)}px`,
   );
+}
+
+const CLIP_OVERFLOW_MODES = new Set(["hidden", "clip", "scroll", "auto"]);
+const SCROLL_OVERFLOW_MODES = new Set(["scroll", "auto"]);
+
+export interface AncestorMeta {
+  clipAncestors: HTMLElement[];
+  usesFixed: boolean;
+}
+
+// Mount or reuse an overlay root container under host
+export function ensureRootNode(
+  current: HTMLDivElement | undefined,
+  id: string,
+  host: HTMLElement,
+): HTMLDivElement {
+  if (current?.isConnected) {
+    if (current.parentElement !== host) host.append(current);
+    return current;
+  }
+  const existing = document.querySelector(`#${id}`);
+  const root =
+    existing instanceof HTMLDivElement
+      ? existing
+      : document.createElement("div");
+  root.id = id;
+  host.append(root);
+  return root;
+}
+
+// Walk across open ShadowRoot host boundaries so overlays clip cleanly inside shadow trees
+export function nextAncestorElement(node: Element): HTMLElement | undefined {
+  if (node.parentElement) return node.parentElement;
+  const root = node.getRootNode();
+  return root instanceof ShadowRoot && root.host instanceof HTMLElement
+    ? root.host
+    : undefined;
+}
+
+function isFixedOrScrollContainer(
+  parent: HTMLElement,
+  style: CSSStyleDeclaration,
+): boolean {
+  return (
+    style.position === "fixed" ||
+    style.position === "sticky" ||
+    (parent !== document.documentElement &&
+      (SCROLL_OVERFLOW_MODES.has(style.overflowX) ||
+        SCROLL_OVERFLOW_MODES.has(style.overflowY)))
+  );
+}
+
+// Detect clip ancestors and whether an element scrolls with a fixed/sticky/inner container
+export function inspectAncestorMeta(element: Element): AncestorMeta {
+  const clipAncestors: HTMLElement[] = [];
+  const elStyle = getComputedStyle(element);
+  let usesFixed =
+    elStyle.position === "fixed" ||
+    elStyle.position === "sticky" ||
+    (document.fullscreenElement instanceof HTMLElement &&
+      !(document.fullscreenElement instanceof HTMLVideoElement));
+  let parent = nextAncestorElement(element);
+  for (let depth = 0; parent && depth < 48; depth += 1) {
+    const style = getComputedStyle(parent);
+    if (
+      CLIP_OVERFLOW_MODES.has(style.overflowX) ||
+      CLIP_OVERFLOW_MODES.has(style.overflowY)
+    ) {
+      clipAncestors.push(parent);
+    }
+    if (isFixedOrScrollContainer(parent, style)) usesFixed = true;
+    parent = nextAncestorElement(parent);
+  }
+  return { clipAncestors, usesFixed };
+}
+
+// Clip doc-flow overlays to overflow ancestors only (viewport clips naturally on the GPU)
+export function computeVisibleClipRect(
+  clipAncestors: readonly HTMLElement[],
+  rect: DOMRect,
+  usesFixed: boolean,
+): PixelRect {
+  let left = usesFixed ? Math.max(0, rect.left) : rect.left;
+  let top = usesFixed ? Math.max(0, rect.top) : rect.top;
+  let right = usesFixed ? Math.min(window.innerWidth, rect.right) : rect.right;
+  let bottom = usesFixed
+    ? Math.min(window.innerHeight, rect.bottom)
+    : rect.bottom;
+  const fsEl = document.fullscreenElement;
+  for (const parent of clipAncestors) {
+    if (fsEl && !fsEl.contains(parent)) break;
+    const pRect = parent.getBoundingClientRect();
+    left = Math.max(left, pRect.left);
+    top = Math.max(top, pRect.top);
+    right = Math.min(right, pRect.right);
+    bottom = Math.min(bottom, pRect.bottom);
+  }
+  return {
+    left,
+    top,
+    width: Math.max(0, right - left),
+    height: Math.max(0, bottom - top),
+  };
 }
