@@ -2,7 +2,11 @@
 
 // Centralized imports for ORT classifiers, Wholebody34 detection, scheduling, and caching
 import { evaluateFaces, evaluatePrediction } from "./classifier.ts";
-import { INFERENCE_TIMEOUT_MS, ZERO_NSFW } from "./constants.ts";
+import {
+  INFERENCE_TIMEOUT_MS,
+  VIDEO_INFERENCE_TIMEOUT_MS,
+  ZERO_NSFW,
+} from "./constants.ts";
 import { hasWebGpu, retryWebGpuProbe } from "./genderClassifier.ts";
 import {
   PRIORITY_PREFETCH,
@@ -122,6 +126,7 @@ export function classifyNsfwBatch(
 export async function withInferenceTimeout<T>(
   task: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   onTimeout?: () => void,
+  timeoutMs = INFERENCE_TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
   const timeout = Promise.withResolvers<never>();
@@ -129,7 +134,7 @@ export async function withInferenceTimeout<T>(
     controller.abort();
     onTimeout?.();
     timeout.reject(new Error("Inference timed out"));
-  }, INFERENCE_TIMEOUT_MS);
+  }, timeoutMs);
   try {
     const work = typeof task === "function" ? task(controller.signal) : task;
     return await Promise.race([work, timeout.promise]);
@@ -325,6 +330,7 @@ function startDeduplicatedInference(
     () => {
       cancelled = true;
     },
+    cacheable ? INFERENCE_TIMEOUT_MS : VIDEO_INFERENCE_TIMEOUT_MS,
   ).finally(() => {
     if (cacheable && inFlightRequests.get(flightKey) === pending) {
       inFlightRequests.delete(flightKey);
@@ -336,7 +342,7 @@ function startDeduplicatedInference(
 
 // Media load failures have no pixels to judge; every inference/runtime failure must blur
 const MEDIA_LOAD_ERROR_RE =
-  /decode|fetch|unsupported media|createImageBitmap|image load|canvas context/i;
+  /bitmap decode|fetch|unsupported media|createImageBitmap|image load/i;
 
 export function shouldProtectOnError(error: string): boolean {
   return !MEDIA_LOAD_ERROR_RE.test(error);

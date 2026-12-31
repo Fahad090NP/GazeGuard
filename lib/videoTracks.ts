@@ -190,8 +190,8 @@ export function updateVideoTracks(
 }
 
 export const MAX_VIDEO_SIG_CACHE = 24;
-const SIG_CACHE_MEAN_THRESHOLD = 3.5;
-const SIG_CACHE_BLOCK_THRESHOLD = 10;
+const SIG_CACHE_MEAN_THRESHOLD = 2.5;
+const SIG_CACHE_BLOCK_THRESHOLD = 5;
 
 export interface VideoSigCacheEntry {
   sig: Uint8Array;
@@ -211,7 +211,7 @@ export function buildVideoTimeCacheKey(
     !Number.isFinite(video.currentTime) ||
     video.currentTime < 0
     ? undefined
-    : `${frameSrc}@${String(Math.floor(video.currentTime * 4))}`;
+    : `${frameSrc}@${String(Math.round(video.currentTime * 20))}`;
 }
 
 // Look up a visually matching frame in the bounded 16x16 luma signature cache
@@ -244,7 +244,7 @@ export function storeVideoSigCache(
   const copy = new Uint8Array(currSig);
   for (const entry of entries) {
     const stats = computeFrameDiffStats(entry.sig, copy);
-    if (stats.meanDiff < 2 && stats.maxBlockDiff < 6) {
+    if (stats.meanDiff < 0.8 && stats.maxBlockDiff < 3) {
       entry.sig = copy;
       entry.prediction = prediction;
       return;
@@ -405,7 +405,7 @@ export function isVideoFrameStale(
 ): boolean {
   if (rttMs > timeoutMs + 500) return true;
   const maxDrift =
-    Math.max(0.5, (rttMs / 1000) * 1.6) * Math.max(1, playbackRate);
+    Math.max(0.35, Math.min(rttMs, 4000) / 1000) * Math.max(1, playbackRate);
   return mediaDrift > maxDrift;
 }
 
@@ -533,17 +533,17 @@ export function exitPiPIfBlurredVideo(
 
 // Sampling intervals, localized motion & scene-cut thresholds, and cache bounds
 export const VIDEO_IDLE_CHECK_MS = 1000;
-export const FRAME_DIFF_SKIP_MEAN = 4.5;
-export const FRAME_DIFF_SKIP_BLOCK = 14;
-export const SCENE_CUT_MEAN = 32;
-export const SCENE_CUT_BLOCK = 75;
-export const FRAME_RECHECK_INTERVAL_MS = 1200;
-export const TRACK_RECHECK_INTERVAL_MS = 1200;
+export const FRAME_DIFF_SKIP_MEAN = 1.5;
+export const FRAME_DIFF_SKIP_BLOCK = 6;
+export const SCENE_CUT_MEAN = 20;
+export const SCENE_CUT_BLOCK = 45;
+export const FRAME_RECHECK_INTERVAL_MS = 250;
+export const TRACK_RECHECK_INTERVAL_MS = 250;
 export const VIDEO_SCROLL_SETTLE_MS = 140;
-export const SECONDARY_VIDEO_MAX_FPS = 3;
+export const SECONDARY_VIDEO_MAX_FPS = 6;
 export const MAX_VIDEO_TIME_CACHE = 64;
-export const MAX_TAINT_FAILURES = 6;
-export const MAX_BLACK_FRAME_STREAK = 3;
+export const MAX_TAINT_FAILURES = 10;
+export const MAX_BLACK_FRAME_STREAK = 5;
 export const MAX_BLACK_PAUSED_RETRIES = 3;
 export const FIRST_SAMPLE_LATENCY_CAP_MS = 800;
 
@@ -571,7 +571,7 @@ export function computeAdaptiveVideoInterval(
 ): number {
   const baseInterval = 1000 / Math.max(1, targetFps);
   return ewmaLatencyMs > 0
-    ? Math.min(2500, Math.max(baseInterval, ewmaLatencyMs * 1.05))
+    ? Math.min(800, Math.max(baseInterval, ewmaLatencyMs * 1.05))
     : baseInterval;
 }
 
@@ -595,7 +595,7 @@ export function classifyFrameDiff(
     stats.meanDiff < FRAME_DIFF_SKIP_MEAN &&
     stats.maxBlockDiff < FRAME_DIFF_SKIP_BLOCK
     ? "skip"
-    : "sample";
+    : "sample"; // Short recheck intervals keep fast music-video cuts visible to YOLO
 }
 
 // Compute the delay before the next video sample or indicate that sampling should run now

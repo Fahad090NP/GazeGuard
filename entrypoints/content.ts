@@ -69,7 +69,10 @@ import {
 } from "@/lib/storage.ts";
 import type { GazeGuardSettings } from "@/lib/types.ts";
 import { isHostnameWhitelisted } from "@/lib/url.ts";
-import { startVideoPreDetection } from "@/lib/videoPreDetect.ts";
+import {
+  analyzeTaintedPoster,
+  startVideoPreDetection,
+} from "@/lib/videoPreDetect.ts";
 import {
   isVideoActivelyTracked,
   resetVideoForRescan,
@@ -249,19 +252,7 @@ export default defineContentScript({
           isSiteActive,
           analyze: sendAnalyzeRequest,
           onTaintedPoster: (taintedVideo) => {
-            if (
-              !(settings.blurImages && taintedVideo.poster) ||
-              isSkippableUrl(taintedVideo.poster)
-            ) {
-              return;
-            }
-
-            deleteScannedSignature(taintedVideo);
-            analyzeStaticElement(
-              taintedVideo,
-              settings,
-              makeProbes(taintedVideo),
-            );
+            analyzeTaintedPoster(taintedVideo, settings);
           },
         });
         if (visible) startVideoPreDetection(video);

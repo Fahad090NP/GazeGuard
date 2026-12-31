@@ -5,7 +5,7 @@ import { hasUrlScheme } from "./url.ts";
 
 const FRAME_SIG_SIZE = 16;
 const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
-const VIDEO_IMAGE_QUALITY = 0.72; // Balances frame detail against IPC payload size
+const VIDEO_IMAGE_QUALITY = 0.85; // Preserves small-face detail while keeping IPC compact
 
 export interface CaptureResult {
   dataUrl?: string;

@@ -34,7 +34,6 @@ import {
   currentVideoSrc,
   evaluateBlackFrameStreak,
   exitPiPIfBlurredVideo,
-  isDrmProtectedVideo,
   isScrollAffectingVideo,
   isVideoFrameStale,
   isVideoInactiveState,
@@ -125,7 +124,7 @@ function exitPiPIfBlurred(state: VideoState): void {
 }
 function resolveNegativeThreshold(state: VideoState): number {
   const effectiveFps = state.options.getSettings().maxVideoFps;
-  return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 2 : 3;
+  return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 3 : 4;
 }
 function applyPositiveFrame(
   state: VideoState,
@@ -139,8 +138,10 @@ function applyPositiveFrame(
     state.tracks = updateVideoTracks(state.tracks, regions, dtMs);
   if (state.positiveStreak < VIDEO_POSITIVE_THRESHOLD) return;
   state.isBlurred = true;
+
+  // Current-frame boxes are exact; smoothed tracks only coast through brief misses
   const decision =
-    regions && regions.length > 0 && state.tracks.length > 0
+    !(regions && regions.length > 0) && state.tracks.length > 0
       ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
       : response.decision;
   applyDecision(state.video, decision, response.raw, response.stagesRun);
@@ -435,17 +436,12 @@ async function analyzeCapturedFrame(input: {
   applySampleResult(state, response, now, timeKey ? { timeKey } : undefined);
 }
 
-// Route DRM/EME videos directly to poster fallback instead of classifying black frames
+// Bypass only proven taint/in-flight frames; mediaKeys alone does not prevent canvas capture
 function shouldBypassCapture(state: VideoState, frameSrc: string): boolean {
-  if (
+  return (
     state.inFlightEpoch === state.epoch ||
-    (state.taintedSrc && state.taintedSrc === frameSrc)
-  ) {
-    return true;
-  }
-  if (!isDrmProtectedVideo(state.video)) return false;
-  markVideoTainted(state, frameSrc);
-  return true;
+    Boolean(state.taintedSrc && state.taintedSrc === frameSrc)
+  );
 }
 
 function resolveCapturedPayload(

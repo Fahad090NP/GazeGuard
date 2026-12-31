@@ -31,7 +31,7 @@ export const DEFAULT_SETTINGS: GazeGuardSettings = {
   revealVideosOnHover: false,
   hoverDelayMs: 650,
   minMediaSizePx: 24,
-  maxVideoFps: 10,
+  maxVideoFps: 15,
   whitelist: [],
   siteProfiles: {},
 };
@@ -89,4 +89,5 @@ export const MAX_CAPTURE_DIMENSION = 640;
 export const MAX_BATCH_SIZE = 4;
 export const INFERENCE_CACHE_LIMIT = 2000;
 export const INFERENCE_TIMEOUT_MS = 18_000;
+export const VIDEO_INFERENCE_TIMEOUT_MS = 5000;
 export const VIDEO_POSITIVE_THRESHOLD = 1;
