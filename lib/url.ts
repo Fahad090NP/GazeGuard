@@ -90,7 +90,9 @@ export function safeHostname(rawUrl: string | undefined): string {
 }
 
 export function parseUrlOrigin(url: string): string | undefined {
-  if (!url.startsWith("http:") && !url.startsWith("https:")) return undefined;
+  if (!hasUrlScheme(url, "http") && !hasUrlScheme(url, "https")) {
+    return undefined;
+  }
   try {
     return new URL(url).origin;
   } catch {
@@ -98,11 +100,16 @@ export function parseUrlOrigin(url: string): string | undefined {
   }
 }
 
+// RFC 3986 schemes are case-insensitive, so compare the leading scheme lowered
+export function hasUrlScheme(url: string, scheme: string): boolean {
+  return url.slice(0, scheme.length + 1).toLowerCase() === `${scheme}:`;
+}
+
 export function isAllowedMediaUrl(url: string): boolean {
   return (
-    url.startsWith("https:") ||
-    url.startsWith("http:") ||
-    url.startsWith("data:") ||
-    url.startsWith("blob:")
+    hasUrlScheme(url, "https") ||
+    hasUrlScheme(url, "http") ||
+    hasUrlScheme(url, "data") ||
+    hasUrlScheme(url, "blob")
   );
 }

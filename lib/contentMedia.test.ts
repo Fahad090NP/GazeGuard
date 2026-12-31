@@ -8,6 +8,33 @@ import {
   requiresVisibleRescan,
   stripGazeGuardClasses,
 } from "./contentMedia.ts";
+import { isCanvasTaintError } from "./mediaProcessor.ts";
+import { isAllowedMediaUrl } from "./url.ts";
+
+// Only CORS taints should lock out an origin; transient failures stay retryable
+describe("isCanvasTaintError", () => {
+  it("separates SecurityError taints from transient capture errors", () => {
+    expect(
+      isCanvasTaintError(new DOMException("Tainted", "SecurityError")),
+    ).toBe(true);
+    expect(isCanvasTaintError(new Error("The canvas has been tainted"))).toBe(
+      true,
+    );
+    expect(isCanvasTaintError(new TypeError("Failed to decode image"))).toBe(
+      false,
+    );
+  });
+});
+
+// RFC 3986 schemes must be accepted regardless of letter case
+describe("isAllowedMediaUrl", () => {
+  it("accepts uppercase HTTP, HTTPS, DATA, and BLOB schemes", () => {
+    expect(isAllowedMediaUrl("HTTPS://example.com/photo.jpg")).toBe(true);
+    expect(isAllowedMediaUrl("DATA:IMAGE/PNG;base64,AAAA")).toBe(true);
+    expect(isAllowedMediaUrl("BLOB:https://example.com/abc")).toBe(true);
+    expect(isAllowedMediaUrl("javascript:alert(1)")).toBe(false);
+  });
+});
 
 describe("requiresVisibleRescan", () => {
   it("triggers rescans on gate crossings, mode expansion, and dropped short-circuit stages", () => {
@@ -93,6 +120,9 @@ describe("getImageCacheKey", () => {
     );
     expect(getImageCacheKey("blob:https://example.com/abc-123")).toBe(
       "blob:https://example.com/abc-123",
+    );
+    expect(getImageCacheKey("HTTPS://cdn.example.com/pic.jpg#slide-2")).toBe(
+      "HTTPS://cdn.example.com/pic.jpg",
     );
     const dataUrl = `data:image/jpeg;base64,${"A".repeat(4096)}`;
     const hashed = getImageCacheKey(dataUrl);

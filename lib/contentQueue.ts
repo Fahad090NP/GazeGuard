@@ -262,6 +262,23 @@ function markRetryAndClear(element: MediaElement): void {
   clearBlur(element);
 }
 
+// Keep a video protected until live frame sampling resolves a failed poster fetch
+function handleVideoPosterFailure(video: HTMLVideoElement): void {
+  notifyVideoPosterFailed(video);
+  const attempts = errorRetries.get(video) ?? 0;
+  if (attempts < 1) {
+    errorRetries.set(video, attempts + 1);
+    scannedSignatures.delete(video);
+  }
+  if (activeSettings?.blurVideos) {
+    applyDecision(video, {
+      shouldBlur: true,
+      reason: "error",
+      confidence: 0,
+    });
+  }
+}
+
 function settleTargetElement(
   entry: QueuedAnalysis,
   result: AnalyzeMediaResponse | undefined,
@@ -278,7 +295,8 @@ function settleTargetElement(
     return;
   }
   if (entry.element instanceof HTMLVideoElement) {
-    notifyVideoPosterFailed(entry.element);
+    handleVideoPosterFailure(entry.element);
+    return;
   }
   markRetryAndClear(entry.element);
 }
@@ -486,7 +504,7 @@ function flushCacheProbe(): void {
 
 // Coalesce identical signatures per generation, probe offscreen cache in bulk, then queue misses
 export function enqueueElementAnalysis(item: QueuedAnalysis): void {
-  const key = waiterKey(item);
+  const key = waiterKey(item); // Generation-scoped deduplication key
   const existing = coalescedWaiters.get(key);
   if (existing) {
     existing.push(item);

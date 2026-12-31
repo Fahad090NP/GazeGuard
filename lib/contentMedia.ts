@@ -14,10 +14,14 @@ import {
   type MediaElement,
 } from "./domScanner.ts";
 import { LruCache } from "./lruCache.ts";
-import { captureImageDataUrl, hashMediaData } from "./mediaProcessor.ts";
+import {
+  captureImageDataUrl,
+  captureImageDataUrlDetailed,
+  hashMediaData,
+} from "./mediaProcessor.ts";
 import { type BooleanSettingKey, getBooleanSetting } from "./storage.ts";
 import type { GazeGuardSettings } from "./types.ts";
-import { parseUrlOrigin } from "./url.ts";
+import { hasUrlScheme, parseUrlOrigin } from "./url.ts";
 import { findSiblingPosterUrl } from "./videoTracks.ts";
 
 const CAPTURE_CACHE_LIMIT = 12;
@@ -72,8 +76,13 @@ function isEphemeralQueryParam(rawName: string): boolean {
 
 // Strip fragments and ephemeral signed-CDN auth params while keeping size/format params like stp
 export function getImageCacheKey(src: string): string {
-  if (src.startsWith("data:image/")) return `data:${hashMediaData(src)}`;
-  if (!src.startsWith("http:") && !src.startsWith("https:")) return src;
+  if (
+    hasUrlScheme(src, "data") &&
+    src.slice(5).toLowerCase().startsWith("image/")
+  ) {
+    return `data:${hashMediaData(src)}`;
+  }
+  if (!hasUrlScheme(src, "http") && !hasUrlScheme(src, "https")) return src;
   const hashIdx = src.indexOf("#");
   const clean = hashIdx === -1 ? src : src.slice(0, hashIdx);
   if (!clean.includes("?")) return clean;
@@ -135,6 +144,18 @@ export async function captureBlobUrlAsync(
   return result.dataUrl;
 }
 
+// Only proven CORS taints block an origin; transient failures stay retryable
+function rememberTaintedOrigin(origin: string | undefined): void {
+  if (
+    !origin ||
+    origin === globalThis.location.origin ||
+    taintedOrigins.size >= MAX_TAINTED_ORIGINS
+  ) {
+    return;
+  }
+  taintedOrigins.add(origin);
+}
+
 // Skip canvas capture for cross-origin CDNs already known to throw SecurityError
 function captureImageDataUrlSmart(
   element: HTMLImageElement,
@@ -149,23 +170,17 @@ function captureImageDataUrlSmart(
     if (cached !== undefined) return cached;
   }
 
-  const dataUrl = captureImageDataUrl(
+  const capture = captureImageDataUrlDetailed(
     element,
     element.naturalWidth,
     element.naturalHeight,
   );
-  if (dataUrl) {
-    if (canCache) capturedPayloadCache.set(src, dataUrl);
-    return dataUrl;
+  if (capture.dataUrl) {
+    if (canCache) capturedPayloadCache.set(src, capture.dataUrl);
+    return capture.dataUrl;
   }
 
-  if (
-    origin &&
-    origin !== globalThis.location.origin &&
-    taintedOrigins.size < MAX_TAINTED_ORIGINS
-  ) {
-    taintedOrigins.add(origin);
-  }
+  if (capture.tainted) rememberTaintedOrigin(origin);
   return undefined;
 }
 
@@ -199,13 +214,16 @@ function extractImagePayload(
 ): StaticPayload | undefined {
   const src = element.currentSrc || element.src;
   if (!isReadyRasterImage(element, src)) return undefined;
-  if (src.startsWith("data:image/")) {
+  if (
+    hasUrlScheme(src, "data") &&
+    src.slice(5).toLowerCase().startsWith("image/")
+  ) {
     return buildInlineDataImagePayload(element, src);
   }
   const keySrc = getImageCacheKey(src);
 
   // Skip main-thread canvas JPEG capture on http(s) URLs; offscreen fetches from HTTP cache directly
-  if (src.startsWith("http:") || src.startsWith("https:")) {
+  if (hasUrlScheme(src, "http") || hasUrlScheme(src, "https")) {
     return { mediaKind: "image", src, keySrc };
   }
   const dataUrl = captureImageDataUrlSmart(element, src);
@@ -229,10 +247,10 @@ export function captureImageFallbackDataUrl(
 
 function resolveSvgHref(rawSrc: string, element: SVGImageElement): string {
   if (
-    rawSrc.startsWith("http:") ||
-    rawSrc.startsWith("https:") ||
-    rawSrc.startsWith("data:") ||
-    rawSrc.startsWith("blob:")
+    hasUrlScheme(rawSrc, "http") ||
+    hasUrlScheme(rawSrc, "https") ||
+    hasUrlScheme(rawSrc, "data") ||
+    hasUrlScheme(rawSrc, "blob")
   ) {
     return rawSrc;
   }
@@ -255,7 +273,9 @@ function extractSvgImagePayload(
   const src = resolveSvgHref(rawSrc, element);
   if (isSkippableUrl(src)) return undefined;
   const keySrc = getImageCacheKey(src);
-  return src.startsWith("data:image/") && src.length <= 24_000
+  return hasUrlScheme(src, "data") &&
+    src.slice(5).toLowerCase().startsWith("image/") &&
+    src.length <= 24_000
     ? { mediaKind: "image", src: "", keySrc, dataUrl: src }
     : { mediaKind: "image", src, keySrc };
 }

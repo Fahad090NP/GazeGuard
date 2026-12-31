@@ -1,10 +1,11 @@
 // Fast JPEG pixel capture, async OffscreenCanvas encoding, frame-diff fingerprinting, and keys.
 
 import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
+import { hasUrlScheme } from "./url.ts";
 
 const FRAME_SIG_SIZE = 16;
 const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
-const VIDEO_IMAGE_QUALITY = 0.72;
+const VIDEO_IMAGE_QUALITY = 0.72; // Balances frame detail against IPC payload size
 
 export interface CaptureResult {
   dataUrl?: string;
@@ -48,12 +49,26 @@ function scaledDimensions(
   };
 }
 
-// Encode same-origin image or canvas pixels to fast JPEG data URL, returning undefined on CORS taint
-export function captureImageDataUrl(
+// Distinguish cross-origin canvas taint from transient draw/encoding errors
+export function isCanvasTaintError(error: unknown): boolean {
+  const description = error instanceof Error ? error.message : String(error);
+  return (
+    (error instanceof DOMException && error.name === "SecurityError") ||
+    /taint|security/i.test(description)
+  );
+}
+
+export interface ImageCaptureResult {
+  dataUrl?: string;
+  tainted: boolean;
+}
+
+// Encode same-origin image or canvas pixels, separating CORS taint from transient failures
+export function captureImageDataUrlDetailed(
   source: HTMLImageElement | HTMLCanvasElement,
   naturalWidth: number,
   naturalHeight: number,
-): string | undefined {
+): ImageCaptureResult {
   try {
     const { canvas, ctx } = getCaptureSurface();
     const dims = scaledDimensions(naturalWidth, naturalHeight);
@@ -64,13 +79,22 @@ export function captureImageDataUrl(
       canvas.height = dims.height;
     }
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
-    return canvas.toDataURL("image/jpeg", 0.78);
-  } catch {
-    // Discard permanently tainted canvas so subsequent same-origin, blob, and canvas captures succeed
+    return { dataUrl: canvas.toDataURL("image/jpeg", 0.78), tainted: false };
+  } catch (error: unknown) {
+    // Discard the canvas on any failure so subsequent captures start clean
     sharedCaptureCanvas = undefined;
     sharedCaptureCtx = undefined;
-    return undefined;
+    return { tainted: isCanvasTaintError(error) };
   }
+}
+
+export function captureImageDataUrl(
+  source: HTMLImageElement | HTMLCanvasElement,
+  naturalWidth: number,
+  naturalHeight: number,
+): string | undefined {
+  return captureImageDataUrlDetailed(source, naturalWidth, naturalHeight)
+    .dataUrl;
 }
 
 function encodeCanvasFallback(canvas: HTMLCanvasElement): string | undefined {
@@ -327,7 +351,7 @@ export function hashMediaData(value: string): string {
 
 // Build a deterministic cache key stripping HTTP(S) #fragments without forcing layout reads
 export function buildMediaKey(src: string, element: Element): string {
-  if (src.startsWith("http:") || src.startsWith("https:")) {
+  if (hasUrlScheme(src, "http") || hasUrlScheme(src, "https")) {
     const hashIdx = src.indexOf("#");
     return hashIdx === -1 ? src : src.slice(0, hashIdx);
   }

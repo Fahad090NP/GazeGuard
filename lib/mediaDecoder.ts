@@ -1,7 +1,7 @@
 // Offscreen media bitmap decoding with native base64 and bounded auth-fallback fetching.
 
 import type { AnalyzeMediaRequest } from "./types.ts";
-import { isAllowedMediaUrl, parseUrlOrigin } from "./url.ts";
+import { hasUrlScheme, isAllowedMediaUrl, parseUrlOrigin } from "./url.ts";
 
 const FETCH_TIMEOUT_MS = 3200;
 const MAX_ANON_ORIGINS = 256;
@@ -119,7 +119,7 @@ export async function decodeMediaBitmap(
   if (!isAllowedMediaUrl(sourceUrl)) {
     throw new Error("Unsupported media URL scheme");
   }
-  if (sourceUrl.startsWith("data:")) {
+  if (hasUrlScheme(sourceUrl, "data")) {
     const commaIdx = sourceUrl.indexOf(",");
     if (commaIdx !== -1 && sourceUrl.slice(0, commaIdx).includes(";base64")) {
       const header = sourceUrl.slice(5, commaIdx);

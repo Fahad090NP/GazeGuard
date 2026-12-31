@@ -60,7 +60,7 @@ import {
   isSvgImageElement,
   type MediaElement,
   resolveSiteHostnames,
-} from "@/lib/domScanner.ts";
+} from "@/lib/domScanner.ts"; // Media discovery, CSS background extraction, and decorative filtering
 import {
   isProtectionPaused,
   loadSettings,
@@ -76,8 +76,6 @@ import {
   trackVideoElement,
   wakeTrackedVideos,
 } from "@/lib/videoTracker.ts";
-
-const VISIBLE_PRUNE_THRESHOLD = 250; // Bound tracked visible nodes on infinite-scroll SPAs
 
 function tryApplyCachedImage(
   element: MediaElement,
@@ -208,18 +206,25 @@ export default defineContentScript({
     let classCheckRaf = 0;
     let visibleAddsSincePrune = 0;
 
-    // Periodically drop detached elements from visibleElements so SPAs never leak memory
+    // Release detached nodes from observers and registries so infinite-scroll SPAs never leak
     const pruneDisconnectedVisible = (): void => {
       visibleAddsSincePrune += 1;
-      if (
-        visibleElements.size < VISIBLE_PRUNE_THRESHOLD ||
-        visibleAddsSincePrune < 64
-      ) {
-        return;
-      }
+      if (visibleAddsSincePrune < 32) return;
       visibleAddsSincePrune = 0;
       for (const el of visibleElements) {
-        if (!el.isConnected) visibleElements.delete(el);
+        if (el.isConnected) continue;
+        visibleElements.delete(el);
+        intersectionObserver.unobserve(el);
+        viewportObserver.unobserve(el);
+      }
+      for (const shadow of observedShadows) {
+        if (!shadow.host.isConnected) observedShadows.delete(shadow);
+      }
+      for (const el of knownCustomElements) {
+        if (!el.isConnected) knownCustomElements.delete(el);
+      }
+      for (const el of pendingClassChecks) {
+        if (!el.isConnected) pendingClassChecks.delete(el);
       }
     };
 
@@ -577,7 +582,9 @@ export default defineContentScript({
       for (const mutation of mutations) {
         if (handleMutationRecord(mutation)) sawRemoval = true;
       }
-      if (sawRemoval) syncOnDomRemoval();
+      if (!sawRemoval) return;
+      syncOnDomRemoval();
+      pruneDisconnectedVisible();
     });
 
     const rescanVisibleElements = (): void => {
