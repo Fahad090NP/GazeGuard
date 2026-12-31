@@ -239,8 +239,10 @@ export function isSkippableUrl(url: string): boolean {
   const start = findVisibleStart(url);
   if (start >= url.length || hasSkippableScheme(url, start)) return true;
 
-  // Any other data: URL is already-decoded pixel or SVG-free binary content
-  if (isDataScheme(url, start)) return false;
+  // Only data:image/ payloads are raster media; other data: schemes are undecodable
+  if (isDataScheme(url, start)) {
+    return !matchesAsciiPrefix(url, start + 5, "image/");
+  }
   return hasSkippableExtension(url, start);
 }
 

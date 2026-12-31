@@ -5,7 +5,8 @@ export class LruCache<K, V> {
   private readonly store = new Map<K, V>();
 
   public constructor(maxEntries: number) {
-    this.maxEntries = Math.max(1, maxEntries);
+    const capacity = Math.floor(maxEntries);
+    this.maxEntries = Number.isFinite(capacity) ? Math.max(1, capacity) : 1;
   }
 
   public get size(): number {
@@ -22,8 +23,8 @@ export class LruCache<K, V> {
 
   // Promote accessed entry to most-recently-used position
   public get(key: K): V | undefined {
-    const value = this.store.get(key);
-    if (value === undefined) return undefined;
+    if (!this.store.has(key)) return undefined;
+    const value = this.store.get(key) as V;
     this.store.delete(key);
     this.store.set(key, value);
     return value;

@@ -14,10 +14,11 @@ export function normalizeHostname(raw: string): string {
   let host = raw.trim().toLowerCase();
   if (!host) return "";
   if (host.includes("://")) {
+    if (!hasUrlScheme(host, "http") && !hasUrlScheme(host, "https")) return "";
     try {
       host = new URL(host).hostname.toLowerCase();
     } catch {
-      host = host.slice(host.indexOf("://") + 3);
+      return "";
     }
   }
   const slashIdx = host.search(/[/?#]/);

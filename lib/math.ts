@@ -7,7 +7,7 @@ export function clampNumber(value: number, min: number, max: number): number {
 }
 
 export function clamp01(value: number): number {
-  return Math.min(1, Math.max(0, value));
+  return clampNumber(value, 0, 1);
 }
 
 // Compute Intersection-over-Union from [x1, y1, x2, y2] corners without allocating

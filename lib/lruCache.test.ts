@@ -5,6 +5,16 @@ import { describe, expect, it } from "bun:test";
 import { LruCache } from "./lruCache.ts";
 
 describe("LruCache", () => {
+  it("bounds NaN capacity and preserves stored undefined values", () => {
+    const cache = new LruCache<string, number | undefined>(NaN);
+    cache.set("empty", undefined);
+    expect(cache.has("empty")).toBe(true);
+    expect(cache.get("empty")).toBeUndefined();
+    cache.set("second", 2);
+    expect(cache.size).toBe(1);
+    expect(cache.has("empty")).toBe(false);
+  });
+
   it("evicts the least recently used key when capacity is exceeded", () => {
     const cache = new LruCache<string, number>(2);
     cache.set("a", 1);

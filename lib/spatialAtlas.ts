@@ -217,6 +217,51 @@ export function packAtlas(bitmaps: readonly ImageBitmap[]): {
   return { canvas, cells, rgba: data };
 }
 
+// Pick the owning cell, rescuing centers that land inside gutters or just past borders
+function findOwningCell(
+  cx: number,
+  cy: number,
+  cells: readonly AtlasCell[],
+  maxGutterDist: number,
+): AtlasCell | undefined {
+  let nearest: AtlasCell | undefined;
+  let nearestDist = maxGutterDist;
+  for (const cell of cells) {
+    if (
+      cx >= cell.dx &&
+      cx <= cell.dx + cell.dw &&
+      cy >= cell.dy &&
+      cy <= cell.dy + cell.dh
+    ) {
+      return cell;
+    }
+    const nearX = Math.min(Math.max(cx, cell.dx), cell.dx + cell.dw);
+    const nearY = Math.min(Math.max(cy, cell.dy), cell.dy + cell.dh);
+    const dist = (cx - nearX) ** 2 + (cy - nearY) ** 2;
+    if (dist >= nearestDist) continue;
+    nearestDist = dist;
+    nearest = cell;
+  }
+  return nearest;
+}
+
+function overlapsCell(
+  box: NormalizedBox,
+  cell: AtlasCell,
+  atlasSize: number,
+): boolean {
+  const left = box.x * atlasSize;
+  const top = box.y * atlasSize;
+  const right = (box.x + box.width) * atlasSize;
+  const bottom = (box.y + box.height) * atlasSize;
+  return !(
+    right <= cell.dx ||
+    left >= cell.dx + cell.dw ||
+    bottom <= cell.dy ||
+    top >= cell.dy + cell.dh
+  );
+}
+
 // Map an atlas-normalized bounding box back into its owning cell's [0..1] local coordinates
 export function mapBoxToCell(
   box: NormalizedBox,
@@ -225,34 +270,10 @@ export function mapBoxToCell(
 ): { cellIndex: number; localBox: NormalizedBox } | undefined {
   const cx = (box.x + box.width / 2) * atlasSize;
   const cy = (box.y + box.height / 2) * atlasSize;
-
-  let chosen: AtlasCell | undefined;
-  let nearest: AtlasCell | undefined;
-  let nearestDist = ATLAS_GUTTER_PX * ATLAS_GUTTER_PX * 4;
-  for (const cell of cells) {
-    if (
-      cx >= cell.dx &&
-      cx <= cell.dx + cell.dw &&
-      cy >= cell.dy &&
-      cy <= cell.dy + cell.dh
-    ) {
-      chosen = cell;
-      break;
-    }
-
-    // Rescue detections whose center falls inside gutters or slightly past cell borders
-    const nearX = Math.min(Math.max(cx, cell.dx), cell.dx + cell.dw);
-    const nearY = Math.min(Math.max(cy, cell.dy), cell.dy + cell.dh);
-    const dist = (cx - nearX) ** 2 + (cy - nearY) ** 2;
-    if (dist >= nearestDist) {
-      continue;
-    }
-
-    nearestDist = dist;
-    nearest = cell;
-  }
-  const cell = chosen ?? nearest;
-  if (!cell) return undefined;
+  const gutterScale = atlasSize / ATLAS_SIZE;
+  const maxDist = ATLAS_GUTTER_PX * ATLAS_GUTTER_PX * 4 * gutterScale ** 2;
+  const cell = findOwningCell(cx, cy, cells, maxDist);
+  if (!cell || !overlapsCell(box, cell, atlasSize)) return undefined;
 
   const x = clamp01((box.x * atlasSize - cell.dx) / cell.dw);
   const y = clamp01((box.y * atlasSize - cell.dy) / cell.dh);

@@ -24,6 +24,8 @@ describe("normalizeHostname", () => {
   it("strips schemes, paths, ports, www prefix, trailing dots, and whitespace", () => {
     expect(normalizeHostname("  WWW.Example.COM. ")).toBe("example.com");
     expect(normalizeHostname("docs.github.com")).toBe("docs.github.com");
+    expect(normalizeHostname("javascript://evil.com")).toBe("");
+    expect(normalizeHostname("HTTPS://Example.com/path")).toBe("example.com");
     expect(
       normalizeHostname("https://www.Example.com:8443/feed?tab=1#top"),
     ).toBe("example.com");

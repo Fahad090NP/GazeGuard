@@ -272,6 +272,8 @@ export function captureFrameSignature(
     source instanceof HTMLVideoElement ? source.videoHeight : source.height;
   if (width <= 0 || height <= 0) return { ok: false };
   try {
+    // Clear alpha video frames so transparent areas never retain previous signature pixels
+    sigCtx.clearRect(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     sigCtx.drawImage(source, 0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     const { data } = sigCtx.getImageData(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     writeLumaSignature(data, target);

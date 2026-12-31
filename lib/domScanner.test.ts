@@ -12,6 +12,19 @@ import {
 } from "./domScanner.ts";
 import { buildMediaKey, hashMediaData } from "./mediaProcessor.ts";
 
+// Only raster data URLs are eligible; other data: schemes must be skipped
+describe("isSkippableUrl data schemes", () => {
+  it("skips non-image data URLs but keeps raster image payloads", () => {
+    expect(isSkippableUrl("data:text/html,<script>alert(1)</script>")).toBe(
+      true,
+    );
+    expect(isSkippableUrl("data:application/octet-stream;base64,AAAA")).toBe(
+      true,
+    );
+    expect(isSkippableUrl("data:image/jpeg;base64,AAAA")).toBe(false);
+  });
+});
+
 describe("extractBackgroundUrl", () => {
   it("decodes CSS escapes and preserves Unicode indices", () => {
     expect(
