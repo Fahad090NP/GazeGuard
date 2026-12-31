@@ -192,11 +192,16 @@ export const BLUR_STYLES: readonly { id: BlurStyle; label: string }[] = [
   { id: "solid", label: "Solid Cover" },
 ];
 
-// Look up canonical slider bounds for settings sanitization
+// Look up canonical slider descriptor for settings sanitization
+export function getSliderDescriptor(key: NumericSettingKey): SliderDescriptor {
+  const descriptor = SLIDER_DESCRIPTORS.find((item) => item.key === key);
+  if (!descriptor) throw new Error(`Unknown numeric setting: ${key}`);
+  return descriptor;
+}
+
 export function getSliderBounds(
   key: NumericSettingKey,
 ): Pick<SliderDescriptor, "min" | "max"> {
-  const descriptor = SLIDER_DESCRIPTORS.find((item) => item.key === key);
-  if (!descriptor) throw new Error(`Unknown numeric setting: ${key}`);
-  return { min: descriptor.min, max: descriptor.max };
+  const { min, max } = getSliderDescriptor(key);
+  return { min, max };
 }

@@ -76,6 +76,17 @@ describe("sanitizeSettings", () => {
     expect(result.maxVideoFps).toBe(24);
     expect(result.hoverDelayMs).toBe(3000);
     expect(result.minMediaSizePx).toBe(200);
+
+    // Persisted sliders snap to descriptor steps and junk hosts are dropped
+    const aligned = sanitizeSettings({
+      ...DEFAULT_SETTINGS,
+      blurRadiusPx: 7,
+      hoverDelayMs: 51,
+      whitelist: ["foo bar", "example.com"],
+    });
+    expect(aligned.blurRadiusPx).toBe(8);
+    expect(aligned.hoverDelayMs).toBe(50);
+    expect(aligned.whitelist).toEqual(["example.com"]);
     expect(result.whitelist).toEqual(["example.com"]);
 
     const invalidMode = sanitizeSettings({

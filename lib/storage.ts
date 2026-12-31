@@ -1,6 +1,6 @@
 // Settings normalization, hostname whitelisting, and browser storage helpers.
 
-import { getSliderBounds } from "./config.ts";
+import { getSliderBounds, getSliderDescriptor } from "./config.ts";
 import {
   DEFAULT_SETTINGS,
   DEFAULT_STATS,
@@ -18,7 +18,11 @@ import type {
   GazeGuardStats,
   SiteProfile,
 } from "./types.ts";
-import { isHostnameWhitelisted, normalizeHostname } from "./url.ts";
+import {
+  isHostnameWhitelisted,
+  isValidWhitelistHost,
+  normalizeHostname,
+} from "./url.ts";
 
 export const MAX_WHITELIST_ENTRIES = 200;
 const MAX_SITE_PROFILES = 80;
@@ -41,13 +45,19 @@ function sanitizeInt(
   return clampNumber(numeric, min, max);
 }
 
+// Snap persisted values to the descriptor step so range thumbs never jump on interaction
+function alignToStep(value: number, min: number, step: number): number {
+  return min + Math.round((value - min) / step) * step;
+}
+
 function sanitizeSlider(
-  key: Parameters<typeof getSliderBounds>[0],
+  key: Parameters<typeof getSliderDescriptor>[0],
   value: unknown,
   fallback: number,
 ): number {
-  const { min, max } = getSliderBounds(key);
-  return sanitizeInt(value, fallback, min, max);
+  const { min, max, step } = getSliderDescriptor(key);
+  const clamped = sanitizeInt(value, fallback, min, max);
+  return clampNumber(alignToStep(clamped, min, step), min, max);
 }
 
 // Reject unknown or invalid preset tokens in persisted sync storage
@@ -83,15 +93,15 @@ function sanitizeWhitelist(raw: unknown): string[] {
     if (unique.size >= MAX_WHITELIST_ENTRIES) break;
     if (typeof item !== "string") continue;
     const normalized = normalizeHostname(item);
-    if (normalized) unique.add(normalized);
+    if (normalized && isValidWhitelistHost(normalized)) unique.add(normalized);
   }
   return [...unique];
 }
 
 function parseStrictnessOverride(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
-  const { min, max } = getSliderBounds("strictness");
-  return clampNumber(value, min, max);
+  const { min, max, step } = getSliderDescriptor("strictness");
+  return clampNumber(alignToStep(value, min, step), min, max);
 }
 
 function parseSingleSiteProfile(entry: unknown): SiteProfile | undefined {
@@ -119,7 +129,10 @@ function sanitizeSiteProfiles(raw: unknown): Record<string, SiteProfile> {
   )) {
     if (count >= MAX_SITE_PROFILES) break;
     const host = normalizeHostname(rawHost);
-    const profile = host ? parseSingleSiteProfile(entry) : undefined;
+    const profile =
+      host && isValidWhitelistHost(host)
+        ? parseSingleSiteProfile(entry)
+        : undefined;
     if (!host || !profile) continue;
     Reflect.set(result, host, profile);
     count += 1;
