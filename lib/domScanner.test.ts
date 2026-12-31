@@ -13,6 +13,18 @@ import {
 import { buildMediaKey, hashMediaData } from "./mediaProcessor.ts";
 
 describe("extractBackgroundUrl", () => {
+  it("decodes CSS escapes and preserves Unicode indices", () => {
+    expect(
+      extractBackgroundUrl('URL("https://cdn.test/photo\\20 (1).jpg")'),
+    ).toBe("https://cdn.test/photo (1).jpg");
+    expect(
+      extractBackgroundUrl("url(https://cdn.test/photo\\+large.webp)"),
+    ).toBe("https://cdn.test/photo+large.webp");
+    expect(extractBackgroundUrl('"İ" url("https://cdn.test/a.png")')).toBe(
+      "https://cdn.test/a.png",
+    );
+  });
+
   it("extracts quoted and unquoted CSS background URLs", () => {
     expect(extractBackgroundUrl('url("https://cdn.test/photo.jpg")')).toBe(
       "https://cdn.test/photo.jpg",

@@ -453,7 +453,10 @@ function crossedGateThreshold(
 function extractYouTubeVideoId(pageHref: string): string | undefined {
   try {
     const parsed = new URL(pageHref);
-    if (!parsed.hostname.includes("youtube.com")) return undefined;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== "youtube.com" && !host.endsWith(".youtube.com")) {
+      return undefined;
+    }
     const vParam = parsed.searchParams.get("v");
     if (vParam && /^[\w-]{6,15}$/.test(vParam)) return vParam;
     const shortsMatch = /^\/shorts\/([\w-]{6,15})/.exec(parsed.pathname);
@@ -482,7 +485,7 @@ export function collectVideoPreDetectKeys(
 // Check whether a message sender belongs to this extension runtime
 export function isOwnExtensionSender(sender: unknown): boolean {
   const senderId = (sender as { id?: string } | undefined)?.id;
-  return !senderId || senderId === browser.runtime.id;
+  return senderId === browser.runtime.id;
 }
 
 // Coalesce video pre-detection cache lookup before invoking seed callback

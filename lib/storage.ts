@@ -20,7 +20,7 @@ import type {
 } from "./types.ts";
 import { isHostnameWhitelisted, normalizeHostname } from "./url.ts";
 
-const MAX_WHITELIST_ENTRIES = 200;
+export const MAX_WHITELIST_ENTRIES = 200;
 const MAX_SITE_PROFILES = 80;
 
 // Reject non-boolean persisted values while preserving known defaults

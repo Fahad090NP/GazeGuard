@@ -25,6 +25,7 @@ import {
   isValidStats,
   loadSettings,
   loadStats,
+  MAX_WHITELIST_ENTRIES,
   patchSettings,
   sanitizeSettings,
   toggleWhitelistHost,
@@ -521,6 +522,7 @@ function App(): ReactElement {
     const clean = normalizeHostname(rawHost);
     if (!isValidWhitelistHost(clean)) return "invalid";
     if (isHostnameWhitelisted(clean, settings.whitelist)) return "exists";
+    if (settings.whitelist.length >= MAX_WHITELIST_ENTRIES) return "invalid";
     saveImmediate({ ...settings, whitelist: [...settings.whitelist, clean] });
     return "added";
   };

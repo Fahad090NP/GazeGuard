@@ -290,12 +290,30 @@ function applyStatsDelta(delta: StatsDelta): void {
   scheduleStatsFlush();
 }
 
+function safeStatNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : 0;
+}
+
+// Reject non-finite or negative IPC numbers so one bad delta cannot poison cached stats
+function sanitizeStatsDelta(delta: StatsDelta): StatsDelta {
+  const safe = safeStatNumber;
+  return {
+    scanned: safe(delta.scanned),
+    blurred: safe(delta.blurred),
+    cacheHits: safe(delta.cacheHits),
+    uncachedCount: safe(delta.uncachedCount),
+    latencySumMs: safe(delta.latencySumMs),
+  };
+}
+
 // Serialize stat updates so concurrent deltas never lose increments
 function recordStatsDelta(delta: StatsDelta): void {
   statsWriteQueue = statsWriteQueue
     .then(async () => {
       cachedStats ??= await loadStats();
-      applyStatsDelta(delta);
+      applyStatsDelta(sanitizeStatsDelta(delta));
     })
     .catch((error: unknown) => {
       console.error("GazeGuard stats update failed", error);
@@ -705,7 +723,7 @@ export default defineBackground(() => {
 
   browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (changeInfo.status === "loading") {
-      tabBlurredCounts.delete(tabId);
+      tabBlurredCounts.delete(tabId); // Drop per-tab badge counts when a tab closes
       persistTabCounts();
     }
     if (changeInfo.url || changeInfo.status === "loading") {
@@ -743,10 +761,7 @@ export default defineBackground(() => {
       sendResponse: (response: unknown) => void,
     ): boolean => {
       const senderId = (sender as { id?: string } | undefined)?.id;
-      if (senderId && senderId !== browser.runtime.id) {
-        return false;
-      }
-      if (isOffscreenEnvelope(message)) {
+      if (senderId !== browser.runtime.id || isOffscreenEnvelope(message)) {
         return false;
       }
       const payload = message as RuntimeMessage | undefined;

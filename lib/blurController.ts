@@ -467,7 +467,8 @@ function ensureOverlayListeners(): void {
   resizeObserver = new ResizeObserver((entries) => {
     handleResizeChange(entries);
   });
-  resizeObserver.observe(document.body);
+  const body = document.body;
+  if (body.isConnected) resizeObserver.observe(body);
 }
 
 // Remove overlays, prune empty z-layered roots, and reset element region markers

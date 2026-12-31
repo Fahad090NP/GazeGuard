@@ -268,7 +268,7 @@ browser.runtime.onMessage.addListener(
     sendResponse: (response: unknown) => void,
   ): boolean => {
     const senderId = (sender as { id?: string } | undefined)?.id;
-    if (senderId && senderId !== browser.runtime.id) return false;
+    if (senderId !== browser.runtime.id) return false;
     const envelope = message as OffscreenEnvelope | undefined;
     if (
       envelope?.target !== "offscreen" ||

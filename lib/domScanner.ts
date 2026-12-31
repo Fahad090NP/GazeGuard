@@ -267,6 +267,29 @@ function findUnquotedUrlEnd(raw: string, start: number): number {
   return -1;
 }
 
+// Decode CSS escapes (\20, \+, \\, \() so extracted URLs match network/cache keys
+function unescapeCssToken(token: string): string {
+  let out = "";
+  for (let i = 0; i < token.length; i += 1) {
+    if (token.charAt(i) !== "\\" || i + 1 >= token.length) {
+      out += token.charAt(i);
+      continue;
+    }
+    const hex = /^[0-9a-fA-F]{1,6}/.exec(token.slice(i + 1));
+    if (hex) {
+      const code = Number.parseInt(hex[0], 16);
+      if (code > 0 && code <= 1_114_111) out += String.fromCodePoint(code);
+      i += hex[0].length;
+      const space = token.charAt(i + 1);
+      if (space === " " || space === "\t") i += 1;
+      continue;
+    }
+    out += token.charAt(i + 1);
+    i += 1;
+  }
+  return out;
+}
+
 // Parse one url(...) token starting right after "url(" and return its value + next cursor
 function parseUrlToken(
   raw: string,
@@ -279,18 +302,14 @@ function parseUrlToken(
     const closeQuote = raw.indexOf(quote, cursor + 1);
     if (closeQuote <= cursor + 1) return undefined;
     return {
-      url: raw.slice(cursor + 1, closeQuote).trim(),
+      url: unescapeCssToken(raw.slice(cursor + 1, closeQuote).trim()),
       nextIndex: closeQuote + 1,
     };
   }
   const closeParen = findUnquotedUrlEnd(raw, cursor);
   if (closeParen <= cursor) return undefined;
-  const unescaped = raw
-    .slice(cursor, closeParen)
-    .trim()
-    .replaceAll(/\\([()])/g, "$1");
   return {
-    url: unescaped,
+    url: unescapeCssToken(raw.slice(cursor, closeParen).trim()),
     nextIndex: closeParen + 1,
   };
 }
@@ -323,13 +342,22 @@ function readImageSetCandidate(
 
 // Extract a quoted or url(...) image URL from CSS image-set(...) notation
 function extractImageSetUrl(backgroundImage: string): string | undefined {
-  const lower = backgroundImage.toLowerCase();
-  const tokenIndex = lower.indexOf(IMAGE_SET_TOKEN);
+  let tokenIndex = -1;
+  for (let i = 0; i < backgroundImage.length; i += 1) {
+    if (matchesAsciiPrefix(backgroundImage, i, IMAGE_SET_TOKEN)) {
+      tokenIndex = i;
+      break;
+    }
+  }
   if (tokenIndex === -1) return undefined;
   let cursor = tokenIndex + IMAGE_SET_TOKEN.length;
 
   while (cursor < backgroundImage.length) {
-    const step = readImageSetCandidate(backgroundImage, lower, cursor);
+    const step = readImageSetCandidate(
+      backgroundImage,
+      backgroundImage,
+      cursor,
+    );
     if (!step) break;
     if (step.url && !isSkippableUrl(step.url)) return step.url;
     cursor = step.nextIndex;
@@ -342,15 +370,22 @@ export function extractBackgroundUrl(
   backgroundImage: string,
 ): string | undefined {
   if (!backgroundImage || backgroundImage === "none") return undefined;
-  const lower = backgroundImage.toLowerCase();
   let cursor = 0;
   let fallback: string | undefined;
 
-  while (cursor < lower.length) {
-    const idx = lower.indexOf(URL_START_TOKEN, cursor);
-    if (idx === -1) break;
-    const parsed = parseUrlToken(backgroundImage, idx + URL_START_TOKEN.length);
-    if (!parsed) break;
+  while (cursor < backgroundImage.length) {
+    if (!matchesAsciiPrefix(backgroundImage, cursor, URL_START_TOKEN)) {
+      cursor += 1;
+      continue;
+    }
+    const parsed = parseUrlToken(
+      backgroundImage,
+      cursor + URL_START_TOKEN.length,
+    );
+    if (!parsed) {
+      cursor += URL_START_TOKEN.length;
+      continue;
+    }
     cursor = parsed.nextIndex;
     if (!parsed.url) continue;
     if (!isSkippableUrl(parsed.url)) return parsed.url;
