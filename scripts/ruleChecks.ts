@@ -172,23 +172,53 @@ export function checkCommentLine(
   return issues;
 }
 
+// Remove trailing line comments so `catch {} // reason` is still detected
+function stripLineComment(line: string): string {
+  return (line.split("//", 2)[0] ?? "").trim();
+}
+
+function isEmptyCatchBody(body: string): boolean {
+  return body === "" || body.startsWith("}");
+}
+
+function readSameLineCatchBody(
+  lines: readonly string[],
+  index: number,
+  bracePos: number,
+): string {
+  let body = stripLineComment((lines.at(index) ?? "").slice(bracePos + 1));
+  for (
+    let cursor = index + 1;
+    body === "" && cursor < lines.length;
+    cursor += 1
+  ) {
+    body = stripLineComment(lines.at(cursor) ?? "");
+  }
+  return body;
+}
+
+function readNextLineCatchBody(
+  lines: readonly string[],
+  index: number,
+): string {
+  const next = stripLineComment(lines.at(index + 1) ?? "");
+  return next.startsWith("{")
+    ? stripLineComment(next.slice(1) || (lines.at(index + 2) ?? ""))
+    : "code";
+}
+
 // Flag catch blocks that contain neither statements nor diagnostics
-export function hasEmptyCatch(lines: string[]): boolean {
-  for (const [index, line] of lines.entries()) {
+export function hasEmptyCatch(lines: readonly string[]): boolean {
+  for (const [index, rawLine] of lines.entries()) {
+    const line = stripLineComment(rawLine);
     const catchPos = line.indexOf("catch");
     if (catchPos === -1) continue;
     const bracePos = line.indexOf("{", catchPos);
-    if (bracePos === -1) continue;
-    let body = line.slice(bracePos + 1).trim();
-    for (
-      let cursor = index + 1;
-      body === "" && cursor < lines.length;
-      cursor += 1
-    ) {
-      body = (lines.at(cursor) ?? "").trim();
-      if (body.startsWith("//")) body = "";
-    }
-    if (body === "" || body.startsWith("}")) return true;
+    const body =
+      bracePos === -1
+        ? readNextLineCatchBody(lines, index)
+        : readSameLineCatchBody(lines, index, bracePos);
+    if (isEmptyCatchBody(body)) return true;
   }
   return false;
 }

@@ -20,12 +20,33 @@ const FULL_REPO_TRIGGERS = new Set([
   "scripts/lint.ts",
   "scripts/taskRunner.ts",
   "scripts/rustCheck.ts",
+  "scripts/huskyGate.ts",
+  "scripts/affectedFiles.ts",
+  "scripts/checkCodeRules.ts",
+  "scripts/ruleChecks.ts",
+  "scripts/format.ts",
+  "scripts/configs/assets.ts",
   "scripts/configs/markdownlint.jsonc",
   "Cargo.toml",
   "rust/Cargo.toml",
   ".editorconfig",
+  ".gitignore",
+  ".gitattributes",
+  ".husky/pre-commit",
+  ".husky/pre-push",
+  ".husky/commit-msg",
 ]);
-const EXT_CANDIDATES = ["", ".ts", ".tsx", "/index.ts", "/index.tsx"];
+const EXT_CANDIDATES = [
+  "",
+  ".ts",
+  ".tsx",
+  ".d.ts",
+  ".json",
+  ".css",
+  "/index.ts",
+  "/index.tsx",
+];
+const ALIAS_PREFIXES = ["@/", "~/", "@@/", "~~/"] as const;
 const WORKSPACE_DIRS = [
   "entrypoints",
   "lib",
@@ -42,8 +63,9 @@ function resolveImport(
   known: Set<string>,
 ): string | undefined {
   let base: string | undefined;
-  if (spec.startsWith("@/")) {
-    base = path.posix.normalize(spec.slice(2));
+  const alias = ALIAS_PREFIXES.find((prefix) => spec.startsWith(prefix));
+  if (alias) {
+    base = path.posix.normalize(spec.slice(alias.length));
   } else if (spec.startsWith("./") || spec.startsWith("../")) {
     base = path.posix.normalize(
       path.posix.join(path.posix.dirname(fromFile), spec),

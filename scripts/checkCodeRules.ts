@@ -163,11 +163,18 @@ function hasComment(line: string): boolean {
   );
 }
 
+// Match ESLint max-lines by excluding the empty element after the final newline
+function splitLines(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  if (lines.length > 0 && lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
 // Check per-line rules using masked code lines and collect comment line numbers
 function ruleIssues(file: string, text: string): string[] {
-  const lines = text.split(/\r?\n/);
-  const maskedLines = (file.endsWith(".rs") ? text : maskLiterals(text)).split(
-    /\r?\n/,
+  const lines = splitLines(text);
+  const maskedLines = splitLines(
+    file.endsWith(".rs") ? text : maskLiterals(text),
   );
   const comments = new Set<number>();
   const issues: string[] = [];
@@ -260,7 +267,7 @@ function checkFilename(file: string): string[] {
 
 // Enforce line budget, header, comment layout, and naming conventions
 function structuralIssues(file: string, text: string): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = splitLines(text);
   return [
     ...(lines.length > MAX_LINES
       ? [`${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`]
@@ -307,9 +314,11 @@ function checkTrailingWhitespace(file: string, lines: string[]): string[] {
 }
 
 function checkJsonSyntax(file: string, text: string): string[] {
-  if (!JSON_EXTENSIONS.has(path.extname(file).toLowerCase())) return [];
+  const ext = path.extname(file).toLowerCase();
+  if (!JSON_EXTENSIONS.has(ext)) return [];
   try {
-    Bun.JSONC.parse(text);
+    if (ext === ".json" && !isJsoncHeader(file, ext)) JSON.parse(text);
+    else Bun.JSONC.parse(text);
     return [];
   } catch (error: unknown) {
     const detail = error instanceof Error ? error.message : String(error);
@@ -415,7 +424,7 @@ function checkVsCodeSettings(file: string, text: string): string[] {
 
 // Enforce line budget, final newline, clean whitespace, and format rules
 function commonTextIssues(file: string, text: string): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = splitLines(text);
   return [
     ...(lines.length > MAX_LINES
       ? [`${file}: ${String(lines.length)} lines exceeds ${String(MAX_LINES)}`]
@@ -446,7 +455,7 @@ function checkShellCommands(file: string, lines: string[]): string[] {
 
 // Validate tracked shell hooks for Bun-only commands and POSIX syntax
 function shellIssues(file: string, text: string, shell: string): string[] {
-  const lines = text.split(/\r?\n/);
+  const lines = splitLines(text);
   const issues: string[] = [];
   if (!lines.at(0)?.trim().startsWith("#")) {
     issues.push(`${file}:1: shell hook needs a # header comment`);
