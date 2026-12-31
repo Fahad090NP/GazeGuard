@@ -66,6 +66,8 @@ export interface LocalizedStrings {
   tipVideoFps: string;
   shortcutPause: string;
   shortcutMode: string;
+  shortcutSite: string;
+  shortcutAltClick: string;
   shortcutReveal: string;
   menuToggleSite: string;
   menuToggleMode: string;
@@ -82,7 +84,6 @@ export interface LocalizedStrings {
   toggleRevealImages: string;
   toggleRevealVideos: string;
   siteOverride: string;
-  siteDefault: string;
   clearOverride: string;
 }
 
@@ -151,6 +152,8 @@ const EN: LocalizedStrings = {
   tipVideoFps: "Maximum video frames analyzed per second.",
   shortcutPause: "Pause",
   shortcutMode: "Mode",
+  shortcutSite: "Site",
+  shortcutAltClick: "Alt+Click",
   shortcutReveal: "Reveal",
   menuToggleSite: "Toggle GazeGuard on this site",
   menuToggleMode: "Switch Blur Mode (Full / Region)",
@@ -167,7 +170,6 @@ const EN: LocalizedStrings = {
   toggleRevealImages: "Hover Images",
   toggleRevealVideos: "Hover Videos",
   siteOverride: "Site Rules",
-  siteDefault: "Default",
   clearOverride: "Clear",
 };
 
@@ -232,6 +234,8 @@ const AR: LocalizedStrings = {
   tipVideoFps: "الحد الأقصى لإطارات الفيديو المفحوصة في الثانية.",
   shortcutPause: "إيقاف",
   shortcutMode: "الوضع",
+  shortcutSite: "الموقع",
+  shortcutAltClick: "Alt+انقر",
   shortcutReveal: "إظهار",
   menuToggleSite: "تفعيل/تعطيل GazeGuard على هذا الموقع",
   menuToggleMode: "تبديل وضع التمويه (كامل / ذكي)",
@@ -249,7 +253,6 @@ const AR: LocalizedStrings = {
   toggleRevealImages: "إظهار الصور",
   toggleRevealVideos: "إظهار الفيديو",
   siteOverride: "قواعد الموقع",
-  siteDefault: "افتراضي",
   clearOverride: "مسح",
 };
 
@@ -316,6 +319,8 @@ const UR: LocalizedStrings = {
   tipVideoFps: "فی سیکنڈ ویڈیو فریمز کے تجزیے کی زیادہ سے زیادہ تعداد۔",
   shortcutPause: "وقفہ",
   shortcutMode: "موڈ",
+  shortcutSite: "سائٹ",
+  shortcutAltClick: "Alt+کلک",
   shortcutReveal: "ظاہر",
   menuToggleSite: "اس سائٹ پر GazeGuard چلائیں/روکیں",
   menuToggleMode: "بلر موڈ بدلیں (مکمل / اسمارٹ)",
@@ -332,7 +337,6 @@ const UR: LocalizedStrings = {
   toggleRevealImages: "تصاویر ظاہر",
   toggleRevealVideos: "ویڈیوز ظاہر",
   siteOverride: "سائٹ اصول",
-  siteDefault: "ڈیفالٹ",
   clearOverride: "صاف کریں",
 };
 
@@ -399,6 +403,8 @@ const TR: LocalizedStrings = {
   tipVideoFps: "Saniyede analiz edilen maksimum video karesi.",
   shortcutPause: "Duraklat",
   shortcutMode: "Mod",
+  shortcutSite: "Site",
+  shortcutAltClick: "Alt+Tıkla",
   shortcutReveal: "Göster",
   menuToggleSite: "Bu sitede GazeGuard'ı aç/kapat",
   menuToggleMode: "Bulanıklık Modunu Değiştir (Tam / Akıllı)",
@@ -415,7 +421,6 @@ const TR: LocalizedStrings = {
   toggleRevealImages: "Görsel Aç",
   toggleRevealVideos: "Video Aç",
   siteOverride: "Site Kuralları",
-  siteDefault: "Varsayılan",
   clearOverride: "Temizle",
 };
 

@@ -7,6 +7,16 @@
   gap: var(--gg-space-lg);
 }
 
+/* Screen-reader-only live region for status announcements */
+.gg-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* Header branding, status and engine pills, and primary action button */
 .gg-header {
   display: flex;

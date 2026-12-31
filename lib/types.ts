@@ -171,4 +171,5 @@ export type RuntimeMessage =
     }
   | { type: "pingOffscreen" }
   | { type: "getStats" }
-  | { type: "resetStats" };
+  | { type: "resetStats" }
+  | { type: "saveSettingsPatch"; patch: Partial<GazeGuardSettings> };

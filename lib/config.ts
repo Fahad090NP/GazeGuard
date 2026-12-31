@@ -1,4 +1,4 @@
-// Single source of truth for design tokens, UI labels, controls, and badge styling.
+// Single source of truth for design tokens, control descriptors, and badge styling.
 
 import type {
   BlurMode,
@@ -18,7 +18,6 @@ export interface SliderDescriptor {
   id: string;
   key: NumericSettingKey;
   group: "core" | "advanced";
-  label: string;
   min: number;
   max: number;
   step: number;
@@ -101,7 +100,6 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
     id: "gg-strictness",
     key: "strictness",
     group: "core",
-    label: "Strictness",
     min: 0.1,
     max: 1,
     step: 0.05,
@@ -112,7 +110,6 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
     id: "gg-blur-radius",
     key: "blurRadiusPx",
     group: "core",
-    label: "Blur Radius",
     min: 6,
     max: 48,
     step: 2,
@@ -123,7 +120,6 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
     id: "gg-video-fps",
     key: "maxVideoFps",
     group: "advanced",
-    label: "Video Scan Rate",
     min: 1,
     max: 24,
     step: 1,
@@ -134,7 +130,6 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
     id: "gg-hover-delay",
     key: "hoverDelayMs",
     group: "advanced",
-    label: "Hover Reveal Delay",
     min: 0,
     max: 3000,
     step: 50,
@@ -145,7 +140,6 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
     id: "gg-min-size",
     key: "minMediaSizePx",
     group: "advanced",
-    label: "Min Media Size",
     min: 16,
     max: 200,
     step: 4,
@@ -157,39 +151,33 @@ export const SLIDER_DESCRIPTORS: readonly SliderDescriptor[] = [
 // Feature toggles, detection presets, and blur rendering options
 export const TOGGLE_ITEMS: readonly {
   key: BooleanSettingKey;
-  label: string;
   resetsPreset: boolean;
 }[] = [
-  { key: "blurFemaleFaces", label: "Women", resetsPreset: true },
-  { key: "blurMaleFaces", label: "Men", resetsPreset: true },
-  { key: "blurNsfw", label: "NSFW", resetsPreset: true },
-  { key: "blurImages", label: "Images", resetsPreset: false },
-  { key: "blurVideos", label: "Videos", resetsPreset: false },
-  { key: "blurBackgrounds", label: "Backgrounds", resetsPreset: false },
-  { key: "grayscale", label: "Grayscale", resetsPreset: false },
-  { key: "blurryStart", label: "Blurry Start", resetsPreset: true },
-  { key: "revealImagesOnHover", label: "Hover Images", resetsPreset: false },
-  { key: "revealVideosOnHover", label: "Hover Videos", resetsPreset: false },
+  { key: "blurFemaleFaces", resetsPreset: true },
+  { key: "blurMaleFaces", resetsPreset: true },
+  { key: "blurNsfw", resetsPreset: true },
+  { key: "blurImages", resetsPreset: false },
+  { key: "blurVideos", resetsPreset: false },
+  { key: "blurBackgrounds", resetsPreset: false },
+  { key: "grayscale", resetsPreset: false },
+  { key: "blurryStart", resetsPreset: true },
+  { key: "revealImagesOnHover", resetsPreset: false },
+  { key: "revealVideosOnHover", resetsPreset: false },
 ];
 
 export const PRESET_LIST: readonly {
   id: Exclude<DetectionPreset, "custom">;
-  label: string;
-}[] = [
-  { id: "balanced", label: "Modest" },
-  { id: "strict", label: "Strict" },
-  { id: "nsfwOnly", label: "NSFW" },
+}[] = [{ id: "balanced" }, { id: "strict" }, { id: "nsfwOnly" }];
+
+export const BLUR_MODES: readonly { id: BlurMode }[] = [
+  { id: "full" },
+  { id: "region" },
 ];
 
-export const BLUR_MODES: readonly { id: BlurMode; label: string }[] = [
-  { id: "full", label: "Full Blur (Zero-Leak)" },
-  { id: "region", label: "Smart Region" },
-];
-
-export const BLUR_STYLES: readonly { id: BlurStyle; label: string }[] = [
-  { id: "blur", label: "Blur" },
-  { id: "darkBlur", label: "Dark Blur" },
-  { id: "solid", label: "Solid Cover" },
+export const BLUR_STYLES: readonly { id: BlurStyle }[] = [
+  { id: "blur" },
+  { id: "darkBlur" },
+  { id: "solid" },
 ];
 
 // Look up canonical slider descriptor for settings sanitization

@@ -264,6 +264,7 @@ export function ActiveSiteCard({
   onUpdateSiteProfile: (next: SiteProfile) => void;
   onClearSiteProfile: () => void;
 }>): ReactElement {
+  // Reflect disconnected tabs and completed rescans in the action label
   let actionLabel = strings.rescanPage;
   if (!tabConnected) {
     actionLabel = strings.reloadTab;
@@ -285,11 +286,13 @@ export function ActiveSiteCard({
             type="button"
             className="gg-btn gg-btn-compact"
             disabled={disabled}
-            aria-live="polite" // Announce rescan completion to assistive tech
             onClick={onRescan}
           >
             {actionLabel}
           </button>
+          <span role="status" aria-live="polite" className="gg-sr-only">
+            {actionLabel}
+          </span>
           <button
             type="button"
             className="gg-btn gg-btn-compact"
@@ -326,10 +329,13 @@ export function StatsCard({
     stats.scanned > 0
       ? `${String(Math.min(100, Math.round((stats.cacheHits / stats.scanned) * 100)))}%`
       : "0%";
-  const latencyLabel =
-    stats.scanned > 0 && stats.avgLatencyMs === 0
-      ? "<1ms"
-      : `${String(stats.avgLatencyMs)}ms`;
+  let latencyLabel = `${String(stats.avgLatencyMs)}ms`;
+  if (stats.scanned > 0 && stats.cacheHits >= stats.scanned) {
+    latencyLabel = "—";
+  } else if (stats.scanned > 0 && stats.avgLatencyMs === 0) {
+    // Only report sub-millisecond latency when an uncached inference actually ran
+    latencyLabel = "<1ms";
+  }
 
   const entries = [
     { label: strings.statScanned, value: formatCompactCount(stats.scanned) },
@@ -432,6 +438,7 @@ function renderPresetButtons(
   strings: LocalizedStrings,
   onImmediateChange: (next: GazeGuardSettings) => void,
 ): ReactElement {
+  // Keep descriptor tables label-free by resolving localized text from i18n
   return (
     <div className="gg-presets">
       {PRESET_LIST.map((item) => (
@@ -464,6 +471,7 @@ function renderPresetButtons(
   );
 }
 
+// Resolve localized toggle labels and enforce toggle dependency rules
 function getToggleLabel(
   key: BooleanSettingKey,
   strings: LocalizedStrings,
@@ -608,15 +616,19 @@ function SliderGroupCard({
       <div className="gg-details-body">
         {content}
         {onResetDefaults ? (
-          <button
-            type="button"
-            disabled={hydrating}
-            aria-live="polite"
-            className="gg-btn gg-btn-compact gg-reset-btn"
-            onClick={onResetDefaults}
-          >
-            {resetDone ? strings.resetDone : strings.resetDefaults}
-          </button>
+          <>
+            <button
+              type="button"
+              disabled={hydrating}
+              className="gg-btn gg-btn-compact gg-reset-btn"
+              onClick={onResetDefaults}
+            >
+              {resetDone ? strings.resetDone : strings.resetDefaults}
+            </button>
+            <span role="status" aria-live="polite" className="gg-sr-only">
+              {resetDone ? strings.resetDone : ""}
+            </span>
+          </>
         ) : undefined}
       </div>
     </details>

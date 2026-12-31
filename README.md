@@ -15,11 +15,12 @@ Privacy-first, 100% local AI Chromium MV3 extension for real-time face, gender, 
   text-safe background covers, Shadow DOM, `<svg><image>`, iframe support, separate image/video hover-reveal, timed snooze (`5m/15m/1h`),
   live tab badge counts, per-site mode overrides & whitelisting, live light/dark themes, and 4 languages (`en`, `ar`, `ur`, `tr` with RTL).
 
-## Models (Local Bundle — 12.6 MB Total)
+## Models & Runtime (Local Bundle — ~30.3 MB Total)
 
 - `yolov9_t_wholebody34.onnx`: **MIT-licensed** single-pass `YOLOv9-Wholebody34-T` FP32 CNN detector (`640x640`, `7.81 MB`)
   detecting bodies, females, and males in one pass with zero `GridSample`/`TopK` ops.
 - `nsfw_mobilenetv4.onnx`: 5-class FP16 dynamic-batch MobileNetV4 NSFW classifier (`[B,3,224,224]`, multi-crop full-axis coverage, `4.78 MB`).
+- `ort-wasm-simd-threaded.jspi.wasm`: bundled `onnxruntime-web` WebAssembly JSPI runtime (`17.09 MB`) enabling local WebGPU/WASM execution.
 
 ## Requirements & Installation
 

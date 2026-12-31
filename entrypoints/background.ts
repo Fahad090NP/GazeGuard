@@ -1,5 +1,11 @@
 // Background service worker managing offscreen lifecycle, per-tab badges, stats, and menus.
 
+import {
+  ensureOffscreenDocument,
+  hasOffscreenDocument,
+  sendToOffscreen,
+  startOffscreen,
+} from "@/lib/backgroundOffscreen.ts";
 import { BADGE_COLORS } from "@/lib/config.ts";
 import { DEFAULT_STATS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import { detectUiLocale, getUiStrings } from "@/lib/i18n.ts";
@@ -7,6 +13,8 @@ import {
   isProtectionPaused,
   loadSettings,
   loadStats,
+  patchSettings,
+  resolveEffectiveSettings,
   sanitizeSettings,
   saveStats,
   updateSettings,
@@ -25,7 +33,6 @@ import type {
 import { isHostnameWhitelisted, safeHostname } from "@/lib/url.ts";
 
 // Keep constants together before runtime state and listeners
-const OFFSCREEN_PATH = "/offscreen.html";
 const MENU_TOGGLE_SITE = "gazeguard-toggle-site";
 const MENU_TOGGLE_PAUSE = "gazeguard-toggle-pause";
 const MENU_TOGGLE_MODE = "gazeguard-toggle-mode";
@@ -33,9 +40,6 @@ const MENU_REVEAL_MEDIA = "gazeguard-reveal-media";
 const SNOOZE_ALARM_NAME = "gazeguard-snooze-resume";
 const TAB_COUNTS_SESSION_KEY = "gazeguard:tabBlurredCounts";
 const EWMA_WARM_THRESHOLD = 20;
-let offscreenCreating: Promise<void> | undefined;
-let offscreenReady: Promise<void> | undefined;
-let offscreenEstablished = false;
 let cachedStats: GazeGuardStats | undefined;
 let cachedSettings: GazeGuardSettings | undefined;
 let settingsGeneration = 0;
@@ -89,14 +93,6 @@ function trackTask(label: string, task: () => Promise<unknown>): void {
   });
 }
 
-async function hasOffscreenDocument(): Promise<boolean> {
-  const contexts = await browser.runtime.getContexts({
-    contextTypes: ["OFFSCREEN_DOCUMENT"],
-    documentUrls: [browser.runtime.getURL(OFFSCREEN_PATH)],
-  });
-  return contexts.length > 0;
-}
-
 // Load settings once per service-worker lifetime and refresh on storage changes
 async function getSettings(): Promise<GazeGuardSettings> {
   if (cachedSettings) return cachedSettings;
@@ -104,113 +100,6 @@ async function getSettings(): Promise<GazeGuardSettings> {
   const loaded = await loadSettings();
   if (generation === settingsGeneration) cachedSettings = loaded;
   return loaded;
-}
-
-// Wait until offscreen.html has registered its runtime.onMessage listener
-async function waitForOffscreenReady(): Promise<void> {
-  for (let attempt = 0; attempt < 30; attempt++) {
-    try {
-      const pong = await browser.runtime.sendMessage<
-        unknown,
-        { ok?: boolean } | undefined
-      >({
-        target: "offscreen",
-        payload: { type: "pingOffscreen" },
-      });
-      if (pong?.ok) return;
-    } catch (error: unknown) {
-      // Offscreen script may still be parsing on early pings; warn only if delayed
-      if (attempt >= 8) {
-        console.warn("background: offscreen readiness ping delayed", error);
-      }
-    }
-    const delayMs = attempt < 8 ? 40 : Math.min(200, 40 + (attempt - 8) * 20);
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
-  }
-  throw new Error("Offscreen document failed readiness ping");
-}
-
-// Serialize offscreen creation and trust fast-path established state unless forceVerify is set
-async function ensureOffscreenDocument(forceVerify = false): Promise<void> {
-  if (offscreenReady && offscreenEstablished && !forceVerify) {
-    return offscreenReady;
-  }
-  if (forceVerify && !(await hasOffscreenDocument())) {
-    offscreenReady = undefined;
-    offscreenEstablished = false;
-  }
-  offscreenReady ??= (async () => {
-    if (!(await hasOffscreenDocument())) {
-      offscreenCreating ??= browser.offscreen
-        .createDocument({
-          url: OFFSCREEN_PATH,
-          reasons: ["BLOBS"],
-          justification:
-            "Decode image blobs via createImageBitmap/canvas and run local WebGPU/WASM vision models for media filtering.",
-        })
-        .catch(async (error: unknown) => {
-          // Tolerate benign single-document race when another wake beat createDocument
-          const detail = error instanceof Error ? error.message : String(error);
-          if (
-            /single offscreen document/i.test(detail) &&
-            (await hasOffscreenDocument())
-          ) {
-            return;
-          }
-          throw error;
-        })
-        .finally(() => {
-          offscreenCreating = undefined;
-        });
-      await offscreenCreating;
-    }
-    await waitForOffscreenReady();
-    offscreenEstablished = true;
-  })().catch((error: unknown) => {
-    offscreenReady = undefined;
-    offscreenEstablished = false;
-    throw error;
-  });
-  return offscreenReady;
-}
-
-// Send an IPC envelope to offscreen, recreating and retrying once if offscreen died
-async function sendToOffscreen<T>(
-  payload: unknown,
-  settings?: GazeGuardSettings,
-): Promise<T | undefined> {
-  const attempted = offscreenReady;
-  try {
-    await ensureOffscreenDocument();
-    const response = await browser.runtime.sendMessage<unknown, T | undefined>({
-      target: "offscreen",
-      payload,
-      ...(settings && { settings }),
-    });
-    if (response !== undefined) return response;
-  } catch (error: unknown) {
-    // Only warn when a live offscreen document failed; skip normal Chrome idle eviction noise
-    if (await hasOffscreenDocument()) {
-      console.warn("background: offscreen message failed, recreating", error);
-    }
-  }
-  if (offscreenReady === attempted) {
-    offscreenReady = undefined;
-    offscreenEstablished = false;
-  }
-  await ensureOffscreenDocument(true);
-  return browser.runtime.sendMessage<unknown, T | undefined>({
-    target: "offscreen",
-    payload,
-    ...(settings && { settings }),
-  });
-}
-
-// Start the offscreen document without leaving a rejected promise unobserved
-function startOffscreen(): void {
-  ensureOffscreenDocument(true).catch((error: unknown) => {
-    console.error("GazeGuard offscreen startup failed", error);
-  });
 }
 
 function flushStatsNow(): void {
@@ -318,11 +207,23 @@ function recordStatsDelta(delta: StatsDelta): void {
     });
 }
 
+// Overlay sender frame and tab hostnames onto global settings for IPC fallback analysis
+function senderHostnames(sender: unknown): string[] {
+  const info = sender as { url?: string; tab?: { url?: string } } | undefined;
+  return [safeHostname(info?.url), safeHostname(info?.tab?.url)].filter(
+    (host) => host !== "",
+  );
+}
+
 // Fallback forwarder for callers routing single analysis via background
 async function forwardAnalysis(
   request: AnalyzeMediaRequest,
+  sender: unknown,
 ): Promise<AnalyzeMediaResponse> {
-  const settings = await getSettings();
+  const settings = resolveEffectiveSettings(
+    await getSettings(),
+    senderHostnames(sender),
+  );
   const response = await sendToOffscreen<AnalyzeMediaResponse>(
     request,
     settings,
@@ -340,8 +241,12 @@ async function forwardAnalysis(
 // Fallback forwarder for callers routing batch analysis via background
 async function forwardBatchAnalysis(
   request: AnalyzeBatchRequest,
+  sender: unknown,
 ): Promise<AnalyzeBatchResponse> {
-  const settings = await getSettings();
+  const settings = resolveEffectiveSettings(
+    await getSettings(),
+    senderHostnames(sender),
+  );
   const response = await sendToOffscreen<AnalyzeBatchResponse>(
     request,
     settings,
@@ -561,6 +466,7 @@ const HANDLED_MESSAGE_TYPES = new Set([
   "recordStatsDelta",
   "getStats",
   "resetStats",
+  "saveSettingsPatch",
 ]);
 
 // Query current offscreen engine status, surfacing startup/IPC errors explicitly
@@ -622,8 +528,23 @@ function handleStatsReadOrReset(reset: boolean): Promise<GazeGuardStats> {
   return promise;
 }
 
+// Route fallback analysis messages with sender-aware effective settings
+function forwardFallback(
+  message: RuntimeMessage,
+  sender: unknown,
+): Promise<unknown> | undefined {
+  if (message.type === "analyzeMedia") return forwardAnalysis(message, sender);
+  if (message.type === "analyzeBatch") {
+    return forwardBatchAnalysis(message, sender);
+  }
+  return undefined;
+}
+
 // Route background lifecycle, warmup retry, stats, and fallback analysis IPC messages
-async function handleMessage(message: RuntimeMessage): Promise<unknown> {
+async function handleMessage(
+  message: RuntimeMessage,
+  sender: unknown,
+): Promise<unknown> {
   if (message.type === "ensureOffscreen") {
     await ensureOffscreenDocument(true);
     return { ok: true };
@@ -637,8 +558,12 @@ async function handleMessage(message: RuntimeMessage): Promise<unknown> {
     recordStatsDelta(message);
     return { ok: true };
   }
-  if (message.type === "analyzeMedia") return forwardAnalysis(message);
-  if (message.type === "analyzeBatch") return forwardBatchAnalysis(message);
+  if (message.type === "saveSettingsPatch") {
+    await patchSettings(message.patch);
+    return { ok: true };
+  }
+  const fallback = forwardFallback(message, sender);
+  if (fallback) return fallback;
   if (message.type === "getStats") return handleStatsReadOrReset(false);
   if (message.type === "resetStats") return handleStatsReadOrReset(true);
   return undefined;
@@ -780,7 +705,7 @@ export default defineBackground(() => {
         return false;
       }
 
-      handleMessage(payload)
+      handleMessage(payload, sender)
         .then((result) => {
           sendResponse(result);
         })

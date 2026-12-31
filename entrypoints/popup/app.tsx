@@ -186,28 +186,32 @@ function useEngineStatus(): {
 
 // Query browser keyboard shortcut bindings dynamically from the manifest commands API
 function useShortcutSummary(strings: LocalizedStrings): string {
-  const revealHint = `Alt+Click: ${strings.shortcutReveal}`;
-  const [summary, setSummary] = useState<string>(
-    `Alt+G: ${strings.shortcutPause} • ${revealHint}`,
-  );
+  const revealHint = `${strings.shortcutAltClick}: ${strings.shortcutReveal}`;
+  const [summary, setSummary] = useState<string>(revealHint);
   useEffect(() => {
+    const labels: Record<string, string> = {
+      "toggle-pause": strings.shortcutPause,
+      "toggle-blur-mode": strings.shortcutMode,
+      "toggle-site": strings.shortcutSite,
+    };
     browser.commands
       .getAll()
       .then((commands) => {
-        const pause = commands.find((cmd) => cmd.name === "toggle-pause");
-        const mode = commands.find((cmd) => cmd.name === "toggle-blur-mode");
         const parts: string[] = [];
-        if (pause?.shortcut) {
-          parts.push(`${pause.shortcut}: ${strings.shortcutPause}`);
-        }
-        if (mode?.shortcut) {
-          parts.push(`${mode.shortcut}: ${strings.shortcutMode}`);
+        for (const cmd of commands) {
+          const label = cmd.name ? labels[cmd.name] : undefined;
+          if (label && cmd.shortcut) parts.push(`${cmd.shortcut}: ${label}`);
         }
         parts.push(revealHint);
         setSummary(parts.join(" • "));
       })
       .catch(logFailure("commands.getAll"));
-  }, [revealHint, strings.shortcutMode, strings.shortcutPause]);
+  }, [
+    revealHint,
+    strings.shortcutMode,
+    strings.shortcutSite,
+    strings.shortcutPause,
+  ]);
   return summary;
 }
 
@@ -236,7 +240,10 @@ function PopupHeader({
     <header className="gg-header">
       <div className="gg-brand">
         <h1 className="gg-title">{strings.appName}</h1>
-        <span className={cx("gg-pill", isInactiveHere && "gg-pill-paused")}>
+        <span
+          className={cx("gg-pill", isInactiveHere && "gg-pill-paused")}
+          aria-live="polite"
+        >
           {statusLabel}
         </span>
         {engine?.status === "error" ? (
@@ -244,12 +251,17 @@ function PopupHeader({
             type="button"
             className="gg-pill gg-pill-paused gg-pill-action"
             title={engine.error ?? strings.retryEngine}
+            aria-label={
+              engine.error
+                ? `${strings.retryEngine}: ${engine.error}`
+                : strings.retryEngine
+            }
             onClick={onRetryEngine}
           >
             {formatEngineLabel(engine, strings)}
           </button>
         ) : (
-          <span className="gg-pill gg-pill-engine">
+          <span className="gg-pill gg-pill-engine" aria-live="polite">
             {formatEngineLabel(engine, strings)}
           </span>
         )}
@@ -459,7 +471,12 @@ function App(): ReactElement {
       }
       const patch = pendingDraftRef.current;
       pendingDraftRef.current = undefined;
-      if (patch) commitSettingsPatch(patch);
+      if (patch) {
+        // Delegate the final write to the service worker so popup teardown cannot drop it
+        browser.runtime
+          .sendMessage({ type: "saveSettingsPatch", patch })
+          .catch(logFailure("pagehideSave"));
+      }
     };
 
     // Persist immediate changes cleanly and flush pending slider drags on close
