@@ -15,7 +15,7 @@ import {
   syncOnDomRemoval,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
-import { SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
+import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   extractStaticPayload,
   findVideoPreDetectHit,
@@ -147,7 +147,17 @@ export default defineContentScript({
     // Blur unverified media from frame 0 at document_start before settings/DOM settle
     injectPreloadBlurCss();
 
-    let rawSettings = await loadSettings();
+    // Keep protective defaults and live listeners if storage is temporarily unavailable
+    let rawSettings: GazeGuardSettings;
+    try {
+      rawSettings = await loadSettings();
+    } catch (error: unknown) {
+      console.warn(
+        "content: settings load failed, using protective defaults",
+        error,
+      );
+      rawSettings = { ...DEFAULT_SETTINGS, whitelist: [] };
+    }
     const frameReferrer =
       globalThis.self === globalThis.top ? "" : document.referrer;
     const siteHostnames = resolveSiteHostnames(
@@ -155,6 +165,8 @@ export default defineContentScript({
       frameReferrer,
       getAncestorOriginList(),
     );
+
+    // Per-site rules override global defaults while keeping frame ancestry in scope
     let settings = resolveEffectiveSettings(rawSettings, siteHostnames);
     const isWhitelistedSite = (list: readonly string[]): boolean =>
       siteHostnames.some((host) => isHostnameWhitelisted(host, list));
@@ -339,6 +351,7 @@ export default defineContentScript({
         return;
       }
 
+      // Re-evaluate late-decoding media and stop pending blur once an element fails to load
       element.addEventListener("load", () => {
         if (
           visibleElements.has(element) &&

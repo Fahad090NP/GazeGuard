@@ -3,6 +3,7 @@
 import { describe, expect, it } from "bun:test";
 
 import {
+  makeErrorResponse,
   resolveYoloThreshold,
   serializeInference,
   WHOLEBODY_STAGE_MASK,
@@ -15,6 +16,28 @@ import {
   STAGE_REGION_BOXES,
   STAGE_YOLO,
 } from "./predictionStore.ts";
+
+// Verify inference errors blur while media decode failures stay clean
+describe("makeErrorResponse", () => {
+  it("fails closed on runtime/ORT errors and fails open on media load errors", () => {
+    expect(
+      makeErrorResponse("Inference timed out", 0).decision.shouldBlur,
+    ).toBe(true);
+    expect(makeErrorResponse("WebGPU device lost", 0).decision.shouldBlur).toBe(
+      true,
+    );
+    expect(
+      makeErrorResponse("Session creation failed", 0).decision.shouldBlur,
+    ).toBe(true);
+    expect(
+      makeErrorResponse("Bitmap decode failed", 0).decision.shouldBlur,
+    ).toBe(false);
+    expect(
+      makeErrorResponse("Media fetch failed with status 404", 0).decision
+        .shouldBlur,
+    ).toBe(false);
+  });
+});
 
 describe("WHOLEBODY_STAGE_MASK and resolveYoloThreshold", () => {
   it("marks all person/gender/region stages complete and scales YOLO threshold monotonically", () => {

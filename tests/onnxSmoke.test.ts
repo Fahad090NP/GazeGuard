@@ -5,6 +5,9 @@ import path from "node:path";
 import { describe, expect, it } from "bun:test";
 import * as ort from "onnxruntime-web";
 
+import { evaluateNsfw } from "../lib/classifier.ts";
+import type { NsfwScores } from "../lib/types.ts";
+
 const MODELS_DIR = path.resolve(import.meta.dirname, "..", "public", "models");
 
 interface ModelCheck {
@@ -12,6 +15,24 @@ interface ModelCheck {
   inputShape: readonly number[];
   fillValue: number;
   expectedOutDims: readonly number[];
+}
+
+function softmax(logits: Float32Array): number[] {
+  const max = Math.max(...logits);
+  const exps = Array.from(logits, (value) => Math.exp(value - max));
+  const sum = exps.reduce((acc, value) => acc + value, 0);
+  return exps.map((value) => value / sum);
+}
+
+function toNsfwScores(logits: Float32Array): NsfwScores {
+  const probs = softmax(logits);
+  return {
+    drawing: probs.at(0) ?? 0,
+    hentai: probs.at(1) ?? 0,
+    neutral: probs.at(2) ?? 0,
+    porn: probs.at(3) ?? 0,
+    sexy: probs.at(4) ?? 0,
+  };
 }
 
 // Run one ONNX model with a synthetic tensor, assert output dims, and dispose all tensors
@@ -54,5 +75,33 @@ describe("bundled ONNX model inference smoke", () => {
       fillValue: 0,
       expectedOutDims: [1, 38, 8400],
     });
+  }, 30_000);
+
+  // Guard against false positives from solid black letterbox padding
+  it("classifies black letterbox padding as safe at every strictness", async () => {
+    const session = await ort.InferenceSession.create(
+      path.join(MODELS_DIR, "nsfw_mobilenetv4.onnx"),
+    );
+    const tensor = new ort.Tensor(
+      "float32",
+      new Float32Array(3 * 224 * 224).fill(0),
+      [1, 3, 224, 224],
+    );
+    try {
+      const outputs = await session.run({
+        [session.inputNames[0] ?? "input"]: tensor,
+      });
+      const output = Object.values(outputs)[0];
+      const logits = output?.data as Float32Array | undefined;
+      expect(logits).toBeDefined();
+      const scores = toNsfwScores(logits ?? new Float32Array(5));
+      for (const strictness of [0.1, 0.6, 1]) {
+        expect(evaluateNsfw(scores, strictness).matched).toBe(false);
+      }
+      output?.dispose();
+    } finally {
+      tensor.dispose();
+      await session.release();
+    }
   }, 30_000);
 });

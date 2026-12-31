@@ -95,8 +95,8 @@ function pumpScheduler(): void {
   if (!next) return;
 
   running = true;
-  next
-    .run()
+  const outcome = Promise.try(next.run);
+  outcome
     .then((value) => {
       next.resolve(value);
     })

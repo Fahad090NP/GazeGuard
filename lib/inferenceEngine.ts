@@ -322,15 +322,26 @@ function startDeduplicatedInference(
   return pending;
 }
 
-// Construct a fail-closed error response on timeouts and non-blurring on generic decode failures
+// Media load failures have no pixels to judge; every inference/runtime failure must blur
+const MEDIA_LOAD_ERROR_RE =
+  /decode|fetch|unsupported media|createImageBitmap|image load|canvas context/i;
+
+export function shouldProtectOnError(error: string): boolean {
+  return !MEDIA_LOAD_ERROR_RE.test(error);
+}
+
+// Construct a fail-closed error response on inference failures and a clean one on decode failures
 export function makeErrorResponse(
   error: string,
   startedAt: number,
 ): AnalyzeMediaResponse {
-  const timedOut = /timed?\s*out/i.test(error);
   return {
     ok: false,
-    decision: { shouldBlur: timedOut, reason: "error", confidence: 0 },
+    decision: {
+      shouldBlur: shouldProtectOnError(error),
+      reason: "error",
+      confidence: 0,
+    },
     cached: false,
     latencyMs: Math.round(performance.now() - startedAt),
     error,

@@ -36,7 +36,7 @@ Center cropping alone misses explicit content near the edges of wide or tall med
 - Wider or taller media uses `count = min(16, ceil(aspect))` windows with `along = max(short, long / count)`.
 - For aspect <= 16, crops stay square and overlap; beyond 16:1, crops compress along the long axis so no region is skipped.
 - The worst `porn * 1.4 + hentai * 1.4 + sexy` score across all crops wins, computed in one batched `[B, 3, 224, 224]` forward pass.
-- The shared canvas is filled with neutral gray `#808080` before every crop so transparent PNG/WebP pixels never turn black or blend with the previous crop.
+- The shared canvas is filled with black `#000000` before every crop; gray padding scores as suggestive on this classifier and would cause false positives.
 
 ## MV3 Runtime Constraints
 

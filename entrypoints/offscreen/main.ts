@@ -7,6 +7,7 @@ import {
   analyzeMediaPayload,
   getEngineStatus,
   retryInferenceWarmup,
+  shouldProtectOnError,
   warmUpInferenceEngine,
 } from "@/lib/inferenceEngine.ts";
 import {
@@ -154,12 +155,12 @@ function makePayloadError(
   if (payload.type === "lookupCacheBatch") {
     return { ok: false, hits: {} };
   }
-  const timedOut = /timed?\s*out/i.test(errorText);
+  const shouldBlur = shouldProtectOnError(errorText);
   if (payload.type === "analyzeBatch") {
     const results = payload.items.map(() => ({
       ok: false,
       decision: {
-        shouldBlur: timedOut,
+        shouldBlur,
         reason: "error" as const,
         confidence: 0,
       },
@@ -175,10 +176,10 @@ function makePayloadError(
     };
   }
 
-  // A timed-out inference is the hardest frame, so keep protection active instead of exposing it
+  // Runtime and inference failures keep protection active instead of exposing unjudged media
   return {
     ok: false,
-    decision: { shouldBlur: timedOut, reason: "error", confidence: 0 },
+    decision: { shouldBlur, reason: "error", confidence: 0 },
     cached: false,
     latencyMs: 0,
     error: errorText,

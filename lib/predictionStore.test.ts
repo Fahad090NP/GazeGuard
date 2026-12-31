@@ -191,6 +191,17 @@ describe("computeDHashFromRgba", () => {
 
 // Verify priority ordering and latest-frame-wins video coalescing
 describe("scheduleInference", () => {
+  it("recovers after a synchronous task throw without deadlocking the queue", async () => {
+    const failed = scheduleInference(() => {
+      throw new Error("Synchronous task failure");
+    });
+    await expect(failed).rejects.toThrow("Synchronous task failure");
+    await expect(
+      scheduleInference(() => Promise.resolve("recovered")),
+    ).resolves.toBe("recovered");
+  });
+
+  // Verify priority order and latest-frame-wins video coalescing
   it("runs video and viewport ahead of prefetch and drops superseded queued video frames", async () => {
     const order: string[] = [];
     const gate = Promise.withResolvers<boolean>();
