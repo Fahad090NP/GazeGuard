@@ -29,6 +29,7 @@ export interface PendingUniqueItem {
   item: AnalyzeMediaRequest;
   flightKey: string;
   slotIndices: number[];
+  flightPromise: Promise<CachedPrediction>;
   resolveFlight: (entry: CachedPrediction) => void;
   rejectFlight: (reason: unknown) => void;
 }
@@ -48,7 +49,6 @@ function createFlightEntry(
   item: AnalyzeMediaRequest,
   flightKey: string,
   slotIdx: number,
-  cacheable: boolean,
 ): PendingUniqueItem {
   const flight = Promise.withResolvers<CachedPrediction>();
 
@@ -56,11 +56,11 @@ function createFlightEntry(
   flight.promise.catch((error: unknown) => {
     console.warn("batchFlights: in-flight inference failed", error);
   });
-  if (cacheable) inFlightRequests.set(flightKey, flight.promise);
   return {
     item,
     flightKey,
     slotIndices: [slotIdx],
+    flightPromise: flight.promise,
     resolveFlight: flight.resolve,
     rejectFlight: flight.reject,
   };
@@ -110,7 +110,7 @@ function attachOrCreateSlot(input: {
     sameBatch.slotIndices.push(input.idx);
     return;
   }
-  const entry = createFlightEntry(input.item, flightKey, input.idx, cacheable);
+  const entry = createFlightEntry(input.item, flightKey, input.idx);
   input.uniqueToRun.push(entry);
   if (cacheable) input.batchByKey.set(flightKey, entry);
 }
@@ -151,6 +151,13 @@ export async function partitionBatchItems(
       awaiting,
       uniqueToRun,
     });
+  }
+
+  // Publish flight promises only after all same-batch duplicates share one slotIndices list
+  for (const pending of uniqueToRun) {
+    if (pending.item.mediaKind !== "video") {
+      inFlightRequests.set(pending.flightKey, pending.flightPromise);
+    }
   }
 
   return { awaiting, uniqueToRun };

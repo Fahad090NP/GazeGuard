@@ -283,6 +283,11 @@ async function runInference(
             },
             stagesRun: settings.blurNsfw ? STAGE_NSFW : 0,
           };
+
+      // Never publish a frame superseded while inference was running
+      if (isCancelled()) {
+        throw new Error("Superseded by newer video frame");
+      }
       if (cacheable) {
         storePrediction(request.key, result, dHash);
       } else if (dHash) {

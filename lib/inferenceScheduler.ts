@@ -16,6 +16,7 @@ interface ScheduledTask<T> {
 }
 
 const pendingQueue: ScheduledTask<unknown>[] = [];
+let activeTask: ScheduledTask<unknown> | undefined;
 let running = false;
 let consecutiveVideoRuns = 0;
 const MAX_CONSECUTIVE_VIDEO_RUNS = 2;
@@ -36,8 +37,14 @@ function scheduleNextPump(): void {
   pumpChannel.port2.postMessage(undefined);
 }
 
-// Evict an older queued task sharing the same coalesceKey so live video always runs newest frame
+// Evict older queued and running tasks sharing the same coalesceKey so live video runs newest frame
 function dropStaleCoalesced(coalesceKey: string): void {
+  const stale = activeTask;
+  if (stale?.coalesceKey === coalesceKey) {
+    activeTask = undefined;
+    stale.onDropped?.();
+    stale.reject(new Error("Superseded by newer video frame"));
+  }
   for (let i = pendingQueue.length - 1; i >= 0; i -= 1) {
     const existing = pendingQueue.at(i);
     if (existing?.coalesceKey !== coalesceKey) continue;
@@ -95,6 +102,7 @@ function pumpScheduler(): void {
   if (!next) return;
 
   running = true;
+  activeTask = next;
   const outcome = Promise.try(next.run);
   outcome
     .then((value) => {
@@ -104,6 +112,7 @@ function pumpScheduler(): void {
       next.reject(error);
     })
     .finally(() => {
+      if (activeTask === next) activeTask = undefined;
       running = false;
 
       // Yield via MessageChannel so popup IPC stays responsive without 4ms timer clamping

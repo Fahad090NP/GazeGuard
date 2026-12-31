@@ -309,8 +309,38 @@ describe("scheduleInference", () => {
     expect(order).toEqual(["blocker", "fresh-video", "viewport", "prefetch"]);
   });
 
+  // A newer frame must also cancel the currently running frame, not only queued ones
+  it("drops the running task sharing a coalesceKey", async () => {
+    let dropped = 0;
+    const gate = Promise.withResolvers<string>();
+    const stale = scheduleInference(() => gate.promise, {
+      priority: PRIORITY_VIDEO,
+      coalesceKey: "live-video",
+      onDropped: () => {
+        dropped += 1;
+      },
+    });
+    const fresh = scheduleInference(() => Promise.resolve("fresh-frame"), {
+      priority: PRIORITY_VIDEO,
+      coalesceKey: "live-video",
+    });
+
+    const staleError = await stale.catch((error: unknown) =>
+      error instanceof Error ? error.message : String(error),
+    );
+    expect(staleError).toContain("Superseded");
+    expect(dropped).toBe(1);
+
+    gate.resolve("stale-frame");
+    await expect(fresh).resolves.toBe("fresh-frame");
+  });
+
   // Yield every 3rd slot so continuous live video never starves waiting viewport thumbnails
   it("prevents continuous video frames from starving viewport tasks", async () => {
+    // Reset the scheduler's consecutive-video counter before checking fair queuing
+    await scheduleInference(() => Promise.resolve(), {
+      priority: PRIORITY_VIEWPORT,
+    });
     const order: string[] = [];
     const gate = Promise.withResolvers<boolean>();
     const blocker = scheduleInference(() => gate.promise, {
