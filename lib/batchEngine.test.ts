@@ -85,9 +85,13 @@ describe("Spatial Atlas layout and coordinate mapping", () => {
 
 // Verify multi-crop NSFW covers 100% of wide, tall, and ultrawide frames
 describe("computeNsfwCropWindows", () => {
-  it("uses 1 crop for near-square/4:3 media and 2 overlapping crops for 16:9 / 9:16 frames", () => {
-    expect(computeNsfwCropWindows(500, 480)).toHaveLength(1);
-    expect(computeNsfwCropWindows(800, 600)).toHaveLength(1);
+  it("uses 1 full-frame letterbox crop for near-square/4:3 media and 2 crops for 16:9 / 9:16 frames", () => {
+    expect(computeNsfwCropWindows(500, 480)).toEqual([
+      { sx: 0, sy: 0, sw: 500, sh: 480, letterbox: true },
+    ]);
+    expect(computeNsfwCropWindows(800, 600)).toEqual([
+      { sx: 0, sy: 0, sw: 800, sh: 600, letterbox: true },
+    ]);
 
     const wide = computeNsfwCropWindows(1280, 720);
     expect(wide).toEqual([

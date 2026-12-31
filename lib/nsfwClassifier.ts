@@ -14,7 +14,6 @@ import type { NsfwScores } from "./types.ts";
 
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_STRIDE = 3 * NSFW_PLANE;
-const MULTI_CROP_ASPECT_THRESHOLD = 1.25;
 const LETTERBOX_ASPECT_CEILING = 1.45;
 const VIDEO_FAST_LETTERBOX_CEILING = 1.85;
 const VIDEO_SECOND_PASS_RISK = 0.12;
@@ -88,11 +87,7 @@ export function computeNsfwCropWindows(
   const long = Math.max(srcW, srcH);
   const aspect = long / short;
 
-  if (aspect <= MULTI_CROP_ASPECT_THRESHOLD) {
-    return [
-      { sx: (srcW - short) / 2, sy: (srcH - short) / 2, sw: short, sh: short },
-    ];
-  }
+  // Letterbox the entire frame up to 1.45 so no near-square edge content is cropped away
   if (aspect <= LETTERBOX_ASPECT_CEILING) {
     return [{ sx: 0, sy: 0, sw: srcW, sh: srcH, letterbox: true }];
   }

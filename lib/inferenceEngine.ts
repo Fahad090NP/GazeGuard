@@ -3,7 +3,7 @@
 // Centralized imports for ORT classifiers, Wholebody34 detection, scheduling, and caching
 import { evaluateFaces, evaluatePrediction } from "./classifier.ts";
 import { INFERENCE_TIMEOUT_MS, ZERO_NSFW } from "./constants.ts";
-import { hasWebGpu } from "./genderClassifier.ts";
+import { hasWebGpu, retryWebGpuProbe } from "./genderClassifier.ts";
 import {
   PRIORITY_PREFETCH,
   PRIORITY_VIDEO,
@@ -81,6 +81,7 @@ export function getEngineStatus(): EngineStatus {
 
 // Clear a poisoned warmup state and re-run initialization on explicit user retry
 export function retryInferenceWarmup(): Promise<void> {
+  retryWebGpuProbe();
   warmupPromise = undefined;
   return warmUpInferenceEngine();
 }

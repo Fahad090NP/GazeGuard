@@ -5,8 +5,9 @@ import * as ort from "onnxruntime-web/jspi";
 import { upcastOnnxFp16ToFp32 } from "./onnxFp32.ts";
 
 let ortEnvConfigured = false;
-let ortCreateQueue: Promise<unknown> = Promise.resolve();
-let ortRunQueue: Promise<unknown> = Promise.resolve();
+
+// Single queue serializes both session creation and inference runs on the shared WebGPU device
+let ortQueue: Promise<unknown> = Promise.resolve();
 export type WebGpuMode = "f16" | "fp32" | "none";
 let webGpuModePromise: Promise<WebGpuMode> | undefined;
 const sessionResetCallbacks = new Set<() => void>();
@@ -27,6 +28,11 @@ function resetAllOrtSessions(): void {
   for (const reset of sessionResetCallbacks) {
     reset();
   }
+}
+
+// Allow an explicit user retry to re-probe WebGPU after a transient device failure
+export function retryWebGpuProbe(): void {
+  webGpuModePromise = undefined;
 }
 
 // Strip ignored powerPreference on Windows so Chrome does not log crbug.com/369219127 in offscreen.html
@@ -134,7 +140,7 @@ async function loadFp32ModelBytes(modelUrl: string): Promise<Uint8Array> {
 export function createOrtSession(
   modelPath: string,
 ): Promise<ort.InferenceSession> {
-  const task = ortCreateQueue.then(async () => {
+  const task = ortQueue.then(async () => {
     const mode = await getWebGpuMode();
     ensureOrtWasmEnv();
     const modelUrl = browser.runtime.getURL(
@@ -159,7 +165,7 @@ export function createOrtSession(
       return createWithProviders(source, ["wasm"]);
     }
   });
-  ortCreateQueue = task.catch((error: unknown) => {
+  ortQueue = task.catch((error: unknown) => {
     console.warn("ort: session creation failed", error);
     return false;
   });
@@ -209,7 +215,7 @@ export function runOrtSession(
   session: ort.InferenceSession,
   feeds: Record<string, ort.Tensor>,
 ): Promise<ort.InferenceSession.OnnxValueMapType> {
-  const task = ortRunQueue.then(async () => {
+  const task = ortQueue.then(async () => {
     await yieldToExtensionUi();
     try {
       return await session.run(feeds);
@@ -221,7 +227,7 @@ export function runOrtSession(
       throw error;
     }
   });
-  ortRunQueue = task.catch((error: unknown) => {
+  ortQueue = task.catch((error: unknown) => {
     console.warn("ort: session run failed", error);
     return false;
   });

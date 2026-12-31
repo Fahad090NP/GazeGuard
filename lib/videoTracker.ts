@@ -180,6 +180,10 @@ function applyTemporalDecision(
           regions: state.tracks.map((t) => t.box),
         };
         applyDecision(state.video, coasted, response.raw, response.stagesRun);
+      } else {
+        // Drop stale region overlays once the last coasted track expires
+        state.isBlurred = false;
+        clearBlur(state.video);
       }
     }
     return;

@@ -535,8 +535,8 @@ export async function lookupPersistentPrediction(
   settings: GazeGuardSettings,
 ): Promise<CachedPrediction | undefined> {
   const l1 = predictionCache.get(key);
-  if (l1 !== undefined) {
-    return isCachedPredictionSufficient(l1, settings) ? l1 : undefined;
+  if (l1 !== undefined && isCachedPredictionSufficient(l1, settings)) {
+    return l1;
   }
   if (key.startsWith("canvas:") || key.startsWith("blob:")) return undefined;
 
@@ -544,9 +544,10 @@ export async function lookupPersistentPrediction(
   if (!db) return undefined;
 
   const entry = toFreshEntry(await readIdbRecord(db, key), Date.now());
-  if (!entry) return undefined;
+  if (!entry || !isCachedPredictionSufficient(entry, settings))
+    return undefined;
   predictionCache.set(key, entry);
-  return isCachedPredictionSufficient(entry, settings) ? entry : undefined;
+  return entry;
 }
 
 const DHASH_MAX_HAMMING = 3;
@@ -684,10 +685,8 @@ function collectBatchL1Hits(
   const misses: string[] = [];
   for (const key of keys) {
     const l1 = predictionCache.get(key);
-    if (l1 !== undefined) {
-      if (isCachedPredictionSufficient(l1, settings)) {
-        Reflect.set(hits, key, l1);
-      }
+    if (l1 !== undefined && isCachedPredictionSufficient(l1, settings)) {
+      Reflect.set(hits, key, l1);
       continue;
     }
     if (!key.startsWith("canvas:") && !key.startsWith("blob:")) {

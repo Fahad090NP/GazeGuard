@@ -32,7 +32,7 @@ Both models are bundled under `public/models/` and run locally in the offscreen 
 
 Center cropping alone misses explicit content near the edges of wide or tall media. `computeNsfwCropWindows` instead guarantees 100% long-axis coverage with a bounded inference budget:
 
-- Near-square media (aspect <= 1.25) uses one centered square crop; `4:3` / `4:5` (aspect <= 1.45) uses one letterboxed crop.
+- Near-square, `4:3`, and `4:5` media (aspect <= 1.45) uses one full-frame letterboxed crop so no edge content is lost.
 - Wider or taller media uses `count = min(16, ceil(aspect))` windows with `along = max(short, long / count)`.
 - For aspect <= 16, crops stay square and overlap; beyond 16:1, crops compress along the long axis so no region is skipped.
 - The worst `porn * 1.4 + hentai * 1.4 + sexy` score across all crops wins, computed in one batched `[B, 3, 224, 224]` forward pass.
