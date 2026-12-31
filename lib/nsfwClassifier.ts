@@ -151,7 +151,9 @@ function renderNsfwCropInto(input: {
   drawCropToSurface(ctx, bitmap, crop);
 
   const { data } = ctx.getImageData(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
-  if (data.length < NSFW_PLANE * 4) return;
+  if (data.length < NSFW_PLANE * 4) {
+    throw new Error("NSFW crop RGBA readback shorter than expected");
+  }
   const gBase = baseOffset + NSFW_PLANE;
   const bBase = gBase + NSFW_PLANE;
   let offset = 0;

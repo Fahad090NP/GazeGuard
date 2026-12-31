@@ -75,7 +75,9 @@ export function getPersonDetectorSession(): Promise<ort.InferenceSession> {
 
 function normalizeFullRgbaToChw(rgba: Uint8ClampedArray): void {
   const pixelCount = YOLO_INPUT_SIZE * YOLO_INPUT_SIZE;
-  if (rgba.length < pixelCount * 4) return;
+  if (rgba.length < pixelCount * 4) {
+    throw new Error("YOLO atlas RGBA readback shorter than expected");
+  }
   const chw = yoloChwBuffer;
   const gBase = pixelCount;
   const bBase = pixelCount * 2;

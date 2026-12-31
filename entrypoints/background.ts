@@ -33,7 +33,6 @@ const MENU_REVEAL_MEDIA = "gazeguard-reveal-media";
 const SNOOZE_ALARM_NAME = "gazeguard-snooze-resume";
 const TAB_COUNTS_SESSION_KEY = "gazeguard:tabBlurredCounts";
 const EWMA_WARM_THRESHOLD = 20;
-
 let offscreenCreating: Promise<void> | undefined;
 let offscreenReady: Promise<void> | undefined;
 let offscreenEstablished = false;
@@ -46,7 +45,6 @@ let settingsWriteQueue: Promise<void> = Promise.resolve();
 let menuQueue: Promise<void> = Promise.resolve();
 const tabBlurredCounts = new Map<number, number>();
 let tabCountsLoaded: Promise<void> | undefined;
-
 function ensureTabCountsLoaded(): Promise<void> {
   tabCountsLoaded ??= browser.storage.session
     .get(TAB_COUNTS_SESSION_KEY)
@@ -66,7 +64,6 @@ function ensureTabCountsLoaded(): Promise<void> {
     });
   return tabCountsLoaded;
 }
-
 function persistTabCounts(): void {
   const payload: Record<string, number> = {};
   for (const [tabId, count] of tabBlurredCounts) {
@@ -606,9 +603,12 @@ function handleStatsReadOrReset(reset: boolean): Promise<GazeGuardStats> {
           statsFlushTimer = undefined;
         }
         await notifyOffscreenStats("resetStats"); // Drop buffered deltas before zeroing persisted counters
-        cachedStats = { ...DEFAULT_STATS };
-        await saveStats(cachedStats);
-        resolve(cachedStats);
+
+        // Persist first so a storage failure never wipes the in-memory snapshot
+        const empty = { ...DEFAULT_STATS };
+        await saveStats(empty);
+        cachedStats = empty;
+        resolve(empty);
         return;
       }
       await notifyOffscreenStats("flushStats");
