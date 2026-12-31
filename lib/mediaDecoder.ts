@@ -44,13 +44,21 @@ function rememberAnonOrigin(origin: string | undefined): void {
   anonOnlyOrigins.add(origin);
 }
 
+// Combine the short fetch cap with the caller's inference deadline
+function fetchSignal(external?: AbortSignal): AbortSignal {
+  return external
+    ? AbortSignal.any([AbortSignal.timeout(FETCH_TIMEOUT_MS), external])
+    : AbortSignal.timeout(FETCH_TIMEOUT_MS);
+}
+
 async function tryAuthenticatedFetch(
   url: string,
+  signal: AbortSignal,
 ): Promise<{ blob?: Blob; corsTypeError: boolean }> {
   try {
     const authed = await fetch(url, {
       credentials: "include",
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      signal,
     });
     if (authed.ok) return { blob: await authed.blob(), corsTypeError: false };
     if (authed.status === 401 || authed.status === 403) {
@@ -65,18 +73,22 @@ async function tryAuthenticatedFetch(
 }
 
 // Skip credentials:include on origins learned to reject it with CORS TypeError (e.g. ACAO:*)
-export async function fetchMediaBlob(url: string): Promise<Blob> {
+export async function fetchMediaBlob(
+  url: string,
+  externalSignal?: AbortSignal,
+): Promise<Blob> {
+  const signal = fetchSignal(externalSignal);
   const origin = parseUrlOrigin(url);
   let sawCorsTypeError = false;
   if (!origin || !anonOnlyOrigins.has(origin)) {
-    const attempt = await tryAuthenticatedFetch(url);
+    const attempt = await tryAuthenticatedFetch(url, signal);
     if (attempt.blob) return attempt.blob;
     sawCorsTypeError = attempt.corsTypeError;
   }
 
   const anon = await fetch(url, {
     credentials: "omit",
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    signal,
   });
   if (!anon.ok) {
     throw new Error(`Media fetch failed with status ${String(anon.status)}`);
@@ -132,6 +144,7 @@ async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
 // Decode data URLs directly via base64+Blob, falling back to fast bounded fetch for remote URLs
 export async function decodeMediaBitmap(
   request: AnalyzeMediaRequest,
+  signal?: AbortSignal,
 ): Promise<ImageBitmap> {
   const sourceUrl = request.dataUrl ?? request.src;
   if (!isAllowedMediaUrl(sourceUrl)) {
@@ -147,5 +160,5 @@ export async function decodeMediaBitmap(
       return decodeCappedBitmap(new Blob([bytes], { type: mimeType }));
     }
   }
-  return decodeCappedBitmap(await fetchMediaBlob(sourceUrl));
+  return decodeCappedBitmap(await fetchMediaBlob(sourceUrl, signal));
 }

@@ -44,4 +44,28 @@ describe("fetchMediaBlob", () => {
     await fetchMediaBlob("https://private.example.com/d.jpg");
     expect(calls).toEqual(["include", "omit", "include", "omit"]);
   });
+
+  it("propagates an external abort signal to the in-flight fetch", async () => {
+    const signals: (AbortSignal | undefined)[] = [];
+    fetchSpy = spyOn(globalThis, "fetch").mockImplementation(((
+      _input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      signals.push(init?.signal ?? undefined);
+      return Promise.reject(new TypeError("Failed to fetch"));
+    }) as typeof fetch);
+
+    const controller = new AbortController();
+    await expect(
+      fetchMediaBlob(
+        "https://private.example.com/abort.jpg",
+        controller.signal,
+      ),
+    ).rejects.toThrow("Failed to fetch");
+    expect(signals).toHaveLength(2);
+    expect(signals[0]?.aborted).toBeFalse();
+    controller.abort();
+    expect(signals[0]?.aborted).toBeTrue();
+    expect(signals[1]?.aborted).toBeTrue();
+  });
 });

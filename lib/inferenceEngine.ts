@@ -118,18 +118,21 @@ export function classifyNsfwBatch(
   return classifyNsfwBatchOnnx(bitmaps);
 }
 
-// Race inference against a bounded timeout and invoke onTimeout so queued tasks bail cleanly
+// Race inference against a bounded timeout, aborting in-flight fetches on expiry
 export async function withInferenceTimeout<T>(
-  task: Promise<T>,
+  task: Promise<T> | ((signal: AbortSignal) => Promise<T>),
   onTimeout?: () => void,
 ): Promise<T> {
+  const controller = new AbortController();
   const timeout = Promise.withResolvers<never>();
   const timer = setTimeout(() => {
+    controller.abort();
     onTimeout?.();
     timeout.reject(new Error("Inference timed out"));
   }, INFERENCE_TIMEOUT_MS);
   try {
-    return await Promise.race([task, timeout.promise]);
+    const work = typeof task === "function" ? task(controller.signal) : task;
+    return await Promise.race([work, timeout.promise]);
   } finally {
     clearTimeout(timer);
   }
@@ -224,10 +227,11 @@ async function runInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
   isCancelled: () => boolean,
+  signal: AbortSignal,
 ): Promise<CachedPrediction> {
   const [warmupOutcome, bitmapOutcome] = await Promise.allSettled([
     warmUpInferenceEngine(),
-    decodeMediaBitmap(request),
+    decodeMediaBitmap(request, signal),
   ]);
   if (warmupOutcome.status === "rejected") {
     if (bitmapOutcome.status === "fulfilled") bitmapOutcome.value.close();
@@ -310,7 +314,7 @@ function startDeduplicatedInference(
 
   let cancelled = false;
   const pending = withInferenceTimeout(
-    runInference(request, settings, () => cancelled),
+    (signal) => runInference(request, settings, () => cancelled, signal),
     () => {
       cancelled = true;
     },
