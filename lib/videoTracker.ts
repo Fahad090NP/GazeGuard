@@ -426,7 +426,11 @@ async function analyzeCapturedFrame(input: {
     return;
   }
   if (stale) {
+    // Fail closed on a positive stale result while never clearing blur on stale negatives
     state.lastAnalyzedMs = now;
+    if (response.decision.shouldBlur) {
+      applyDecision(state.video, response.decision);
+    }
     return;
   }
 

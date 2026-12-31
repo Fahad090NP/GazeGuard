@@ -53,12 +53,10 @@ async function tryAuthenticatedFetch(
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (authed.ok) return { blob: await authed.blob(), corsTypeError: false };
-    if (authed.status !== 401 && authed.status !== 403) {
-      throw new Error(
-        `Media fetch failed with status ${String(authed.status)}`,
-      );
+    if (authed.status === 401 || authed.status === 403) {
+      return { corsTypeError: true };
     }
-    return { corsTypeError: false };
+    throw new Error(`Media fetch failed with status ${String(authed.status)}`);
   } catch (error: unknown) {
     if (!isRetryableAuthError(error)) throw error;
     console.warn("mediaDecoder: authenticated fetch failed, retrying", error);

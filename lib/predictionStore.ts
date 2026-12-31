@@ -311,9 +311,8 @@ async function openPredictionDb(): Promise<IDBDatabase | undefined> {
       resolve({});
     });
     req.addEventListener("blocked", () => {
+      // Transient while another tab finishes closing its old DB version; keep the open pending
       console.warn("predictionStore: indexedDB open blocked by another tab");
-      recordIdbOpenFailure();
-      resolve({});
     });
   } catch (error: unknown) {
     console.warn("predictionStore: indexedDB open failed", error);

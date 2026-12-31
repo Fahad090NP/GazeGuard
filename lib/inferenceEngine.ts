@@ -151,6 +151,7 @@ function shouldRunRegionVideoNsfw(
     if (oldest !== undefined) videoNsfwCounters.delete(oldest);
   }
   const count = (videoNsfwCounters.get(videoId) ?? 0) + 1;
+  videoNsfwCounters.delete(videoId); // Refresh LRU order so active videos are never evicted
   videoNsfwCounters.set(videoId, count);
   return count === 1 || count % VIDEO_NSFW_REGION_INTERVAL === 0;
 }
