@@ -109,10 +109,7 @@ export function warmUpInferenceEngine(): Promise<void> {
   return warmupPromise;
 }
 
-// Scale Wholebody34 confidence threshold smoothly with strictness for high female recall
-export function resolveYoloThreshold(strictness: number): number {
-  return Math.max(0.18, 0.42 - strictness * 0.24);
-}
+export { resolveYoloThreshold } from "./math.ts";
 
 // Classify multiple bitmaps and all their crops in a single batched MobileNetV4 pass
 export function classifyNsfwBatch(

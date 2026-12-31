@@ -626,6 +626,26 @@ export function tryApplyCachedPrediction(
   return true;
 }
 
+function isImageSrcRemoval(
+  target: HTMLImageElement,
+  attributeName: MutationRecord["attributeName"],
+): boolean {
+  return (
+    attributeName === "src" && !target.getAttribute("src") && !target.srcset
+  );
+}
+
+function resetAndArmMutatedImage(
+  target: HTMLImageElement,
+  settings: GazeGuardSettings,
+  active: boolean,
+): void {
+  scannedSignatures.delete(target);
+  if (!active || !settings.blurImages) return;
+  resetElementBlurState(target);
+  markPendingBlur(target, settings);
+}
+
 // Clear stale signatures and arm pending blur when an image's src/srcset mutates
 export function invalidateMutatedImage(
   target: HTMLImageElement,
@@ -633,12 +653,11 @@ export function invalidateMutatedImage(
   settings: GazeGuardSettings,
   active: boolean,
 ): boolean {
-  if (isResponsiveImageMutation(target, attributeName)) {
-    scannedSignatures.delete(target);
-    if (active && settings.blurImages) {
-      resetElementBlurState(target);
-      markPendingBlur(target, settings);
-    }
+  if (
+    isResponsiveImageMutation(target, attributeName) ||
+    isImageSrcRemoval(target, attributeName)
+  ) {
+    resetAndArmMutatedImage(target, settings, active);
     return true;
   }
   const nextSrc = resolveMutatedImageSrc(target);

@@ -1,5 +1,6 @@
 // Pure policy and threshold evaluator converting raw model outputs into blur decisions.
 
+import { resolveYoloThreshold } from "./math.ts";
 import type {
   DetectedFaceSummary,
   DetectionDecision,
@@ -123,7 +124,7 @@ export function evaluateFaces(
   }
 
   const minAreaRatio = Math.max(0.0003, 0.0018 - settings.strictness * 0.0015);
-  const faceThreshold = Math.max(0.18, 0.42 - settings.strictness * 0.24);
+  const faceThreshold = resolveYoloThreshold(settings.strictness);
 
   // Calibrated to evidence-scaled 2 * |p - 0.5| from YOLOv9-Wholebody34-T
   const genderThreshold = Math.max(0.02, 0.06 - settings.strictness * 0.04);

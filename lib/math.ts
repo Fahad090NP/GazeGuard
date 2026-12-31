@@ -10,6 +10,11 @@ export function clamp01(value: number): number {
   return clampNumber(value, 0, 1);
 }
 
+// Scale Wholebody34 confidence threshold smoothly with strictness for high female recall
+export function resolveYoloThreshold(strictness: number): number {
+  return Math.max(0.18, 0.42 - strictness * 0.24);
+}
+
 // Compute Intersection-over-Union from [x1, y1, x2, y2] corners without allocating
 export function boxIouCoords(
   a: readonly [number, number, number, number],

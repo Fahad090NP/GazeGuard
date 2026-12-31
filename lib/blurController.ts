@@ -288,8 +288,7 @@ function handleScrollSync(): void {
   // Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
   if (activeHoverElement) clearActiveHover(activeHoverElement);
 
-  // Doc-flow overlays scroll on the GPU compositor with zero JS; sync fixed/container overlays inline
-  syncOverlays(true);
+  // Coalesce all scroll geometry reads into one rAF pass to avoid layout thrash
   scheduleOverlaySync();
 }
 function scheduleOverlaySync(): void {
