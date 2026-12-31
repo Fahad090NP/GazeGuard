@@ -9,6 +9,8 @@ import {
   isVideoFrameStale,
   lookupVideoSigCache,
   storeVideoSigCache,
+  storeVideoPredictionCaches,
+  MAX_VIDEO_TIME_CACHE,
   type VideoSigCacheEntry,
 } from "./videoTracks.ts";
 
@@ -86,6 +88,26 @@ describe("updateVideoTracks", () => {
     expect(isVideoFrameStale(1.2, 1, 1200, 5000)).toBe(false);
     expect(isVideoFrameStale(2.5, 1, 1200, 5000)).toBe(true);
     expect(isVideoFrameStale(0.1, 1, 6000, 5000)).toBe(true);
+  });
+});
+
+// Verify bounded video time cache evicts the oldest key instead of freezing
+describe("storeVideoPredictionCaches", () => {
+  it("continues caching new timestamps after reaching the entry cap", () => {
+    const state = {
+      timeCache: new Map<string, { raw: never; stagesRun: number }>(),
+      sigCache: [] as VideoSigCacheEntry[],
+      hasPrevSig: false,
+      prevSig: new Uint8Array(256),
+    };
+    const entry = { raw: undefined as never, stagesRun: 0 };
+    for (let i = 0; i < MAX_VIDEO_TIME_CACHE + 5; i += 1) {
+      storeVideoPredictionCaches(state, entry, `src@t${String(i)}`);
+    }
+    expect(state.timeCache.size).toBeLessThanOrEqual(MAX_VIDEO_TIME_CACHE);
+    expect(
+      state.timeCache.has(`src@t${String(MAX_VIDEO_TIME_CACHE + 4)}`),
+    ).toBe(true);
   });
 });
 

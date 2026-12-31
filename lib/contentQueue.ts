@@ -44,7 +44,7 @@ const MAX_CACHE_PROBE_KEYS = 64;
 
 // Bounded in-memory caches and generation-scoped per-element scan tracking across the document
 let scannedSignatures = new WeakMap<MediaElement, string>();
-const retriedFetchFallback = new WeakSet<MediaElement>();
+let retriedFetchFallback = new WeakSet<MediaElement>();
 let errorRetries = new WeakMap<MediaElement, number>();
 const pagePredictionCache = new LruCache<string, CachedPrediction>(
   PAGE_RESPONSE_CACHE_LIMIT,
@@ -106,6 +106,7 @@ export function getQueueGeneration(): number {
 export function bumpQueueGeneration(): void {
   settingsGeneration += 1;
   scannedSignatures = new WeakMap();
+  retriedFetchFallback = new WeakSet();
   errorRetries = new WeakMap();
   pendingCacheProbe.length = 0;
   analysisQueue.length = 0;

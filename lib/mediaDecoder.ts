@@ -89,7 +89,7 @@ export async function fetchMediaBlob(url: string): Promise<Blob> {
 
 const MAX_DECODED_DIMENSION = 768;
 
-// Cap huge 4K/8K bitmaps at 1280px directly from the decoded bitmap (avoids double blob decode)
+// Cap huge 4K/8K bitmaps at 768px from the decoded bitmap (avoids double blob decode)
 async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
   const bitmap = await createImageBitmap(blob);
   const longest = Math.max(bitmap.width, bitmap.height);
@@ -106,8 +106,28 @@ async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
     bitmap.close();
     return resized;
   } catch (error: unknown) {
-    console.warn("mediaDecoder: capped resize decode failed", error);
-    return bitmap;
+    // Fall back to canvas downscaling rather than passing an uncapped 8K bitmap to ONNX
+    console.warn(
+      "mediaDecoder: capped resize decode failed, using canvas",
+      error,
+    );
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = resizeWidth;
+      canvas.height = resizeHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("Failed to acquire downscale canvas context", {
+          cause: error,
+        });
+      }
+      ctx.drawImage(bitmap, 0, 0, resizeWidth, resizeHeight);
+      bitmap.close();
+      return await createImageBitmap(canvas);
+    } catch (fallbackError: unknown) {
+      bitmap.close();
+      throw fallbackError;
+    }
   }
 }
 

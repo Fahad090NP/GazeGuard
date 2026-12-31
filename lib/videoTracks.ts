@@ -262,16 +262,10 @@ function extractCssBgUrl(el: Element): string | undefined {
 
 function findContainerPosterUrl(container: Element): string | undefined {
   const ytThumb = container.querySelector(".ytp-cued-thumbnail-overlay-image");
-  if (ytThumb) {
-    const thumbUrl = extractCssBgUrl(ytThumb);
-    if (thumbUrl) return thumbUrl;
-  }
-  const siblingImg = container.querySelector("img");
-  const imgSrc = siblingImg ? siblingImg.currentSrc || siblingImg.src : "";
-  return imgSrc && !isSkippableUrl(imgSrc) ? imgSrc : undefined;
+  return ytThumb ? extractCssBgUrl(ytThumb) : undefined;
 }
 
-// Locate a poster or YouTube cued thumbnail near a video element for fast pre-detection
+// Locate an explicit video poster or player thumbnail near a video element for pre-detection
 export function findSiblingPosterUrl(
   video: HTMLVideoElement,
 ): string | undefined {
@@ -685,7 +679,14 @@ export function storeVideoPredictionCaches(
   entry: CachedPrediction,
   timeKey?: string,
 ): void {
-  if (timeKey && state.timeCache.size < MAX_VIDEO_TIME_CACHE) {
+  if (timeKey) {
+    if (
+      state.timeCache.size >= MAX_VIDEO_TIME_CACHE &&
+      !state.timeCache.has(timeKey)
+    ) {
+      const oldest = state.timeCache.keys().next().value;
+      if (oldest !== undefined) state.timeCache.delete(oldest);
+    }
     state.timeCache.set(timeKey, entry);
   }
   if (state.hasPrevSig) {
