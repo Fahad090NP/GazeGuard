@@ -337,6 +337,50 @@ export async function saveSettings(
   return clean;
 }
 
+// Compute only the fields that differ from a previous settings snapshot
+export function diffSettings(
+  before: GazeGuardSettings,
+  after: GazeGuardSettings,
+): Partial<GazeGuardSettings> {
+  const patch: Partial<GazeGuardSettings> = {};
+  const prevValues = new Map<string, unknown>(Object.entries(before));
+  for (const [key, next] of Object.entries(after)) {
+    const prev = prevValues.get(key);
+    const changed =
+      Array.isArray(prev) && Array.isArray(next)
+        ? JSON.stringify(prev) !== JSON.stringify(next)
+        : prev !== next;
+    if (changed) Reflect.set(patch, key, next);
+  }
+  return patch;
+}
+
+let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+
+// Serialize fresh read-modify-write cycles so concurrent contexts preserve each other's fields
+export function updateSettings(
+  updater: (current: GazeGuardSettings) => GazeGuardSettings,
+): Promise<GazeGuardSettings> {
+  const { promise, resolve, reject } =
+    Promise.withResolvers<GazeGuardSettings>();
+  settingsWriteQueue = settingsWriteQueue
+    .then(async () => {
+      const current = await loadSettings();
+      const next = await saveSettings(updater(current));
+      resolve(next);
+    })
+    .catch((error: unknown) => {
+      reject(error);
+    });
+  return promise;
+}
+
+export function patchSettings(
+  patch: Partial<GazeGuardSettings>,
+): Promise<GazeGuardSettings> {
+  return updateSettings((current) => ({ ...current, ...patch }));
+}
+
 // Validate IPC statistics payloads before updating popup state
 export function isValidStats(value: unknown): value is GazeGuardStats {
   if (typeof value !== "object" || value === null) return false;

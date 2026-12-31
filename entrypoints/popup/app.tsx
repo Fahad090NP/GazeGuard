@@ -18,14 +18,15 @@ import {
 } from "@/lib/i18n.ts";
 import {
   type BooleanSettingKey,
+  diffSettings,
   findMatchingSiteProfile,
   getBooleanSetting,
   isProtectionPaused,
   isValidStats,
   loadSettings,
   loadStats,
+  patchSettings,
   sanitizeSettings,
-  saveSettings,
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
 import type {
@@ -344,8 +345,23 @@ function App(): ReactElement {
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const pendingDraftRef = useRef<GazeGuardSettings | undefined>(undefined);
-  const localWritesRef = useRef(0);
+  const pendingDraftRef = useRef<Partial<GazeGuardSettings> | undefined>(
+    undefined,
+  );
+  const lastLocalWriteRef = useRef<string | undefined>(undefined);
+
+  // Persist only user-changed fields so concurrent background changes are never clobbered
+  const commitSettingsPatch = (patch: Partial<GazeGuardSettings>): void => {
+    setNowMs(Date.now());
+    patchSettings(patch)
+      .then((clean) => {
+        lastLocalWriteRef.current = JSON.stringify(clean);
+      })
+      .catch((error: unknown) => {
+        lastLocalWriteRef.current = undefined;
+        logFailure("saveSettings")(error);
+      });
+  };
 
   // Keep popup countdown state live while a timed snooze window is active
   useEffect(() => {
@@ -406,15 +422,14 @@ function App(): ReactElement {
       areaName: string,
     ): void => {
       if (areaName === "sync" && Reflect.has(changes, SETTINGS_STORAGE_KEY)) {
-        if (localWritesRef.current > 0) {
-          localWritesRef.current -= 1; // Skip self-echo from this popup's own save
-          return;
-        }
-        if (saveTimerRef.current !== undefined) return;
         const change = Reflect.get(changes, SETTINGS_STORAGE_KEY) as
           { newValue?: unknown } | undefined;
         if (change?.newValue !== undefined) {
-          setSettings(sanitizeSettings(change.newValue));
+          const updated = sanitizeSettings(change.newValue);
+
+          // Skip only this popup's exact self-echo, never external writes
+          if (JSON.stringify(updated) === lastLocalWriteRef.current) return;
+          setSettings(updated);
           return;
         }
         loadSettings()
@@ -437,12 +452,9 @@ function App(): ReactElement {
         clearTimeout(saveTimerRef.current);
         saveTimerRef.current = undefined;
       }
-      const draft = pendingDraftRef.current;
-      if (!draft) return;
-
+      const patch = pendingDraftRef.current;
       pendingDraftRef.current = undefined;
-      localWritesRef.current += 1;
-      saveSettings(draft).catch(logFailure("saveSettings"));
+      if (patch) commitSettingsPatch(patch);
     };
 
     // Persist immediate changes cleanly and flush pending slider drags on close
@@ -468,25 +480,27 @@ function App(): ReactElement {
       saveTimerRef.current = undefined;
     }
     pendingDraftRef.current = undefined;
-    setNowMs(Date.now());
     setSettings(next);
-    localWritesRef.current += 1;
-    saveSettings(next).catch(logFailure("saveSettings"));
+    commitSettingsPatch(diffSettings(settings, next));
   };
 
-  // Debounced save path for continuous slider drags
+  // Debounced patch path for continuous slider drags
   const saveDebounced = (next: GazeGuardSettings): void => {
     if (!hydratedRef.current) return;
+    const patch = {
+      ...pendingDraftRef.current,
+      ...diffSettings(settings, next),
+    };
     setSettings(next);
-    pendingDraftRef.current = next;
+    pendingDraftRef.current = patch;
     if (saveTimerRef.current !== undefined) {
       clearTimeout(saveTimerRef.current);
     }
     saveTimerRef.current = setTimeout(() => {
       saveTimerRef.current = undefined;
+      const finalPatch = pendingDraftRef.current;
       pendingDraftRef.current = undefined;
-      localWritesRef.current += 1;
-      saveSettings(next).catch(logFailure("saveSettings"));
+      if (finalPatch) commitSettingsPatch(finalPatch);
     }, 280);
   };
 

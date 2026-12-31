@@ -8,8 +8,8 @@ import {
   loadSettings,
   loadStats,
   sanitizeSettings,
-  saveSettings,
   saveStats,
+  updateSettings,
   toggleWhitelistHost,
 } from "@/lib/storage.ts";
 import type {
@@ -241,8 +241,7 @@ function mutateSettings(
     Promise.withResolvers<GazeGuardSettings>();
   settingsWriteQueue = settingsWriteQueue
     .then(async () => {
-      const current = await getSettings();
-      const next = await saveSettings(updater(current));
+      const next = await updateSettings(updater);
       cachedSettings = next;
       scheduleSnoozeResume(next);
       resolve(next);
@@ -394,21 +393,19 @@ async function updateActionBadge(
   await applyTabBadge(tabId, formatActiveBadgeText(tabId), BADGE_COLORS.active);
 }
 
-// Refresh every active tab's badge when global settings or whitelist change
+// Refresh every tab's badge so per-tab overrides never stay stale after global changes
 async function refreshActiveTabBadges(): Promise<void> {
   await ensureTabCountsLoaded();
   const settings = await getSettings();
   if (!isProtectionPaused(settings)) {
     await applyTabBadge(undefined, "", BADGE_COLORS.active);
   }
-  const activeTabs = await browser.tabs.query({ active: true });
-  if (activeTabs.length === 0) {
+  const allTabs = await browser.tabs.query({});
+  if (allTabs.length === 0) {
     await updateActionBadge();
     return;
   }
-  await Promise.all(
-    activeTabs.map((tab) => updateActionBadge(tab.id, tab.url)),
-  );
+  await Promise.all(allTabs.map((tab) => updateActionBadge(tab.id, tab.url)));
 }
 
 const WEB_DOCUMENT_PATTERNS = ["*://*/*"];

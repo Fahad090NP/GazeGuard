@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from "./constants.ts";
 import { detectUiLocale, isRtlLocale } from "./i18n.ts";
 import {
   applyPreset,
+  diffSettings,
   isProtectionPaused,
   resolveEffectiveSettings,
   sanitizeSettings,
@@ -136,6 +137,20 @@ describe("sanitizeSettings", () => {
     expect(resolveEffectiveSettings(withProfile, ["other.org"]).blurMode).toBe(
       "full",
     );
+  });
+});
+
+// Verify patch diffs contain only fields the user actually changed
+describe("diffSettings", () => {
+  it("returns only changed scalar and whitelist fields", () => {
+    expect(diffSettings(DEFAULT_SETTINGS, DEFAULT_SETTINGS)).toEqual({});
+    expect(
+      diffSettings(DEFAULT_SETTINGS, {
+        ...DEFAULT_SETTINGS,
+        strictness: 0.9,
+        whitelist: ["example.com"],
+      }),
+    ).toEqual({ strictness: 0.9, whitelist: ["example.com"] });
   });
 });
 
