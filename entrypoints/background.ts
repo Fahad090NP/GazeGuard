@@ -208,7 +208,7 @@ async function sendToOffscreen<T>(
 
 // Start the offscreen document without leaving a rejected promise unobserved
 function startOffscreen(): void {
-  ensureOffscreenDocument().catch((error: unknown) => {
+  ensureOffscreenDocument(true).catch((error: unknown) => {
     console.error("GazeGuard offscreen startup failed", error);
   });
 }

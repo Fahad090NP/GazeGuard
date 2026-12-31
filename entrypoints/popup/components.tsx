@@ -182,33 +182,41 @@ function SiteRuleControls({
         {strings.siteOverride}
         {hasOverride ? " •" : ""}
       </summary>
-      <div className="gg-site-rule-row">
+      <div
+        className="gg-site-rule-row"
+        role="radiogroup"
+        aria-label={strings.siteOverride}
+      >
         <button
           type="button"
+          role="radio"
           disabled={disabled}
-          aria-pressed={profile?.blurMode === "full"}
+          aria-checked={profile?.blurMode === "full"}
           className={cx(
             "gg-btn",
             "gg-btn-compact",
             profile?.blurMode === "full" && "gg-preset-active",
           )}
           onClick={() => {
-            onUpdate({ ...profile, blurMode: "full" });
+            if (profile?.blurMode === "full") onClear();
+            else onUpdate({ ...profile, blurMode: "full" });
           }}
         >
           {strings.modeFull}
         </button>
         <button
           type="button"
+          role="radio"
           disabled={disabled}
-          aria-pressed={profile?.blurMode === "region"}
+          aria-checked={profile?.blurMode === "region"}
           className={cx(
             "gg-btn",
             "gg-btn-compact",
             profile?.blurMode === "region" && "gg-preset-active",
           )}
           onClick={() => {
-            onUpdate({ ...profile, blurMode: "region" });
+            if (profile?.blurMode === "region") onClear();
+            else onUpdate({ ...profile, blurMode: "region" });
           }}
         >
           {strings.modeRegion}

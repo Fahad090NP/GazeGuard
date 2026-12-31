@@ -35,6 +35,7 @@ const TEXT_EXTENSIONS = new Set([
   ".yml",
   ".yaml",
   ".txt",
+  ".lock",
 ]);
 const CONFIG_FILES = new Set([".editorconfig", ".gitignore", ".gitattributes"]);
 const LICENSE_FILES = new Set(["LICENSE", "NOTICE"]); // Exempt standard license texts from # headers

@@ -4,5 +4,10 @@
 bun.lock text eol=lf
 *.svg text eol=lf
 *.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
 *.wasm binary
 *.onnx binary

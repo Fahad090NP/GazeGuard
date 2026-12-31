@@ -21,6 +21,7 @@ describe("bundled local models", () => {
       "public/models/yolov9_t_wholebody34.onnx",
       "public/models/nsfw_mobilenetv4.onnx",
       "public/ort/ort-wasm-simd-threaded.jspi.wasm",
+      "public/ort/ort-wasm-simd-threaded.jspi.mjs",
     ];
 
     for (const relPath of required) {
@@ -37,12 +38,16 @@ describe("mediaFixture integration", () => {
       "utf8",
     );
 
-    expect(html).toContain("portrait.jpg");
+    const imageUrls = Array.from(
+      html.matchAll(/src="(https:\/\/[^"]+)"/g),
+      (match) => match[1] ?? "",
+    );
+    expect(imageUrls).toContain("https://cdn.example.com/portrait.jpg");
     expect(isSkippableUrl("https://cdn.example.com/logo.svg")).toBe(true);
-    expect(isSkippableUrl("https://cdn.example.com/portrait.jpg")).toBe(false);
-    expect(
-      extractBackgroundUrl('url("https://cdn.example.com/banner.jpg")'),
-    ).toBe("https://cdn.example.com/banner.jpg");
+    expect(imageUrls.filter((url) => !isSkippableUrl(url))).toHaveLength(3);
+    const bgUrl = /background-image:\s*url\("([^"]+)"\)/.exec(html)?.[1];
+    expect(bgUrl).toBe("https://cdn.example.com/banner.jpg");
+    expect(extractBackgroundUrl(`url("${bgUrl ?? ""}")`)).toBe(bgUrl);
     expect(isEligibleDimensions(16, 16, DEFAULT_SETTINGS.minMediaSizePx)).toBe(
       false,
     );
@@ -77,5 +82,21 @@ describe("mediaFixture integration", () => {
     // Confirm balanced policy blurs adult female portrait fixture
     expect(femalePortrait.shouldBlur).toBe(true);
     expect(femalePortrait.reason).toBe("face");
+
+    const explicitNsfw = evaluatePrediction(
+      {
+        nsfw: {
+          porn: 0.62,
+          hentai: 0.02,
+          sexy: 0.2,
+          neutral: 0.14,
+          drawing: 0.02,
+        },
+        faces: [],
+      },
+      DEFAULT_SETTINGS,
+    );
+    expect(explicitNsfw.shouldBlur).toBe(true);
+    expect(explicitNsfw.reason).toBe("nsfw");
   });
 });

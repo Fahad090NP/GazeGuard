@@ -313,10 +313,14 @@ function startActiveTabProbe(
   };
 }
 
+// Resolve locale once so strings always match the document lang/dir set at mount
+const POPUP_LOCALE = detectUiLocale();
+const POPUP_STRINGS = getUiStrings(POPUP_LOCALE);
+
 // Render the GazeGuard popup control panel with i18n, RTL, timed snooze, and live sync
 function App(): ReactElement {
-  const locale = detectUiLocale();
-  const strings = getUiStrings(locale);
+  const locale = POPUP_LOCALE;
+  const strings = POPUP_STRINGS;
   const shortcutSummary = useShortcutSummary(strings);
   const [settings, setSettings] = useState<GazeGuardSettings>(DEFAULT_SETTINGS);
   const [hydrated, setHydrated] = useState(false);
