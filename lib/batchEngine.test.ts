@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 
-import { computeNsfwCropWindows } from "./nsfwClassifier.ts";
+import { computeNsfwCropWindows, mergeWorstScores } from "./nsfwClassifier.ts";
 import { computeAtlasLayout, mapBoxToCell } from "./spatialAtlas.ts";
 
 describe("Spatial Atlas layout and coordinate mapping", () => {
@@ -83,7 +83,35 @@ describe("Spatial Atlas layout and coordinate mapping", () => {
   });
 });
 
-// Verify multi-crop NSFW covers 100% of wide, tall, and ultrawide frames
+// Verify every NSFW class keeps its strongest crop evidence for policy evaluation
+
+describe("mergeWorstScores", () => {
+  it("takes per-class maxima across crops instead of a single weighted winner", () => {
+    const a = {
+      drawing: 0.1,
+      hentai: 0.02,
+      neutral: 0.8,
+      porn: 0.4,
+      sexy: 0.05,
+    };
+    const b = {
+      drawing: 0.05,
+      hentai: 0.3,
+      neutral: 0.4,
+      porn: 0.01,
+      sexy: 0.5,
+    };
+    expect(mergeWorstScores(a, b)).toEqual({
+      drawing: 0.1,
+      hentai: 0.3,
+      neutral: 0.4,
+      porn: 0.4,
+      sexy: 0.5,
+    });
+  });
+});
+
+// Verify multi-crop NSFW covers 100% of near-square, wide, tall, and ultrawide frames
 describe("computeNsfwCropWindows", () => {
   it("uses 1 full-frame letterbox crop for near-square/4:3 media and 2 crops for 16:9 / 9:16 frames", () => {
     expect(computeNsfwCropWindows(500, 480)).toEqual([

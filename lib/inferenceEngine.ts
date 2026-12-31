@@ -181,7 +181,7 @@ export async function runSinglePersonInference(
     (!isVideo ||
       settings.blurMode !== "region" ||
       shouldRunRegionVideoNsfw(videoId, matchedPerson));
-  const nsfw = runNsfw ? await classifyNsfwOnnx(bitmap, isVideo) : ZERO_NSFW;
+  const nsfw = runNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
   if (runNsfw) stagesRun |= STAGE_NSFW;
   return { raw: { nsfw, faces: summaries }, stagesRun };
 }
@@ -193,7 +193,7 @@ function resolveScheduleOptions(
   if (request.mediaKind === "video" || request.priority === "video") {
     return {
       priority: PRIORITY_VIDEO,
-      ...(request.videoId && { coalesceKey: request.videoId }),
+      coalesceKey: request.videoId ?? request.key,
       onDropped,
     };
   }
@@ -275,7 +275,7 @@ async function runInference(
         : {
             raw: {
               nsfw: settings.blurNsfw
-                ? await classifyNsfwOnnx(bitmap, !cacheable)
+                ? await classifyNsfwOnnx(bitmap)
                 : ZERO_NSFW,
               faces: [],
             },

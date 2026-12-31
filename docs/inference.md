@@ -20,7 +20,7 @@ Both models are bundled under `public/models/` and run locally in the offscreen 
   across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, Hamming <= 3 within aspect bucket ±1, persisted protective-only under `dhash:*`), L2 IndexedDB (`10k` cap, 10-day TTL),
   plus a RAM-only `128`-entry video dHash cache and per-video `16x16` luma signature cache (`24` entries).
 - **WebP Video Capture & FP32 NSFW Cap**: Video frames encode via `OffscreenCanvas` as WebP `0.72` (JPEG fallback), checking the `16x16` luma signature before drawing full frames,
-  with `nsfw_mobilenetv4.onnx` batch buckets capped at `[1, 2, 4]` on non-`f16` GPUs and a 1-crop letterbox fast path during live video tracking.
+  with `nsfw_mobilenetv4.onnx` batch buckets capped at `[1, 2, 4]` on non-`f16` GPUs and full multi-crop coverage on every video frame.
 - **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read that runs before ONNX model warmup,
   avoiding duplicate inference on page reloads and hydration passes.
 - **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
@@ -35,7 +35,7 @@ Center cropping alone misses explicit content near the edges of wide or tall med
 - Near-square, `4:3`, and `4:5` media (aspect <= 1.45) uses one full-frame letterboxed crop so no edge content is lost.
 - Wider or taller media uses `count = min(16, ceil(aspect))` windows with `along = max(short, long / count)`.
 - For aspect <= 16, crops stay square and overlap; beyond 16:1, crops compress along the long axis so no region is skipped.
-- The worst `porn * 1.4 + hentai * 1.4 + sexy` score across all crops wins, computed in one batched `[B, 3, 224, 224]` forward pass.
+- Per-class worst scores (`max` for `drawing`/`hentai`/`porn`/`sexy`, `min` for `neutral`) are merged across all crops in one batched `[B, 3, 224, 224]` forward pass.
 - The shared canvas is filled with black `#000000` before every crop; gray padding scores as suggestive on this classifier and would cause false positives.
 
 ## MV3 Runtime Constraints

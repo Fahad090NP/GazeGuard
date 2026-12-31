@@ -15,8 +15,6 @@ import type { NsfwScores } from "./types.ts";
 const NSFW_PLANE = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
 const NSFW_STRIDE = 3 * NSFW_PLANE;
 const LETTERBOX_ASPECT_CEILING = 1.45;
-const VIDEO_FAST_LETTERBOX_CEILING = 1.85;
-const VIDEO_SECOND_PASS_RISK = 0.12;
 const MAX_NSFW_CROPS = 16;
 const MAX_NSFW_BATCH_FP16 = 8;
 const MAX_NSFW_BATCH_FP32 = 4;
@@ -190,8 +188,19 @@ function softmaxNsfwLogits(logits: Float32Array, base: number): NsfwScores {
   };
 }
 
-function nsfwRiskScore(scores: NsfwScores): number {
-  return scores.porn * 1.4 + scores.hentai * 1.4 + scores.sexy;
+// Preserve the strongest evidence per class so no crop's risk is discarded by a weighted sum
+export function mergeWorstScores(
+  a: NsfwScores | undefined,
+  b: NsfwScores,
+): NsfwScores {
+  if (!a) return b;
+  return {
+    drawing: Math.max(a.drawing, b.drawing),
+    hentai: Math.max(a.hentai, b.hentai),
+    neutral: Math.min(a.neutral, b.neutral),
+    porn: Math.max(a.porn, b.porn),
+    sexy: Math.max(a.sexy, b.sexy),
+  };
 }
 
 interface PendingCrop {
@@ -278,46 +287,19 @@ export async function classifyNsfwBatchOnnx(
   for (const [idx, item] of crops.entries()) {
     const score = scores.at(idx);
     if (!score) continue;
-    const prev = worstByOwner.at(item.ownerIndex);
-    if (!prev || nsfwRiskScore(score) > nsfwRiskScore(prev)) {
-      worstByOwner.splice(item.ownerIndex, 1, score);
-    }
+    worstByOwner.splice(
+      item.ownerIndex,
+      1,
+      mergeWorstScores(worstByOwner.at(item.ownerIndex), score),
+    );
   }
   return worstByOwner.map((entry = ZERO_NSFW) => entry);
 }
 
-// Classify one bitmap; on 16:9/9:16 video run 1 letterboxed crop first and tile only if risky
+// Classify one bitmap across all coverage crops without skipping side margins on video
 export async function classifyNsfwOnnx(
   bitmap: ImageBitmap | HTMLCanvasElement,
-  fastVideo = false,
 ): Promise<NsfwScores> {
-  const short = Math.max(1, Math.min(bitmap.width, bitmap.height));
-  const long = Math.max(1, bitmap.width, bitmap.height);
-  const aspect = long / short;
-  if (
-    fastVideo &&
-    aspect > LETTERBOX_ASPECT_CEILING &&
-    aspect <= VIDEO_FAST_LETTERBOX_CEILING
-  ) {
-    const [session, gpuMode] = await Promise.all([
-      getNsfwSession(),
-      getWebGpuMode(),
-    ]);
-    const letterboxCrop: NsfwCropWindow = {
-      sx: 0,
-      sy: 0,
-      sw: bitmap.width,
-      sh: bitmap.height,
-      letterbox: true,
-    };
-    const [first] = await runNsfwCropChunk(
-      session,
-      [{ bitmap, crop: letterboxCrop, ownerIndex: 0 }],
-      gpuMode,
-    );
-    const risk = first ? first.porn + first.hentai + first.sexy : 0;
-    if (first && risk < VIDEO_SECOND_PASS_RISK) return first;
-  }
   const results = await classifyNsfwBatchOnnx([bitmap]);
   return results.at(0) ?? ZERO_NSFW;
 }
