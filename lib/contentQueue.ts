@@ -486,6 +486,20 @@ function settleProbeBatch(
   }
 }
 
+// Populate the page cache from offscreen's persistent L1/L2 entries for video pre-detection
+export async function probeCachedKeys(keys: readonly string[]): Promise<void> {
+  if (keys.length === 0) return;
+  const response = await sendDirectToOffscreen<LookupCacheBatchResponse>({
+    type: "lookupCacheBatch",
+    keys: [...keys],
+  });
+  if (!response?.ok) return;
+  for (const [key, cached] of Object.entries(response.hits)) {
+    const merged = mergeCachedPrediction(pagePredictionCache.get(key), cached);
+    pagePredictionCache.set(key, merged);
+  }
+}
+
 // Probe offscreen's L1/L2 persistent cache in bulk so reloads never re-run ML or wait on warmup
 async function runCacheProbeBatch(batch: QueuedAnalysis[]): Promise<void> {
   const keys = batch.map((entry) => entry.request.key);

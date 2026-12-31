@@ -17,7 +17,6 @@ import { CLASS_BG_COVER } from "@/lib/blurStyles.ts";
 import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   extractStaticPayload,
-  findVideoPreDetectHit,
   getAncestorOriginList,
   getContentMutationOptions,
   getElementSize,
@@ -37,7 +36,6 @@ import {
 import {
   bumpQueueGeneration,
   deleteScannedSignature,
-  getCachedPagePrediction,
   getScannedSignature,
   hasScannedSignature,
   invalidateMutatedImage,
@@ -52,6 +50,7 @@ import {
   collectMediaAndShadows,
   CONTAINER_BG_TAGS,
   extractBackgroundUrl,
+  hasLateShadowRoot,
   isDecorativeUiElement,
   isDirectMediaElement,
   isEligibleDimensions,
@@ -60,6 +59,7 @@ import {
   type MediaElement,
   resolveSiteHostnames,
 } from "@/lib/domScanner.ts"; // Media discovery, CSS background extraction, and decorative filtering
+import { scheduleLateShadowRescan } from "@/lib/lateShadowHydration.ts";
 import { findBlurredTarget } from "@/lib/overlayDom.ts";
 import {
   isProtectionPaused,
@@ -69,10 +69,10 @@ import {
 } from "@/lib/storage.ts";
 import type { GazeGuardSettings } from "@/lib/types.ts";
 import { isHostnameWhitelisted } from "@/lib/url.ts";
+import { startVideoPreDetection } from "@/lib/videoPreDetect.ts";
 import {
   isVideoActivelyTracked,
   resetVideoForRescan,
-  seedVideoPreDetection,
   trackVideoElement,
   wakeTrackedVideos,
 } from "@/lib/videoTracker.ts";
@@ -203,6 +203,7 @@ export default defineContentScript({
     const observedElements = new WeakSet<MediaElement>();
     const observedShadows = new Set<ShadowRoot>();
     const knownCustomElements = new Set<HTMLElement>();
+    const hydratedShadowHosts = new WeakSet<HTMLElement>();
     const pendingClassChecks = new Set<HTMLElement>();
     let classCheckRaf = 0;
     let visibleAddsSincePrune = 0;
@@ -263,14 +264,7 @@ export default defineContentScript({
             );
           },
         });
-        if (visible) {
-          const cached = findVideoPreDetectHit(
-            video,
-            globalThis.location.href,
-            getCachedPagePrediction,
-          );
-          if (cached) seedVideoPreDetection(video, cached);
-        }
+        if (visible) startVideoPreDetection(video);
       }
       if (!visible || !settings.blurImages || isVideoActivelyTracked(video)) {
         return;
@@ -541,6 +535,15 @@ export default defineContentScript({
       oldValue: MutationRecord["oldValue"],
     ): void => {
       if (isGazeGuardOverlayNode(rawTarget)) return;
+
+      // Polymer/YouTube often attaches shadow roots after document_start and signals hydration via class
+      if (
+        rawTarget instanceof HTMLElement &&
+        hasLateShadowRoot(rawTarget, hydratedShadowHosts)
+      ) {
+        hydratedShadowHosts.add(rawTarget);
+        observeNode(rawTarget);
+      }
       if (attributeName === "style" && rawTarget instanceof HTMLElement) {
         handleStyleMutation(rawTarget);
         return;
@@ -624,11 +627,11 @@ export default defineContentScript({
       const opts = getContentMutationOptions(blurBackgrounds);
       mutationObserver.observe(document.documentElement, opts);
       for (const shadow of observedShadows) {
-        if (shadow.host.isConnected) {
-          mutationObserver.observe(shadow, opts);
-        } else {
+        if (!shadow.host.isConnected) {
           observedShadows.delete(shadow);
+          continue;
         }
+        mutationObserver.observe(shadow, opts);
       }
     };
 
@@ -638,9 +641,8 @@ export default defineContentScript({
     document.addEventListener("DOMContentLoaded", rescanCustomElementShadows, {
       once: true,
     });
-    globalThis.addEventListener("load", rescanCustomElementShadows, {
-      once: true,
-    });
+
+    scheduleLateShadowRescan(rescanCustomElementShadows);
 
     // Alt+Click and right-click menu toggle manual reveal even behind click-shields or Shadow DOM
     let lastContextTarget: MediaElement | undefined;
@@ -792,3 +794,5 @@ export default defineContentScript({
     });
   },
 });
+
+// Content script entrypoint ends after registering lifecycle and media observers

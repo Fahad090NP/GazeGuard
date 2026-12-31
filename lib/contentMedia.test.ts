@@ -162,4 +162,18 @@ describe("getImageCacheKey", () => {
       ),
     ).toBe("https://pbs.twimg.com/media/xyz?format=jpg&name=large");
   });
+
+  it("canonicalizes signed YouTube thumbnail URLs so all sizes share cache keys", () => {
+    const signed =
+      "https://i.ytimg.com/vi/8of5w7RgcTc/hq720.jpg?sqp=-oaymwErCNAFEJQDSF&rs=AOn4CLBcM";
+    const signedOther =
+      "https://i.ytimg.com/vi/8of5w7RgcTc/hq720.jpg?sqp=different-token&rs=AOn4XYZ";
+    expect(getImageCacheKey(signed)).toBe(
+      "https://i.ytimg.com/vi/8of5w7RgcTc/hq720.jpg",
+    );
+    expect(getImageCacheKey(signedOther)).toBe(getImageCacheKey(signed));
+    expect(
+      getImageCacheKey("https://i.ytimg.com/vi/8of5w7RgcTc/hqdefault.jpg"),
+    ).toBe("https://i.ytimg.com/vi/8of5w7RgcTc/hqdefault.jpg");
+  });
 });

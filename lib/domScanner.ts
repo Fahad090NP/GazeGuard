@@ -505,6 +505,16 @@ function collectFromRoot(root: ParentNode, out: MediaElement[]): void {
   }
 }
 
+// Detect custom elements whose Shadow DOM attached after document_start hydration
+export function hasLateShadowRoot(
+  el: HTMLElement,
+  seen: WeakSet<HTMLElement>,
+): boolean {
+  return (
+    !seen.has(el) && el.tagName.includes("-") && Boolean(getShadowRoot(el))
+  );
+}
+
 function recordCustomElement(
   node: Element,
   out: Set<HTMLElement> | undefined,

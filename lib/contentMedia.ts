@@ -64,6 +64,8 @@ const EPHEMERAL_QUERY_PARAMS = new Set([
   "edm",
   "efg",
   "rs",
+  "sqp",
+  "sigh",
   "signature",
   "key-pair-id",
   "expires",
@@ -90,6 +92,15 @@ export function getImageCacheKey(src: string): string {
     return `data:${hashMediaData(src)}`;
   }
   if (!hasUrlScheme(src, "http") && !hasUrlScheme(src, "https")) return src;
+
+  // YouTube thumbnails sign every size with a unique sqp/rs token; canonicalize by video ID and variant
+  const ytThumb =
+    /^https:\/\/i\.ytimg\.com\/vi\/([\w-]+)\/([\w-]+\.(?:jpg|webp|png))/i.exec(
+      src,
+    );
+  if (ytThumb) {
+    return `https://i.ytimg.com/vi/${String(ytThumb[1])}/${String(ytThumb[2])}`;
+  }
   const hashIdx = src.indexOf("#");
   const clean = hashIdx === -1 ? src : src.slice(0, hashIdx);
   if (!clean.includes("?")) return clean;
@@ -486,8 +497,16 @@ export function collectVideoPreDetectKeys(
   if (poster) keys.add(getImageCacheKey(poster));
   const ytId = extractYouTubeVideoId(pageHref);
   if (ytId) {
-    keys.add(getImageCacheKey(`https://i.ytimg.com/vi/${ytId}/hqdefault.jpg`));
-    keys.add(getImageCacheKey(`https://i.ytimg.com/vi/${ytId}/mqdefault.jpg`));
+    for (const variant of [
+      "hq720.jpg",
+      "hqdefault.jpg",
+      "mqdefault.jpg",
+      "sddefault.jpg",
+      "maxresdefault.jpg",
+      "oardefault.jpg",
+    ]) {
+      keys.add(getImageCacheKey(`https://i.ytimg.com/vi/${ytId}/${variant}`));
+    }
   }
   return [...keys];
 }

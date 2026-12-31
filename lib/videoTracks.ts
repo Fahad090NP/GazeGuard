@@ -1,6 +1,10 @@
 // Velocity-predicted IoU video tracker, DRM/black-frame checks, and Shadow-aware scroll gating.
 
-import { extractBackgroundUrl, isSkippableUrl } from "./domScanner.ts";
+import {
+  extractBackgroundUrl,
+  getShadowRoot,
+  isSkippableUrl,
+} from "./domScanner.ts";
 import { boxIou } from "./math.ts";
 import {
   captureFrameSignature,
@@ -97,6 +101,7 @@ function findBestTrackMatch(
   return bestIdx;
 }
 
+// Smoothing factor scales with overlap so stationary tracks damp jitter
 function resolveTrackAlpha(iou: number): number {
   if (iou >= TRACK_STATIONARY_IOU) return TRACK_STATIONARY_ALPHA;
   return iou >= TRACK_SMOOTH_IOU ? TRACK_MOVING_ALPHA : TRACK_JUMP_ALPHA;
@@ -259,9 +264,12 @@ function extractCssBgUrl(el: Element): string | undefined {
   );
 }
 
-function findContainerPosterUrl(container: Element): string | undefined {
+function findContainerPosterUrl(container: ParentNode): string | undefined {
   const ytThumb = container.querySelector(".ytp-cued-thumbnail-overlay-image");
-  return ytThumb ? extractCssBgUrl(ytThumb) : undefined;
+  if (ytThumb) return extractCssBgUrl(ytThumb);
+  const shadow =
+    container instanceof Element ? getShadowRoot(container) : undefined;
+  return shadow ? findContainerPosterUrl(shadow) : undefined;
 }
 
 // Locate an explicit video poster or player thumbnail near a video element for pre-detection
@@ -270,7 +278,7 @@ export function findSiblingPosterUrl(
 ): string | undefined {
   if (video.poster && !isSkippableUrl(video.poster)) return video.poster;
   let container: Element | undefined = video.parentElement ?? undefined;
-  for (let depth = 0; container && depth < 2; depth += 1) {
+  for (let depth = 0; container && depth < 4; depth += 1) {
     const found = findContainerPosterUrl(container);
     if (found) return found;
     container = container.parentElement ?? undefined;
