@@ -1,5 +1,6 @@
 // Lossless in-memory ONNX protobuf FP16-to-FP32 upcaster for non-shader-f16 WebGPU GPUs.
 
+// ONNX TensorProto data types handled by the FP16-to-FP32 upcaster
 const ONNX_FLOAT = 1;
 const ONNX_FLOAT16 = 10;
 const GRAPH_REWRITE_FIELDS = new Set([1, 5, 11, 12, 13]);
@@ -20,29 +21,67 @@ function readVarint(reader: WireReader): number {
     result += (byte & 0x7f) * 2 ** shift;
     if ((byte & 0x80) === 0) return result;
     shift += 7;
+    if (shift > 49) throw new Error("Invalid protobuf varint");
   }
-  return result;
+  throw new Error("Truncated protobuf varint");
 }
 
-function readFieldEnd(buf: Uint8Array, pos: number, wire: number): number {
+function readFieldEnd(
+  buf: Uint8Array,
+  pos: number,
+  end: number,
+  wire: number,
+): number {
   if (wire === 0) {
     let cursor = pos;
-    while (cursor < buf.length && ((buf.at(cursor) ?? 0) & 0x80) !== 0) {
+    while (cursor < end && ((buf.at(cursor) ?? 0) & 0x80) !== 0) {
       cursor += 1;
     }
-    return cursor + (cursor < buf.length ? 1 : 0);
+    if (cursor >= end) throw new Error("Truncated protobuf varint field");
+    return cursor + 1;
   }
-  if (wire === 1) return pos + 8;
-  if (wire === 5) return pos + 4;
-  throw new Error(`Unsupported protobuf wire type: ${String(wire)}`);
+  let width = 0;
+  if (wire === 1) width = 8;
+  else if (wire === 5) width = 4;
+  if (width === 0) {
+    throw new Error(`Unsupported protobuf wire type: ${String(wire)}`);
+  }
+  if (pos + width > end) throw new Error("Truncated protobuf fixed field");
+  return pos + width;
 }
 
 function readDelimitedEnd(reader: WireReader, wire: number): number {
   if (wire === 2) {
-    const len = readVarint(reader);
-    return reader.pos + len;
+    const range = readDelimitedRange(reader);
+    return range.end;
   }
-  return readFieldEnd(reader.buf, reader.pos, wire);
+  return readFieldEnd(reader.buf, reader.pos, reader.end, wire);
+}
+
+// Validate length-delimited fields stay inside the enclosing message boundary
+function readDelimitedRange(reader: WireReader): {
+  start: number;
+  end: number;
+} {
+  const len = readVarint(reader);
+  const start = reader.pos;
+  const end = start + len;
+  if (end > reader.end)
+    throw new Error("Truncated protobuf length-delimited field");
+  return { start, end };
+}
+
+function sameBytes(
+  src: Uint8Array,
+  start: number,
+  end: number,
+  rewritten: Uint8Array,
+): boolean {
+  if (rewritten.length !== end - start) return false;
+  for (let i = 0; i < rewritten.length; i += 1) {
+    if (rewritten.at(i) !== src.at(start + i)) return false;
+  }
+  return true;
 }
 
 // Growable byte writer for single-pass protobuf rewriting without quadratic concatenation
@@ -114,6 +153,9 @@ function copyField(
 
 // Convert packed little-endian IEEE-754 float16 bytes to float32 bytes without unsafe buffer casts
 function upcastRawFp16Bytes(raw: Uint8Array): Uint8Array {
+  if (raw.length % 2 !== 0) {
+    throw new Error("Invalid odd-length FP16 raw_data");
+  }
   const count = raw.length >> 1;
   const viewIn = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const out = new Uint8Array(count * 4);
@@ -158,7 +200,7 @@ function writeTensorField(
   reader: WireReader,
   out: ProtoWriter,
   int32Bits: number[],
-): void {
+): boolean {
   const fieldStart = reader.pos;
   const tag = readVarint(reader);
   const field = Math.floor(tag / 8);
@@ -167,26 +209,25 @@ function writeTensorField(
     readVarint(reader);
     out.writeTag(2, 0);
     out.writeVarint(ONNX_FLOAT);
-    return;
+    return false;
   }
   if (field === 9 && wire === 2) {
-    const len = readVarint(reader);
-    const raw = src.subarray(reader.pos, reader.pos + len);
-    reader.pos += len;
-    out.writeLengthDelimited(9, upcastRawFp16Bytes(raw));
-    return;
+    const { start, end } = readDelimitedRange(reader);
+    reader.pos = end;
+    out.writeLengthDelimited(9, upcastRawFp16Bytes(src.subarray(start, end)));
+    return true;
   }
   if (field === 5 && (wire === 0 || wire === 2)) {
     if (wire === 0) {
       int32Bits.push(readVarint(reader));
-      return;
+      return false;
     }
-    const len = readVarint(reader);
-    const packedEnd = reader.pos + len;
+    const { end: packedEnd } = readDelimitedRange(reader);
     while (reader.pos < packedEnd) int32Bits.push(readVarint(reader));
-    return;
+    return false;
   }
   copyField(reader, out, fieldStart, wire);
+  return false;
 }
 
 // Rewrite TensorProto from FLOAT16 (10) to FLOAT (1), handling both raw_data and int32_data
@@ -201,10 +242,14 @@ function rewriteTensorProto(
   const reader: WireReader = { buf: src, pos: start, end };
   const out = new ProtoWriter((end - start) * 2 + 16);
   const int32Bits: number[] = [];
+  let hasRawData = false;
   while (reader.pos < end) {
-    writeTensorField(src, reader, out, int32Bits);
+    const wroteRaw = writeTensorField(src, reader, out, int32Bits);
+    hasRawData ||= wroteRaw;
   }
-  if (int32Bits.length > 0) {
+
+  // Never emit a second raw_data field when the tensor already carried one
+  if (!hasRawData && int32Bits.length > 0) {
     out.writeLengthDelimited(9, upcastInt32Fp16Bits(int32Bits));
   }
   return out.toUint8Array();
@@ -257,9 +302,8 @@ function rewriteSubmessageField(
     const field = Math.floor(tag / 8);
     const wire = tag & 7;
     if (field === targetField && wire === 2) {
-      const len = readVarint(cursor);
-      const payloadStart = cursor.pos;
-      const payloadEnd = payloadStart + len;
+      const { start: payloadStart, end: payloadEnd } =
+        readDelimitedRange(cursor);
       const rewritten = rewriter(src, payloadStart, payloadEnd);
       if (
         rewritten.buffer !== src.buffer ||
@@ -305,10 +349,9 @@ function isCastToFp16Attr(
     const field = Math.floor(tag / 8);
     const wire = tag & 7;
     if (field === 1 && wire === 2) {
-      const len = readVarint(probe);
-      isTo =
-        textDecoder.decode(src.subarray(probe.pos, probe.pos + len)) === "to";
-      probe.pos += len;
+      const { start: attrStart, end: attrEnd } = readDelimitedRange(probe);
+      isTo = textDecoder.decode(src.subarray(attrStart, attrEnd)) === "to";
+      probe.pos = attrEnd;
     } else if (field === 3 && wire === 0) {
       isFp16 = readVarint(probe) === ONNX_FLOAT16;
     } else {
@@ -336,10 +379,8 @@ function isCastNode(src: Uint8Array, start: number, end: number): boolean {
     const field = Math.floor(tag / 8);
     const wire = tag & 7;
     if (field === 4 && wire === 2) {
-      const len = readVarint(probe);
-      return (
-        textDecoder.decode(src.subarray(probe.pos, probe.pos + len)) === "Cast"
-      );
+      const { start: opStart, end: opEnd } = readDelimitedRange(probe);
+      return textDecoder.decode(src.subarray(opStart, opEnd)) === "Cast";
     }
     probe.pos = readDelimitedEnd(probe, wire);
   }
@@ -367,11 +408,38 @@ function rewriteGraphField(
   end: number,
 ): Uint8Array {
   if (field === 5) return rewriteTensorProto(src, start, end);
-  if (field === 1) return rewriteNodeProto(src, start, end);
+  if (field === 1) return src.subarray(start, end);
   return rewriteValueInfoProto(src, start, end);
 }
 
-// Upcast every FP16 initializer, Cast(to=FP16), and value_info inside an ONNX GraphProto
+interface GraphSubmessage {
+  field: number;
+  src: Uint8Array;
+  start: number;
+  end: number;
+  allowEntryCast: boolean;
+}
+
+// Only the first Cast(to=FLOAT16) is the folded FP16 entry cast
+function rewriteGraphSubmessage(input: GraphSubmessage): {
+  rewritten: Uint8Array;
+  consumedCast: boolean;
+} {
+  const { field, src, start, end, allowEntryCast } = input;
+  if (field === 1 && allowEntryCast) {
+    const rewritten = rewriteNodeProto(src, start, end);
+    return {
+      rewritten,
+      consumedCast: !sameBytes(src, start, end, rewritten),
+    };
+  }
+  return {
+    rewritten: rewriteGraphField(field, src, start, end),
+    consumedCast: false,
+  };
+}
+
+// Upcast FP16 initializers, value_info, and the folded entry Cast inside an ONNX GraphProto
 function rewriteGraphProto(
   src: Uint8Array,
   start: number,
@@ -379,19 +447,23 @@ function rewriteGraphProto(
 ): Uint8Array {
   const reader: WireReader = { buf: src, pos: start, end };
   const out = new ProtoWriter((end - start) * 2 + 1024);
+  let entryCastsLeft = 1;
   while (reader.pos < end) {
     const fieldStart = reader.pos;
     const tag = readVarint(reader);
     const field = Math.floor(tag / 8);
     const wire = tag & 7;
     if (wire === 2 && GRAPH_REWRITE_FIELDS.has(field)) {
-      const len = readVarint(reader);
-      const subStart = reader.pos;
-      const subEnd = subStart + len;
-      out.writeLengthDelimited(
+      const { start: subStart, end: subEnd } = readDelimitedRange(reader);
+      const result = rewriteGraphSubmessage({
         field,
-        rewriteGraphField(field, src, subStart, subEnd),
-      );
+        src,
+        start: subStart,
+        end: subEnd,
+        allowEntryCast: entryCastsLeft > 0,
+      });
+      if (result.consumedCast) entryCastsLeft -= 1;
+      out.writeLengthDelimited(field, result.rewritten);
       reader.pos = subEnd;
       continue;
     }

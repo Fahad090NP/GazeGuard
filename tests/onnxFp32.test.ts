@@ -54,6 +54,11 @@ async function assertBatchMatches(
   }
 }
 
+// Wrap GraphProto bytes in a minimal ModelProto field 7 for malformed-input checks
+function buildGraph(payload: number[]): Uint8Array {
+  return new Uint8Array([7 * 8 + 2, payload.length, ...payload]);
+}
+
 // Verify upcasted FP32 NSFW model loads cleanly in WASM and matches original FP16 outputs
 describe("upcastOnnxFp16ToFp32", () => {
   it("produces a valid FP32 ONNX model matching FP16 outputs", async () => {
@@ -81,4 +86,14 @@ describe("upcastOnnxFp16ToFp32", () => {
       await session32.release();
     }
   }, 60_000);
+
+  it("rejects truncated protobuf fields and odd-length FP16 raw_data", () => {
+    const truncatedTensor = buildGraph([2 * 8]);
+    expect(() => upcastOnnxFp16ToFp32(truncatedTensor)).toThrow("Truncated");
+
+    // GraphProto field 5 initializer with data_type=FLOAT16 and 3-byte raw_data
+    const tensor = [2 * 8, 10, 9 * 8 + 2, 3, 1, 2, 3];
+    const oddRawTensor = buildGraph([5 * 8 + 2, tensor.length, ...tensor]);
+    expect(() => upcastOnnxFp16ToFp32(oddRawTensor)).toThrow("odd-length");
+  });
 });
