@@ -62,6 +62,8 @@ function resetPendingStats(): void {
   pendingLatencySum = 0;
 }
 
+let statsFlushInFlight: Promise<void> | undefined;
+
 // Flush buffered offscreen inference metrics to the background worker in one IPC message
 function flushStatsDelta(): void {
   if (pendingScanned === 0) {
@@ -79,8 +81,26 @@ function flushStatsDelta(): void {
   };
   resetPendingStats();
 
-  browser.runtime.sendMessage(delta).catch((error: unknown) => {
-    console.warn("offscreen: stats delta flush failed", error);
+  const delivery = browser.runtime
+    .sendMessage(delta)
+    .catch((error: unknown) => {
+      console.warn("offscreen: stats delta flush failed", error);
+    })
+    .then(() => undefined);
+  const tracked = delivery.finally(() => {
+    if (statsFlushInFlight === tracked) statsFlushInFlight = undefined;
+  });
+  statsFlushInFlight = tracked;
+}
+
+// Reply only after any in-transit stats delta has reached the background worker
+function replyAfterStatsFlush(sendResponse: (response: unknown) => void): void {
+  void (async () => {
+    await statsFlushInFlight;
+    sendResponse({ ok: true });
+  })().catch((error: unknown) => {
+    console.warn("offscreen: stats flush wait failed", error);
+    sendResponse({ ok: true });
   });
 }
 
@@ -204,13 +224,26 @@ function handleControlMessage(
   sendResponse: (response: unknown) => void,
 ): boolean {
   if (type === "pingOffscreen" || type === "flushStats") {
-    if (type === "flushStats") flushStatsDelta();
+    if (type === "flushStats") {
+      flushStatsDelta();
+      replyAfterStatsFlush(sendResponse);
+      return true;
+    }
     sendResponse({ ok: true });
     return true;
   }
   if (type === "resetStats") {
-    resetPendingStats(); // Clear pending counters when user resets stats
-    sendResponse({ ok: true });
+    // Let any in-transit delta land before zeroing so it cannot re-inflate reset stats
+    flushStatsDelta();
+    void (async () => {
+      await statsFlushInFlight;
+      resetPendingStats();
+      sendResponse({ ok: true });
+    })().catch((error: unknown) => {
+      console.warn("offscreen: reset stats flush wait failed", error);
+      resetPendingStats();
+      sendResponse({ ok: true });
+    });
     return true;
   }
   if (type === "getEngineStatus") {
