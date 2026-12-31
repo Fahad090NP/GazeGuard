@@ -1,6 +1,6 @@
 // Velocity-predicted IoU video tracker, DRM/black-frame checks, and Shadow-aware scroll gating.
 
-import { isSkippableUrl } from "./domScanner.ts";
+import { extractBackgroundUrl, isSkippableUrl } from "./domScanner.ts";
 import { boxIou } from "./math.ts";
 import {
   captureFrameSignature,
@@ -187,7 +187,6 @@ export function updateVideoTracks(
 export const MAX_VIDEO_SIG_CACHE = 24;
 const SIG_CACHE_MEAN_THRESHOLD = 3.5;
 const SIG_CACHE_BLOCK_THRESHOLD = 10;
-const CSS_URL_RE = /url\(["']?([^"')]+)["']?\)/i;
 
 export interface VideoSigCacheEntry {
   sig: Uint8Array;
@@ -254,10 +253,10 @@ export function storeVideoSigCache(
 
 function extractCssBgUrl(el: Element): string | undefined {
   const inline = el instanceof HTMLElement ? el.style.backgroundImage : "";
-  const raw = inline || globalThis.getComputedStyle(el).backgroundImage;
-  const match = CSS_URL_RE.exec(raw);
-  const url = match?.[1]?.trim();
-  return url && !isSkippableUrl(url) ? url : undefined;
+  return (
+    extractBackgroundUrl(inline) ??
+    extractBackgroundUrl(globalThis.getComputedStyle(el).backgroundImage)
+  );
 }
 
 function findContainerPosterUrl(container: Element): string | undefined {

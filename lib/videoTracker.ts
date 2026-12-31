@@ -55,11 +55,9 @@ import {
 
 // Re-export pure track matcher and types for unit tests
 export { updateVideoTracks, type VideoTrack } from "./videoTracks.ts";
-
 export type AnalyzeFn = (
   request: AnalyzeMediaRequest,
 ) => Promise<AnalyzeMediaResponse>;
-
 export interface TrackVideoOptions {
   video: HTMLVideoElement;
   visible: boolean;
@@ -68,7 +66,6 @@ export interface TrackVideoOptions {
   analyze: AnalyzeFn;
   onTaintedPoster?: (video: HTMLVideoElement) => void;
 }
-
 type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
 
 // Track per-video sampling, rVFC handle, epoch cancellation, cached area, and temporal state
@@ -95,7 +92,6 @@ interface VideoState extends VideoTemporalFields {
   timer: ReturnType<typeof setTimeout> | undefined;
   rvfcHandle: number | undefined;
 }
-
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
 const activeVideoStates = new Set<VideoState>();
 let nextVideoId = 0;
@@ -107,17 +103,19 @@ function ensureVisibilityListener(): void {
   visibilityListenerAttached = true;
   attachVideoScrollListener();
   document.addEventListener("visibilitychange", () => {
+    for (const state of activeVideoStates) {
+      if (!state.video.isConnected) activeVideoStates.delete(state);
+    }
     if (document.hidden) return;
     for (const state of activeVideoStates) {
-      if (!state.video.isConnected) {
-        activeVideoStates.delete(state);
-        continue;
-      }
       if (state.visible) scheduleNextTick(state, 0);
     }
   });
+  globalThis.addEventListener("pagehide", () => {
+    for (const state of activeVideoStates) clearVideoTimers(state);
+    activeVideoStates.clear();
+  });
 }
-
 function exitPiPIfBlurred(state: VideoState): void {
   exitPiPIfBlurredVideo(
     state.video,
@@ -125,7 +123,6 @@ function exitPiPIfBlurred(state: VideoState): void {
     state.options.isSiteActive() && state.options.getSettings().blurVideos,
   );
 }
-
 function resolveNegativeThreshold(state: VideoState): number {
   const effectiveFps = state.options.getSettings().maxVideoFps;
   return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 2 : 3;
@@ -661,6 +658,13 @@ export function isVideoActivelyTracked(video: HTMLVideoElement): boolean {
 export function resetVideoForRescan(video: HTMLVideoElement): void {
   const state = trackers.get(video);
   if (!state) return;
+
+  // Drop taint/lockout flags and recreate canvases so rescans can fully retry
+  state.taintedSrc = undefined;
+  state.posterFailed = false;
+  state.hasPlayed = !video.paused || video.currentTime > 0;
+  state.lastSrc = video.currentSrc || video.src;
+  clearAndResetCanvases(state);
   resetVideoTemporalFields(state);
   if (state.visible && video.isConnected) scheduleNextTick(state, 0);
 }

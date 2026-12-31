@@ -89,7 +89,6 @@ let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
 const observedResizeElements = new WeakSet<Element>();
-
 function getOverlayRoot(
   usesFixed: boolean,
   stackingZ: number,
@@ -106,14 +105,12 @@ function getOverlayRoot(
   overlayRoots.set(rootKey, root);
   return { root, rootKey };
 }
-
 function pruneEmptyOverlayRoot(rootKey: string): void {
   const root = overlayRoots.get(rootKey);
   if (!root || root.childElementCount > 0) return;
   root.remove();
   overlayRoots.delete(rootKey);
 }
-
 function findAncestorMeta(element: MediaElement): AncestorMeta {
   const cached = ancestorMetaCache.get(element);
   if (cached && isAncestorMetaValid(element, cached)) return cached;
@@ -121,7 +118,6 @@ function findAncestorMeta(element: MediaElement): AncestorMeta {
   ancestorMetaCache.set(element, meta);
   return meta;
 }
-
 function getVisibleClipRect(
   element: MediaElement,
   rect: DOMRect,
@@ -157,7 +153,6 @@ function isElementHiddenForOverlay(
     element.dataset["ggHoverRevealed"] === "true"
   );
 }
-
 function hideOverlays(record: RegionRecord): void {
   for (const overlay of record.overlays) {
     if (overlay.style.display !== "none") overlay.style.display = "none";
@@ -180,7 +175,6 @@ function resolveMediaContentRect(
   } else {
     return { contentRect: rect, mirroredX: false };
   }
-
   let meta = objectFitCache.get(element);
   if (meta === undefined) {
     meta = extractOverlayStyleMeta(getComputedStyle(element));
@@ -196,7 +190,6 @@ function resolveMediaContentRect(
     mirroredX: meta.mirroredX,
   };
 }
-
 interface OverlayMeasurement {
   element: MediaElement;
   record: RegionRecord;
@@ -216,9 +209,7 @@ function positionRegionRecord(item: OverlayMeasurement): void {
     if (box) positionSingleOverlay(overlay, box, item);
   }
 }
-
 const overlayMeasurements: OverlayMeasurement[] = [];
-
 function resolveOriginOffset(
   usesFixed: boolean,
   docRect: DOMRect | undefined,
@@ -290,11 +281,9 @@ function syncOverlays(onlyFixed: boolean): void {
   }
   measurements.length = 0;
 }
-
 function syncAllOverlays(): void {
   syncOverlays(false);
 }
-
 function handleScrollSync(): void {
   // Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
   if (activeHoverElement) clearActiveHover(activeHoverElement);
@@ -303,7 +292,6 @@ function handleScrollSync(): void {
   syncOverlays(true);
   scheduleOverlaySync();
 }
-
 function scheduleOverlaySync(): void {
   if (syncRafId !== 0) return;
   syncRafId = requestAnimationFrame(syncAllOverlays);
@@ -332,7 +320,6 @@ function syncFullscreenVideoFallbacks(): void {
   fullscreenFallbackVideos.add(fs);
   fs.classList.add(CLASS_BLUR);
 }
-
 function handleFullscreenChange(): void {
   objectFitCache = new WeakMap();
   ancestorMetaCache = new WeakMap();
@@ -418,7 +405,7 @@ function handleDocumentPointerMove(event: PointerEvent): void {
     return;
   }
   const now = performance.now();
-  if (now - lastPointerCheckMs < 16) return;
+  if (now - lastPointerCheckMs < 16) return; // Throttle pointer hit-testing to 60fps
   lastPointerCheckMs = now;
   const hit = findBlurredTarget(event);
   if (hit) {
@@ -548,8 +535,15 @@ function applyRegionOverlays(
 }
 
 function syncStyleElement(container: ParentNode, cssText: string): void {
-  let style = container.querySelector(`#${STYLE_ID}`);
-  if (!(style instanceof HTMLStyleElement)) {
+  let style: HTMLStyleElement | undefined;
+  for (const node of container.querySelectorAll(`#${STYLE_ID}`)) {
+    if (!style && node instanceof HTMLStyleElement) {
+      style = node;
+      continue;
+    }
+    node.remove();
+  }
+  if (!style) {
     style = document.createElement("style");
     style.id = STYLE_ID;
     container.append(style);
@@ -728,12 +722,18 @@ export function countActiveBlurredElements(): number {
   let count = 0;
   for (const element of trackedElements) {
     if (
-      element.isConnected &&
-      isBlurredNode(element) &&
-      !element.classList.contains(CLASS_REVEALED)
+      !element.isConnected ||
+      !isBlurredNode(element) ||
+      element.classList.contains(CLASS_REVEALED) ||
+      element.dataset["ggHoverRevealed"] === "true"
     ) {
-      count += 1;
+      continue;
     }
+    const record = regionRecords.get(element);
+    if (record?.overlays.every((overlay) => overlay.style.display === "none")) {
+      continue;
+    }
+    count += 1;
   }
   return count;
 }

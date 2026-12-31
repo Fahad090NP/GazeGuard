@@ -406,15 +406,17 @@ function parsePxValue(raw: string): number {
 
 function isMirroredScaleX(transform: string): boolean {
   if (!transform || transform === "none") return false;
-  if (transform.startsWith("matrix(")) {
-    const a = Number.parseFloat(transform.slice(7));
-    return Number.isFinite(a) && a < 0;
-  }
-  if (transform.startsWith("matrix3d(")) {
-    const a = Number.parseFloat(transform.slice(9));
-    return Number.isFinite(a) && a < 0;
-  }
-  return false;
+  if (/scaleX\(\s*-/.test(transform)) return true;
+  const matrix = /^matrix\(([^)]+)\)/.exec(transform);
+  if (!matrix) return false;
+  const values = (matrix[1] ?? "")
+    .split(",")
+    .map((value) => Number.parseFloat(value));
+  const a = values[0] ?? 0;
+  const b = values[1] ?? 0;
+  const c = values[2] ?? 0;
+  const d = values[3] ?? 1;
+  return a * d < b * c;
 }
 
 // Extract border, padding, object-fit, and horizontal mirror state from computed styles
@@ -604,6 +606,7 @@ export function ensureRootNode(
   root.setAttribute(OVERLAY_ROOT_ATTR, "1");
   root.style.setProperty("z-index", String(stackingZ), "important");
   if (!usesFixed && stackingZ === 0) root.id = OVERLAY_ROOT_ID;
+  else if (root.id === OVERLAY_ROOT_ID) root.removeAttribute("id");
   if (root.parentElement !== host) host.append(root);
   return root;
 }
