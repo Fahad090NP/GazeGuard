@@ -2,10 +2,16 @@
 
 import {
   CLASS_BG_COVER,
+  CLASS_BLUR,
+  CLASS_HOVER_IMG,
+  CLASS_HOVER_VID,
+  CLASS_PENDING,
+  CLASS_REGION_BLUR,
   CLASS_REGION_OVERLAY,
+  CLASS_REVEALED,
   OVERLAY_ROOT_ATTR,
   OVERLAY_ROOT_ID,
-} from "./blurController.ts";
+} from "./blurStyles.ts";
 import {
   extractBackgroundUrl,
   isSkippableUrl,
@@ -24,6 +30,7 @@ import type { GazeGuardSettings } from "./types.ts";
 import { hasUrlScheme, parseUrlOrigin } from "./url.ts";
 import { findSiblingPosterUrl } from "./videoTracks.ts";
 
+// Bounded capture and tainted-origin caches for content-side payload extraction
 const CAPTURE_CACHE_LIMIT = 12;
 const CAPTURE_CACHE_MAX_URL_LENGTH = 2048;
 const MAX_TAINTED_ORIGINS = 256;
@@ -313,14 +320,14 @@ export function readUnderlyingBackgroundImages(
 }
 
 const GAZEGUARD_CLASSES = new Set([
-  "gg-blur",
-  "gg-bg-cover",
-  "gg-region-blur",
-  "gg-blur-region",
-  "gg-blur-pending",
-  "gg-revealed",
-  "gg-hover-img",
-  "gg-hover-vid",
+  CLASS_BLUR,
+  CLASS_BG_COVER,
+  CLASS_REGION_BLUR,
+  CLASS_REGION_OVERLAY,
+  CLASS_PENDING,
+  CLASS_REVEALED,
+  CLASS_HOVER_IMG,
+  CLASS_HOVER_VID,
 ]);
 
 // Strip only GazeGuard-managed classes so site gg-* tokens remain untouched
@@ -336,8 +343,12 @@ export function isIgnorableClassChange(
   curClass: string,
   oldValue: MutationRecord["oldValue"],
 ): boolean {
+  const onlyYtpChrome =
+    curClass.includes("ytp-") &&
+    !isYouTubeMediaClass(curClass) &&
+    !(typeof oldValue === "string" && isYouTubeMediaClass(oldValue));
   return (
-    (curClass.includes("ytp-") && !isYouTubeMediaClass(curClass)) ||
+    onlyYtpChrome ||
     (typeof oldValue === "string" &&
       (oldValue.includes("gg-") || curClass.includes("gg-")) &&
       stripGazeGuardClasses(oldValue) === stripGazeGuardClasses(curClass))
@@ -557,6 +568,7 @@ export function getAncestorOriginList(): string[] {
   }
 }
 
+// Mutation attributes watched for media source changes and style/class rescans
 const MEDIA_ONLY_MUTATION_FILTER = [
   "src",
   "srcset",

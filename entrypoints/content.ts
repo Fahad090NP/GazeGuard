@@ -1,10 +1,8 @@
 // Content script orchestrating viewport-prioritized media scanning, Shadow DOM, SVG, and blurring.
 
 import {
-  CLASS_BG_COVER,
   clearBlur,
   countActiveBlurredElements,
-  findBlurredTarget,
   injectPreloadBlurCss,
   markElementChecked,
   markPendingBlur,
@@ -15,6 +13,7 @@ import {
   syncOnDomRemoval,
   toggleManualReveal,
 } from "@/lib/blurController.ts";
+import { CLASS_BG_COVER } from "@/lib/blurStyles.ts";
 import { DEFAULT_SETTINGS, SETTINGS_STORAGE_KEY } from "@/lib/constants.ts";
 import {
   extractStaticPayload,
@@ -61,6 +60,7 @@ import {
   type MediaElement,
   resolveSiteHostnames,
 } from "@/lib/domScanner.ts"; // Media discovery, CSS background extraction, and decorative filtering
+import { findBlurredTarget } from "@/lib/overlayDom.ts";
 import {
   isProtectionPaused,
   loadSettings,

@@ -1,9 +1,7 @@
 // Full-element blur, text-safe background covers, Shadow DOM styling, region overlays, and reveal.
 
 import {
-  type AncestorMeta,
   buildBlurCss,
-  buildOverlayRootKey,
   buildPreloadCssText,
   CLASS_BG_COVER,
   CLASS_BLUR,
@@ -13,6 +11,16 @@ import {
   CLASS_REGION_BLUR,
   CLASS_REVEALED,
   computeRenderedContentBox,
+  mergeOverlappingRegions,
+  type PixelRect,
+  PRELOAD_STYLE_ID,
+  STYLE_ID,
+} from "./blurStyles.ts";
+import { evaluatePrediction } from "./classifier.ts";
+import { isDirectMediaElement, type MediaElement } from "./domScanner.ts";
+import {
+  type AncestorMeta,
+  buildOverlayRootKey,
   computeVisibleClipRect,
   ensureRootNode,
   extractOverlayStyleMeta,
@@ -23,17 +31,11 @@ import {
   isAncestorMetaValid,
   isBlurredNode,
   isRectOutsideViewport,
-  mergeOverlappingRegions,
   type OverlayStyleMeta,
-  type PixelRect,
   positionSingleOverlay,
-  PRELOAD_STYLE_ID,
   resolveActiveOverlayHost,
-  STYLE_ID,
   syncOverlayNodes,
-} from "./blurStyles.ts";
-import { evaluatePrediction } from "./classifier.ts";
-import { isDirectMediaElement, type MediaElement } from "./domScanner.ts";
+} from "./overlayDom.ts";
 import {
   type CachedPrediction,
   isCachedPredictionSufficient,
@@ -48,13 +50,8 @@ import type {
 // Re-export pure style builders and geometry helpers for callers and tests
 export {
   buildPreloadSelector,
-  CLASS_BG_COVER,
-  CLASS_REGION_OVERLAY,
   computeRenderedContentBox,
-  findBlurredTarget,
   mergeOverlappingRegions,
-  OVERLAY_ROOT_ATTR,
-  OVERLAY_ROOT_ID,
 } from "./blurStyles.ts";
 
 const PRUNE_THRESHOLD = 250;
@@ -625,6 +622,7 @@ export function markPendingBlur(
 
 export function clearBlur(element: MediaElement): void {
   element.classList.remove(CLASS_BLUR, CLASS_BG_COVER, CLASS_PENDING);
+  element.style.removeProperty("--gg-underlying-bg");
   clearRegionOverlays(element);
   delete element.dataset["ggReason"];
   element.dataset["ggChecked"] = "1";
@@ -632,14 +630,8 @@ export function clearBlur(element: MediaElement): void {
 
 // Reset all blur, reveal, and checked markers when an SPA recycles an img or video element
 export function resetElementBlurState(element: MediaElement): void {
-  element.classList.remove(
-    CLASS_BLUR,
-    CLASS_BG_COVER,
-    CLASS_PENDING,
-    CLASS_REVEALED,
-  );
-  clearRegionOverlays(element);
-  delete element.dataset["ggReason"];
+  clearBlur(element);
+  element.classList.remove(CLASS_REVEALED);
   delete element.dataset["ggChecked"];
 }
 
@@ -695,17 +687,24 @@ export function applyDecision(
     decision.regions.length > 0
   ) {
     element.classList.remove(CLASS_BLUR, CLASS_BG_COVER);
+    element.style.removeProperty("--gg-underlying-bg");
     applyRegionOverlays(element, decision.regions);
     return;
   }
 
   clearRegionOverlays(element);
   if (shouldUseBackgroundCover(element)) {
+    // Preserve the original background so pure-CSS hover/focus reveal can restore it
+    element.style.setProperty(
+      "--gg-underlying-bg",
+      getComputedStyle(element).backgroundImage,
+    );
     element.classList.remove(CLASS_BLUR);
     element.classList.add(CLASS_BG_COVER);
     return;
   }
   element.classList.remove(CLASS_BG_COVER);
+  element.style.removeProperty("--gg-underlying-bg");
   element.classList.add(CLASS_BLUR);
 }
 

@@ -16,12 +16,14 @@ import {
 import { DEFAULT_SETTINGS } from "./constants.ts";
 
 describe("buildPreloadSelector", () => {
-  it("emits valid preload selectors skipping tiny icons and SVGs without leaking aria-hidden media", () => {
+  it("emits text-safe selectors skipping tiny icons, empty spacers, and SVG query URLs", () => {
     const allEnabled = buildPreloadSelector(DEFAULT_SETTINGS);
     expect(allEnabled).toContain("img:not([data-gg-checked])");
     expect(allEnabled).toContain("video:not([data-gg-checked])");
-    expect(allEnabled).toContain('[style*="background-image"][style*="url("]');
-    expect(allEnabled).not.toContain('aria-hidden="true"');
+    expect(allEnabled).not.toContain('[style*="background-image"]');
+    expect(allEnabled).toContain(':not([aria-hidden="true"][width="16"])');
+    expect(allEnabled).toContain(':not([src=""])');
+    expect(allEnabled).toContain(':not([src*=".svg" i])');
 
     // Verify synchronous document_start preload CSS has valid comma syntax with no double commas
     const preloadCss = buildPreloadCssText(DEFAULT_SETTINGS);
@@ -35,7 +37,7 @@ describe("buildPreloadSelector", () => {
     });
     expect(imagesOnly).toContain("img:not([data-gg-checked])");
     expect(imagesOnly).toContain(':not([width="16"][height="16"])');
-    expect(imagesOnly).toContain(':not([src$=".svg" i])');
+    expect(imagesOnly).toContain(':not([src*=".svg" i])');
     expect(imagesOnly).toContain("svg image:not([data-gg-checked])");
     expect(imagesOnly).not.toContain("canvas:not([data-gg-checked])");
     expect(imagesOnly).not.toContain("video:not([data-gg-checked])");
@@ -87,6 +89,14 @@ describe("buildBlurCss", () => {
       `.${CLASS_BG_COVER}:not(.gg-revealed):not([data-gg-hover-revealed="true"])`,
     );
     expect(baseCss).toContain("clip-path: inset(0) !important;");
+    const hoverCss = buildBlurCss(
+      { ...DEFAULT_SETTINGS, revealImagesOnHover: true },
+      true,
+    );
+    expect(hoverCss).toContain(
+      "background-image: var(--gg-underlying-bg) !important;",
+    );
+    expect(hoverCss).toContain(":focus-visible:not(.gg-revealed)");
     expect(baseCss).toContain("contain: layout style !important;");
     expect(baseCss).not.toContain("2147483647");
     expect(baseCss).not.toMatch(
