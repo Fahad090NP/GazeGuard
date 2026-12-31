@@ -9,6 +9,8 @@ import {
 } from "./domScanner.ts";
 import type { GazeGuardSettings, NormalizedBox } from "./types.ts";
 
+export { OVERLAY_TOKENS } from "./config.ts";
+
 export const STYLE_ID = "gazeguard-style";
 export const PRELOAD_STYLE_ID = "gazeguard-preload-style";
 export const OVERLAY_ROOT_ID = "gazeguard-overlay-root";

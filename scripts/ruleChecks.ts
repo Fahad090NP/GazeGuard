@@ -232,7 +232,7 @@ export function checkSharedCodeLine(
   const issues: string[] = [];
   if (
     /eslint-disable|@ts-ignore|@ts-expect-error|@ts-nocheck/.test(line) &&
-    !/(?:--|:)\s*\S+/.test(line)
+    !/\s--\s+\S+/.test(line)
   ) {
     issues.push(
       `${file}:${String(lineNumber)}: suppression needs a written reason`,
@@ -259,7 +259,9 @@ export function checkCodeLine(
     issues.push(`${file}:${String(lineNumber)}: debugger is not allowed`);
   }
   if (
-    /\.catch\s*\(\s*\(\s*\)\s*=>\s*(?:\{\s*\}|false|void\s+0)\s*\)/.test(line)
+    /\.catch\s*\(\s*(?:\(\s*\)|\w+)\s*=>\s*(?:\{\s*\}|false|void\s+0|undefined|null)\s*\)/.test(
+      line,
+    )
   ) {
     issues.push(
       `${file}:${String(lineNumber)}: silent catch callback must handle the error`,

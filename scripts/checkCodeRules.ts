@@ -406,18 +406,28 @@ function checkTextRules(file: string, lines: string[]): string[] {
 function checkVsCodeSettings(file: string, text: string): string[] {
   if (file !== ".vscode/settings.json") return [];
   const issues: string[] = [];
+  const activeLines = splitLines(text).filter(
+    (line) => !line.trimStart().startsWith("//"),
+  );
   const deprecated = [
     '"typescript.tsserver.experimental.enableProjectDiagnostics"',
     '"typescript.tsdk"',
     '"typescript.enablePromptUseWorkspaceTsdk"',
   ];
   for (const key of deprecated) {
-    if (text.includes(key)) {
+    if (activeLines.some((line) => line.includes(key))) {
       issues.push(`${file}: deprecated ${key}; use the js/ts.* equivalent`);
     }
   }
-  if (!text.includes('"js/ts.tsdk.path"')) {
-    issues.push(`${file}: missing js/ts.tsdk.path to pin workspace TypeScript`);
+  const pinned = activeLines.some(
+    (line) =>
+      line.includes('"js/ts.tsdk.path"') &&
+      line.includes('"node_modules/typescript/lib"'),
+  );
+  if (!pinned) {
+    issues.push(
+      `${file}: js/ts.tsdk.path must be set to "node_modules/typescript/lib"`,
+    );
   }
   return issues;
 }

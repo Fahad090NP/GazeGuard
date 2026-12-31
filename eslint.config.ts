@@ -154,16 +154,18 @@ export default defineConfig(
       "no-restricted-syntax": [
         "error",
         {
-          selector: "MemberExpression[property.name='innerHTML']",
+          selector:
+            "MemberExpression[property.name='innerHTML'], MemberExpression[computed=true][property.value='innerHTML']",
           message: "innerHTML breaks MV3 CSP and risks script injection",
         },
         {
-          selector: "MemberExpression[property.name='outerHTML']",
+          selector:
+            "MemberExpression[property.name='outerHTML'], MemberExpression[computed=true][property.value='outerHTML']",
           message: "outerHTML breaks MV3 CSP and risks script injection",
         },
         {
           selector:
-            "CallExpression[callee.object.name='document'][callee.property.name='write']",
+            "CallExpression[callee.object.name='document'][callee.property.name='write'], CallExpression[callee.object.property.name='document'][callee.property.name='write']",
           message: "document.write is forbidden in extension documents",
         },
       ],

@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 
+import { INFERENCE_TIMEOUT_MS } from "./constants.ts";
 import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 import {
@@ -85,9 +86,16 @@ describe("updateVideoTracks", () => {
     expect((t3[0]?.vx ?? 0) > 0).toBe(true);
     expect((t3[0]?.box.x ?? 0) > (t2[0]?.box.x ?? 0)).toBe(true);
 
-    expect(isVideoFrameStale(1.2, 1, 1200, 5000)).toBe(false);
-    expect(isVideoFrameStale(2.5, 1, 1200, 5000)).toBe(true);
-    expect(isVideoFrameStale(0.1, 1, 6000, 5000)).toBe(true);
+    expect(isVideoFrameStale(1.2, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(false);
+    expect(isVideoFrameStale(2.5, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(true);
+    expect(
+      isVideoFrameStale(
+        0.1,
+        1,
+        INFERENCE_TIMEOUT_MS + 600,
+        INFERENCE_TIMEOUT_MS,
+      ),
+    ).toBe(true);
   });
 });
 

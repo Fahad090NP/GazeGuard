@@ -279,6 +279,16 @@ browser.runtime.onMessage.addListener(
     }
 
     const payload = envelope.payload as OffscreenWorkPayload;
+    const payloadType = Reflect.get(payload, "type") as string;
+    if (
+      !["analyzeMedia", "analyzeBatch", "lookupCacheBatch"].includes(
+        payloadType,
+      )
+    ) {
+      console.warn("offscreen: unknown payload type", payloadType);
+      sendResponse({ ok: false, error: "Unknown offscreen payload type" });
+      return false;
+    }
     handlePayload(payload, envelope.settings)
       .then((result) => {
         sendResponse(result);

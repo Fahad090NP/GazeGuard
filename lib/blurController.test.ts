@@ -11,6 +11,7 @@ import {
   buildBlurCss,
   buildPreloadCssText,
   CLASS_BG_COVER,
+  OVERLAY_TOKENS,
 } from "./blurStyles.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";
 
@@ -103,7 +104,9 @@ describe("buildBlurCss", () => {
       true,
     );
     expect(solidCss).toContain("brightness(0) blur(2px)");
-    expect(solidCss).toContain("background: #0f172a !important;");
+    expect(solidCss).toContain(
+      `background: ${OVERLAY_TOKENS.solidSurface} !important;`,
+    );
     expect(solidCss).not.toContain("mask-image:");
 
     const pausedCss = buildBlurCss(

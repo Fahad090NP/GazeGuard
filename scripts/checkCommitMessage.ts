@@ -38,6 +38,11 @@ const MINOR_WORDS = new Set([
   "per",
   "off",
   "out",
+  "with",
+  "from",
+  "into",
+  "onto",
+  "over",
 ]);
 
 const [messagePath] = Bun.argv.slice(2);
@@ -99,8 +104,8 @@ for (const [index, rawWord] of words.entries()) {
     continue;
   }
 
-  // Paths, filenames, versions, and identifiers carry their own casing
-  if (/[./@]/.test(token) || /^[A-Z0-9]/.test(token) || /[A-Z]/.test(token)) {
+  // Paths, acronyms, and Title Case words are allowed; mixed-case bUg is not
+  if (/[./@]/.test(token) || !/[a-z]/.test(token) || /^[A-Z]/.test(token)) {
     continue;
   }
   errors.push(`"${token}" is not capitalized`);
