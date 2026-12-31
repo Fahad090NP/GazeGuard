@@ -164,6 +164,22 @@ async function runSerializedBatchWithTimeout(
   return { entries, inferMs };
 }
 
+// Propagate batch priority to a single-item fast path
+async function analyzeSingleBatchItem(
+  request: AnalyzeBatchRequest,
+  settings: GazeGuardSettings,
+): Promise<AnalyzeBatchResponse> {
+  const first = request.items.at(0);
+  if (!first) return { ok: true, results: [], batchLatencyMs: 0 };
+  const single = await analyzeMediaPayload(
+    first.priority || !request.priority
+      ? first
+      : { ...first, priority: request.priority },
+    settings,
+  );
+  return { ok: true, results: [single], batchLatencyMs: single.latencyMs };
+}
+
 // Analyze up to 4 media requests using a guttered 640x640 Spatial Atlas with L1/L1.5/L2 caching
 export async function analyzeBatchPayload(
   request: AnalyzeBatchRequest,
@@ -174,12 +190,7 @@ export async function analyzeBatchPayload(
   if (items.length === 0) {
     return { ok: true, results: [], batchLatencyMs: 0 };
   }
-  if (items.length === 1) {
-    const first = items.at(0);
-    if (!first) return { ok: true, results: [], batchLatencyMs: 0 };
-    const single = await analyzeMediaPayload(first, settings);
-    return { ok: true, results: [single], batchLatencyMs: single.latencyMs };
-  }
+  if (items.length === 1) return analyzeSingleBatchItem(request, settings);
 
   const results = Array.from<AnalyzeMediaResponse>({ length: items.length });
   const { awaiting, uniqueToRun } = await partitionBatchItems(
