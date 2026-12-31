@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 
+import { evaluatePrediction } from "./classifier.ts";
 import { DEFAULT_SETTINGS, ZERO_NSFW } from "./constants.ts";
 import {
   PRIORITY_PREFETCH,
@@ -19,7 +20,10 @@ import {
   mergeCachedPrediction,
   STAGE_FACES,
   STAGE_HEAD_FEMALE,
+  STAGE_HEAD_MALE,
+  STAGE_HEAD_STRICT,
   STAGE_NSFW,
+  STAGE_REGION_BOXES,
   STAGE_YOLO,
   storePrediction,
 } from "./predictionStore.ts";
@@ -187,6 +191,33 @@ describe("computeDHashFromRgba", () => {
     expect(combined.stagesRun).toBe(headPlusYolo.stagesRun | STAGE_NSFW);
     expect(combined.raw.nsfw.neutral).toBeCloseTo(0.9, 5);
     expect(combined.raw.faces).toEqual(FEMALE_FACE_RAW.faces);
+
+    // A smaller protective face mask must beat a larger clean face mask
+    const cleanFullFaces = {
+      raw: {
+        nsfw: { drawing: 0, hentai: 0, neutral: 0.95, porn: 0, sexy: 0.05 },
+        faces: [],
+      },
+      stagesRun:
+        STAGE_FACES |
+        STAGE_HEAD_FEMALE |
+        STAGE_HEAD_STRICT |
+        STAGE_HEAD_MALE |
+        STAGE_YOLO |
+        STAGE_REGION_BOXES,
+    };
+    const explicitNsfwOnly = {
+      raw: {
+        nsfw: { drawing: 0, hentai: 0, neutral: 0.1, porn: 0.9, sexy: 0 },
+        faces: [],
+      },
+      stagesRun: STAGE_NSFW,
+    };
+    const protective = mergeCachedPrediction(cleanFullFaces, explicitNsfwOnly);
+    expect(protective.raw.nsfw.porn).toBeCloseTo(0.9, 5);
+    expect(
+      evaluatePrediction(protective.raw, DEFAULT_SETTINGS).shouldBlur,
+    ).toBeTrue();
   });
 });
 

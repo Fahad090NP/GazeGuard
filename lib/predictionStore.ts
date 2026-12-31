@@ -1,7 +1,7 @@
 // Stage-bitmask prediction store with L1 LRU, persistent L1.5 dHash, and batched L2 IndexedDB.
 
 import { evaluatePrediction } from "./classifier.ts";
-import { INFERENCE_CACHE_LIMIT } from "./constants.ts";
+import { DEFAULT_SETTINGS, INFERENCE_CACHE_LIMIT } from "./constants.ts";
 import { LruCache } from "./lruCache.ts";
 import type { GazeGuardSettings, RawPrediction } from "./types.ts";
 
@@ -143,7 +143,19 @@ export function mergeCachedPrediction(
   const incSupersets = (incFaceMask & existFaceMask) === existFaceMask;
   const existSupersets = (existFaceMask & incFaceMask) === incFaceMask;
   if (!incSupersets && !existSupersets) {
-    return incFaceMask >= existFaceMask ? incoming : existing;
+    // Prefer the protective verdict over an arbitrary bitmask magnitude
+    const incBlur = evaluatePrediction(
+      incoming.raw,
+      DEFAULT_SETTINGS,
+    ).shouldBlur;
+    const existBlur = evaluatePrediction(
+      existing.raw,
+      DEFAULT_SETTINGS,
+    ).shouldBlur;
+    if (incBlur !== existBlur) return incBlur ? incoming : existing;
+    return popcount32(incoming.stagesRun) >= popcount32(existing.stagesRun)
+      ? incoming
+      : existing;
   }
   return incSupersets
     ? mergeWithNsfwComplement(incoming, existing)
@@ -164,7 +176,7 @@ interface ParsedDHash {
   aspect: number;
 }
 
-const parsedDHashCache = new LruCache<string, ParsedDHash>(DHASH_CACHE_LIMIT);
+const parsedDHashCache = new LruCache<string, ParsedDHash>(DHASH_CACHE_LIMIT); // Bounded dHash parse cache
 
 function parseDHash(hash: string): ParsedDHash | undefined {
   const cached = parsedDHashCache.get(hash);

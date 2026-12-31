@@ -136,4 +136,26 @@ describe("decodeWholebody34Boxes", () => {
     expect(foldedFemale?.gender).toBe("female");
     expect((foldedFemale?.femaleScore ?? 0) > 0.5).toBe(true);
   });
+
+  // Distinct overlapping people must never overwrite the surviving box's gender
+  it("does not fold gender from a larger overlapping person box", () => {
+    const output = new Float32Array(38 * ANCHORS);
+    writeAnchor(
+      output,
+      10,
+      { cx: 200, cy: 300, w: 140, h: 280 },
+      { body: 0.9, male: 0.05, female: 0.75 },
+    );
+    writeAnchor(
+      output,
+      11,
+      { cx: 200, cy: 300, w: 170, h: 320 },
+      { body: 0.82, male: 0.85, female: 0.05 },
+    );
+
+    const decoded = decodeWholebody34Boxes(output, DEFAULT_LAYOUT);
+    expect(decoded).toHaveLength(1);
+    expect(decoded[0]?.gender).toBe("female");
+    expect(decoded[0]?.femaleScore).toBeCloseTo(0.75, 3);
+  });
 });

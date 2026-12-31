@@ -302,6 +302,25 @@ function foldStrongerGender(
   target.genderScore = updated.genderScore;
 }
 
+// Only merge gender from a near-duplicate anchor, never from a distinct nearby person
+function isDuplicateAnchorBox(
+  first: NormalizedBox,
+  second: NormalizedBox,
+): boolean {
+  const cx = second.x + second.width / 2;
+  const cy = second.y + second.height / 2;
+  const areaRatio =
+    (second.width * second.height) / (first.width * first.height);
+  return (
+    cx >= first.x &&
+    cx <= first.x + first.width &&
+    cy >= first.y &&
+    cy <= first.y + first.height &&
+    areaRatio >= 0.8 &&
+    areaRatio <= 1.25
+  );
+}
+
 function trySuppressCandidate(
   cand: PersonDetection,
   kept: readonly PersonDetection[],
@@ -310,7 +329,11 @@ function trySuppressCandidate(
   for (const existing of kept) {
     const overlap = boxIou(existing.box, cand.box);
     if (overlap < YOLO_NMS_IOU) continue;
-    if (foldGender && overlap >= YOLO_CLUSTER_IOU) {
+    if (
+      foldGender &&
+      overlap >= YOLO_CLUSTER_IOU &&
+      isDuplicateAnchorBox(existing.box, cand.box)
+    ) {
       foldStrongerGender(existing, cand);
     }
     return true;
