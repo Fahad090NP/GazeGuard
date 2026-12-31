@@ -112,10 +112,10 @@ function SliderRow({
       className={cx("gg-slider-row", disabled && "gg-control-disabled")}
       title={getSliderTip(descriptor.key, strings)}
     >
-      <label className="gg-slider-label" htmlFor={descriptor.id}>
+      <div className="gg-slider-label">
         <span>{getSliderLabel(descriptor.key, strings)}</span>
         <span>{formatted}</span>
-      </label>
+      </div>
       <input
         id={descriptor.id}
         type="range"
@@ -123,6 +123,7 @@ function SliderRow({
         max={descriptor.max}
         step={descriptor.step}
         value={value}
+        aria-label={getSliderLabel(descriptor.key, strings)}
         aria-valuetext={formatted}
         disabled={disabled}
         className="gg-slider"
