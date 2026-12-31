@@ -12,45 +12,33 @@ import type {
 
 const MIN_ADULT_AGE = 12;
 
-// Evaluate NSFW probabilities using margin-aware suggestive rules and drawing protection
+// Evaluate NSFW probabilities using margin-aware suggestive and combined-mass rules
 export function evaluateNsfw(
   scores: NsfwScores,
   strictness: number,
 ): { matched: boolean; confidence: number } {
   const explicitScore = scores.porn + scores.hentai;
   const explicitThreshold = Math.max(0.12, 0.55 - strictness * 0.42);
+  if (explicitScore >= explicitThreshold) {
+    return { matched: true, confidence: Math.min(1, explicitScore) };
+  }
+
   const sexyThreshold = Math.max(0.14, 0.56 - strictness * 0.4);
   const neutralRatio = Math.max(0.32, 0.92 - strictness * 0.55);
-  const outweighsNeutral = scores.sexy > scores.neutral * neutralRatio;
-  const sexyTriggered = scores.sexy >= sexyThreshold && outweighsNeutral;
+  if (
+    scores.sexy >= sexyThreshold &&
+    scores.sexy > scores.neutral * neutralRatio
+  ) {
+    return { matched: true, confidence: scores.sexy };
+  }
 
   // Catch combined suggestive + explicit probability mass with a strictness-scaled neutral ceiling
   const combinedNsfw = explicitScore + scores.sexy;
   const combinedThreshold = Math.max(0.26, 0.78 - strictness * 0.52);
   const neutralCeiling = Math.max(0.32, 0.65 - strictness * 0.3);
-  const combinedTriggered =
-    combinedNsfw >= combinedThreshold && scores.neutral < neutralCeiling;
-
-  // Protect clean drawings/icons while allowing explicit, suggestive, or combined NSFW art through
-  if (
-    !sexyTriggered &&
-    !combinedTriggered &&
-    scores.drawing >= 0.65 &&
-    explicitScore < explicitThreshold
-  ) {
-    return { matched: false, confidence: 0 };
-  }
-  if (explicitScore >= explicitThreshold) {
-    return { matched: true, confidence: Math.min(1, explicitScore) };
-  }
-  if (sexyTriggered) {
-    return { matched: true, confidence: scores.sexy };
-  }
-  if (combinedTriggered) {
-    return { matched: true, confidence: Math.min(1, combinedNsfw) };
-  }
-
-  return { matched: false, confidence: 0 };
+  return combinedNsfw >= combinedThreshold && scores.neutral < neutralCeiling
+    ? { matched: true, confidence: Math.min(1, combinedNsfw) }
+    : { matched: false, confidence: 0 };
 }
 
 function isAmbiguousFemaleFallback(
