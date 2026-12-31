@@ -23,12 +23,42 @@ function maxArrayDiff(a: Float32Array, b: Float32Array): number {
   return maxDiff;
 }
 
+// Compare FP16 and upcasted FP32 session outputs for one production batch size
+async function assertBatchMatches(
+  session16: ort.InferenceSession,
+  session32: ort.InferenceSession,
+  inName: string,
+  batch: 1 | 8,
+): Promise<void> {
+  const dims = [batch, 3, 224, 224] as const;
+  const tensor = new ort.Tensor("float32", buildSyntheticInput(dims), dims);
+  try {
+    const outputs = await Promise.all([
+      session16.run({ [inName]: tensor }),
+      session32.run({ [inName]: tensor }),
+    ]);
+    try {
+      const [first, second] = outputs;
+      const data16 = (Object.values(first)[0]?.data ??
+        new Float32Array(0)) as Float32Array;
+      const data32 = (Object.values(second)[0]?.data ??
+        new Float32Array(0)) as Float32Array;
+      expect(data32).toHaveLength(data16.length);
+      expect(maxArrayDiff(data16, data32)).toBeLessThan(0.0001);
+    } finally {
+      const allOutputs = outputs.flatMap((result) => Object.values(result));
+      for (const output of allOutputs) output.dispose();
+    }
+  } finally {
+    tensor.dispose();
+  }
+}
+
 // Verify upcasted FP32 NSFW model loads cleanly in WASM and matches original FP16 outputs
 describe("upcastOnnxFp16ToFp32", () => {
   it("produces a valid FP32 ONNX model matching FP16 outputs", async () => {
     ort.env.wasm.numThreads = 1;
     ort.env.logLevel = "error";
-    const dims = [1, 3, 224, 224] as const;
     const fp16Bytes = new Uint8Array(
       await Bun.file("public/models/nsfw_mobilenetv4.onnx").arrayBuffer(),
     );
@@ -41,17 +71,14 @@ describe("upcastOnnxFp16ToFp32", () => {
     const session32 = await ort.InferenceSession.create(fp32Bytes, {
       executionProviders: ["wasm"],
     });
-    const tensor = new ort.Tensor("float32", buildSyntheticInput(dims), dims);
-    const inName = session16.inputNames[0] ?? "input";
-    const out16 = await session16.run({ [inName]: tensor });
-    const out32 = await session32.run({ [inName]: tensor });
-    const data16 = (Object.values(out16)[0]?.data ??
-      new Float32Array(0)) as Float32Array;
-    const data32 = (Object.values(out32)[0]?.data ??
-      new Float32Array(0)) as Float32Array;
-    expect(data32).toHaveLength(data16.length);
-    expect(maxArrayDiff(data16, data32)).toBeLessThan(0.05);
-    await session16.release();
-    await session32.release();
+    try {
+      const inName = session16.inputNames[0] ?? "input";
+      for (const batch of [1, 8] as const) {
+        await assertBatchMatches(session16, session32, inName, batch);
+      }
+    } finally {
+      await session16.release();
+      await session32.release();
+    }
   }, 60_000);
 });
