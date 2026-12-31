@@ -46,7 +46,8 @@ Customize browser shortcuts anytime at `chrome://extensions/shortcuts`:
 
 - [Privacy Policy](docs/privacy.md): Local-only processing guarantee, on-device storage breakdown, and Chrome Web Store permission justifications.
 - [Inference Design](docs/inference.md): Spatial atlas, stage-bitmask caching, NSFW crop coverage, face geometry, and MV3 runtime constraints.
-- [Third-Party Licenses](THIRD_PARTY_LICENSES.md): Notices for bundled models (`YOLOv9-Wholebody34-T` MIT, `nsfw_mobilenetv4.onnx` provenance note) and runtime libraries.
+- [Third-Party Licenses](THIRD_PARTY_LICENSES.md): Notices for bundled models and runtime libraries.
+  **Warning:** `nsfw_mobilenetv4.onnx` has unverified upstream provenance — verify its license or replace it before public store redistribution.
 
 ## License
 
