@@ -300,6 +300,8 @@ describe("evaluatePrediction", () => {
     expect(fullModeDecision.regions).toBeUndefined();
     expect(regionModeDecision.reason).toBe("face");
     expect(regionModeDecision.regions).toEqual([faceBox]);
+
+    // NSFW decisions never emit face-region overlays
     expect(nsfwDecision.reason).toBe("nsfw");
     expect(nsfwDecision.regions).toBeUndefined();
   });

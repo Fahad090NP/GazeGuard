@@ -750,6 +750,8 @@ export function resetVideoTemporalFields(
     state.timeCache.clear();
     state.sigCache.length = 0;
   }
+
+  // Clear temporal streak counters when a video is reset for a new source
   state.positiveStreak = 0;
   state.negativeStreak = 0;
   state.lastResponse = undefined;

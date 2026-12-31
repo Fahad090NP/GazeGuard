@@ -55,6 +55,7 @@ describe("fetchMediaBlob", () => {
       return Promise.reject(new TypeError("Failed to fetch"));
     }) as typeof fetch);
 
+    // Both authenticated and anonymous fetches must observe the caller's abort signal
     const controller = new AbortController();
     await expect(
       fetchMediaBlob(

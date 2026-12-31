@@ -136,8 +136,9 @@ function scanAddedLines(): void {
 
 scanAddedLines();
 
+// Catch secrets committed with --no-verify anywhere in the tracked tree
+
 if (mode === "push") {
-  // Catch secrets committed with --no-verify anywhere in the tracked tree
   const tracked = Bun.spawnSync(
     ["git", "grep", "-I", "-l", "-E", "-e", SECRET_GREP_PATTERN, "HEAD"],
     { cwd: ROOT, stdout: "pipe", stderr: "pipe" },

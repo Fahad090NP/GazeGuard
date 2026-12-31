@@ -151,6 +151,8 @@ describe("computeNsfwCropWindows", () => {
         ? Math.max(...windows.map((crop) => crop.sx + crop.sw))
         : Math.max(...windows.map((crop) => crop.sy + crop.sh));
       expect(start).toBe(0);
+
+      // Crops must cover the full axis from origin to the far edge
       expect(end).toBeCloseTo(horizontal ? width : height, 5);
       for (const crop of windows) {
         expect(crop.sx).toBeGreaterThanOrEqual(0);

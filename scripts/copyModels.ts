@@ -49,6 +49,8 @@ if (!existsSync(ORT_SOURCE)) {
       );
     }),
   );
+
+  // Remove obsolete runtime files before reporting the copied asset count
   await pruneStaleOrtFiles();
   console.warn(
     `copyModels: copied ${String(ORT_FILES.length)} files to ${ORT_TARGET}.`,

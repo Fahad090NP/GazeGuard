@@ -237,6 +237,9 @@ function SiteRuleControls({
 }
 
 // Active-tab host bar with blurred counter, reload/rescan trigger, Skip Site, and per-site rules
+
+// Reflect disconnected tabs and completed rescans in the action label
+
 export function ActiveSiteCard({
   host,
   tabBlurred,
@@ -264,7 +267,6 @@ export function ActiveSiteCard({
   onUpdateSiteProfile: (next: SiteProfile) => void;
   onClearSiteProfile: () => void;
 }>): ReactElement {
-  // Reflect disconnected tabs and completed rescans in the action label
   let actionLabel = strings.rescanPage;
   if (!tabConnected) {
     actionLabel = strings.reloadTab;
@@ -272,6 +274,7 @@ export function ActiveSiteCard({
     actionLabel = strings.rescanDone;
   }
 
+  // Surface the active host, live blur count, and per-site controls
   return (
     <section className="gg-card">
       <div className="gg-row">
@@ -332,8 +335,9 @@ export function StatsCard({
   let latencyLabel = `${String(stats.avgLatencyMs)}ms`;
   if (stats.scanned > 0 && stats.cacheHits >= stats.scanned) {
     latencyLabel = "—";
-  } else if (stats.scanned > 0 && stats.avgLatencyMs === 0) {
+
     // Only report sub-millisecond latency when an uncached inference actually ran
+  } else if (stats.scanned > 0 && stats.avgLatencyMs === 0) {
     latencyLabel = "<1ms";
   }
 
@@ -388,8 +392,10 @@ export function PresetsCard({
                 "gg-preset-btn",
                 settings.blurMode === mode.id && "gg-preset-active",
               )}
+
+              // Apply blur mode change immediately without resetting presets
+
               onClick={() => {
-                // Apply blur mode change immediately without resetting presets
                 onImmediateChange({ ...settings, blurMode: mode.id });
               }}
             >
@@ -432,13 +438,15 @@ export function PresetsCard({
 }
 
 // Preset pills paired with a live Custom badge when sliders diverge
+
+// Keep descriptor tables label-free by resolving localized text from i18n
+
 function renderPresetButtons(
   settings: GazeGuardSettings,
   disabled: boolean,
   strings: LocalizedStrings,
   onImmediateChange: (next: GazeGuardSettings) => void,
 ): ReactElement {
-  // Keep descriptor tables label-free by resolving localized text from i18n
   return (
     <div className="gg-presets">
       {PRESET_LIST.map((item) => (
@@ -710,8 +718,10 @@ export function WhitelistCard({
       </summary>
       <form
         className="gg-whitelist-form"
+
+        // Normalize pasted URLs or hostnames before saving to skipped sites
+
         onSubmit={(event) => {
-          // Normalize pasted URLs or hostnames before saving to skipped sites
           event.preventDefault();
           const outcome = onAdd(draft);
           if (outcome === "added") {
@@ -764,6 +774,9 @@ export function WhitelistCard({
                 type="button"
                 disabled={disabled}
                 className="gg-btn gg-btn-compact"
+
+                // Remove one whitelisted host
+
                 onClick={() => {
                   onRemove(host);
                 }}

@@ -163,6 +163,7 @@ export async function findAffectedLintFiles(
     }),
   );
 
+  // Expand seeds through reverse dependencies so importers are linted too
   return {
     fullRepo: false,
     files: expandAffectedGraph(seeds, reverseDeps),

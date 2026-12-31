@@ -109,12 +109,14 @@ export function computeNsfwCropWindows(
 }
 
 // Draw either a square crop or a black-letterboxed fit frame into the shared canvas
+
+// Neutral gray fills score as suggestive on this classifier, so pad with black
+
 function drawCropToSurface(
   ctx: CanvasRenderingContext2D,
   bitmap: ImageBitmap | HTMLCanvasElement,
   crop: NsfwCropWindow,
 ): void {
-  // Neutral gray fills score as suggestive on this classifier, so pad with black
   ctx.fillStyle = "#000000";
   ctx.fillRect(0, 0, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE);
   if (!crop.letterbox) {

@@ -16,6 +16,8 @@ describe("shared math helpers", () => {
   it("computes exact IoU for corner and normalized boxes", () => {
     expect(boxIouCoords([0, 0, 2, 2], [1, 1, 3, 3])).toBeCloseTo(1 / 7, 6);
     expect(boxIouCoords([0, 0, 1, 1], [2, 2, 3, 3])).toBe(0);
+
+    // Partial overlap normalizes against union area, not the smaller box
     expect(
       boxIou(
         { x: 0, y: 0, width: 0.5, height: 0.5 },

@@ -1,3 +1,5 @@
+# Bun formatter configuration for the workspace
+
 [fmt]
 printWidth = 80
 semi = true

@@ -54,12 +54,12 @@ import {
   StatsCard,
   WhitelistCard,
 } from "./components.tsx";
-
-const logFailure =
-  (label: string) =>
-  (error: unknown): void => {
-    console.warn(`popup: ${label} failed`, error);
-  };
+import {
+  formatEngineLabel,
+  logFailure,
+  useEngineStatus,
+  useShortcutSummary,
+} from "./hooks.ts";
 
 // Active-tab host descriptor and live blurred media count probe
 interface ActiveTabInfo {
@@ -78,28 +78,6 @@ async function fetchActiveTab(): Promise<ActiveTabInfo> {
     tabId: tabs[0]?.id,
     hostname: safeHostname(tabs[0]?.url),
   };
-}
-
-function isEngineStatus(value: unknown): value is EngineStatus {
-  if (typeof value !== "object" || !value) return false;
-  const candidate = value as Partial<EngineStatus>;
-  return (
-    (candidate.status === "loading" ||
-      candidate.status === "ready" ||
-      candidate.status === "error") &&
-    (candidate.backend === "webgpu" || candidate.backend === "wasm")
-  );
-}
-
-function formatEngineLabel(
-  engine: EngineStatus | undefined,
-  strings: LocalizedStrings,
-): string {
-  if (!engine || engine.status === "loading") return strings.engineLoading;
-  if (engine.status === "error") return strings.engineError;
-  return engine.backend === "webgpu"
-    ? strings.engineWebGpu
-    : strings.engineWasm;
 }
 
 function resolveStatusLabel(
@@ -128,93 +106,6 @@ async function probeActiveTab(tabId: number): Promise<TabProbeResult> {
   }
 }
 
-// Poll offscreen engine status while models are warming and allow explicit retry on error
-function useEngineStatus(): {
-  engine: EngineStatus | undefined;
-  retry: () => void;
-} {
-  const [engine, setEngine] = useState<EngineStatus | undefined>();
-  const inFlightRef = useRef(false);
-  const engineStatus = engine?.status;
-
-  useEffect(() => {
-    let active = true;
-    const poll = (): void => {
-      if (inFlightRef.current) return;
-      inFlightRef.current = true;
-      browser.runtime
-        .sendMessage<{ type: string }, unknown>({ type: "getEngineStatus" })
-        .then((res) => {
-          if (active && isEngineStatus(res)) setEngine(res);
-        })
-        .catch(logFailure("getEngineStatus"))
-        .finally(() => {
-          inFlightRef.current = false;
-        });
-    };
-    poll();
-
-    // Keep a slow heartbeat after ready/error so Chrome idle eviction is detected
-    const intervalMs =
-      engineStatus === undefined || engineStatus === "loading" ? 500 : 4000;
-    const timer = setInterval(poll, intervalMs);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [engineStatus]);
-
-  const retry = (): void => {
-    browser.runtime
-      .sendMessage<{ type: string }, unknown>({ type: "retryWarmup" })
-      .then((res) => {
-        if (isEngineStatus(res)) {
-          setEngine(res);
-          return;
-        }
-        setEngine({
-          status: "loading",
-          backend: engine?.backend ?? "wasm",
-          cacheSize: 0,
-        });
-      })
-      .catch(logFailure("retryWarmup"));
-  };
-
-  return { engine, retry };
-}
-
-// Query browser keyboard shortcut bindings dynamically from the manifest commands API
-function useShortcutSummary(strings: LocalizedStrings): string {
-  const revealHint = `${strings.shortcutAltClick}: ${strings.shortcutReveal}`;
-  const [summary, setSummary] = useState<string>(revealHint);
-  useEffect(() => {
-    const labels: Record<string, string> = {
-      "toggle-pause": strings.shortcutPause,
-      "toggle-blur-mode": strings.shortcutMode,
-      "toggle-site": strings.shortcutSite,
-    };
-    browser.commands
-      .getAll()
-      .then((commands) => {
-        const parts: string[] = [];
-        for (const cmd of commands) {
-          const label = cmd.name ? labels[cmd.name] : undefined;
-          if (label && cmd.shortcut) parts.push(`${cmd.shortcut}: ${label}`);
-        }
-        parts.push(revealHint);
-        setSummary(parts.join(" • "));
-      })
-      .catch(logFailure("commands.getAll"));
-  }, [
-    revealHint,
-    strings.shortcutMode,
-    strings.shortcutSite,
-    strings.shortcutPause,
-  ]);
-  return summary;
-}
-
 // Render the top popup header with status badge, retryable engine pill, and Pause/Resume button
 function PopupHeader({
   statusLabel,
@@ -235,7 +126,6 @@ function PopupHeader({
   onRetryEngine: () => void;
   onTogglePause: () => void;
 }>): ReactElement {
-  // Render popup status pills, clickable engine retry, and Pause/Resume button
   return (
     <header className="gg-header">
       <div className="gg-brand">
@@ -471,8 +361,9 @@ function App(): ReactElement {
       }
       const patch = pendingDraftRef.current;
       pendingDraftRef.current = undefined;
+
+      // Delegate the final write to the service worker so popup teardown cannot drop it
       if (patch) {
-        // Delegate the final write to the service worker so popup teardown cannot drop it
         browser.runtime
           .sendMessage({ type: "saveSettingsPatch", patch })
           .catch(logFailure("pagehideSave"));
@@ -724,8 +615,9 @@ function App(): ReactElement {
           disabled={!hydrated}
           strings={strings}
           onRescan={handleRescanPage}
+
+          // Persist active-site whitelist change immediately on click
           onToggleSite={() => {
-            // Persist active-site whitelist change immediately on click
             saveImmediate({
               ...settings,
               whitelist: toggleWhitelistHost(settings.whitelist, hostname),
@@ -759,8 +651,9 @@ function App(): ReactElement {
         resetDone={resetFeedback}
         strings={strings}
         onSlideChange={saveDebounced}
+
+        // Reset tuning defaults while preserving skipped sites and per-site rules
         onResetDefaults={() => {
-          // Reset tuning defaults while preserving skipped sites and per-site rules
           saveImmediate({
             ...DEFAULT_SETTINGS,
             whitelist: settings.whitelist,

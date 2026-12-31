@@ -253,8 +253,9 @@ function resolveEffectiveDecision(
   return result.decision;
 }
 
+// Allow at most 1 retry per element on transient errors so scrolling never loops forever
+
 function markRetryAndClear(element: MediaElement): void {
-  // Allow at most 1 retry per element on transient errors so scrolling never loops forever
   const attempts = errorRetries.get(element) ?? 0;
   if (attempts < 1) {
     errorRetries.set(element, attempts + 1);
@@ -413,8 +414,9 @@ async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
       priority,
     });
     applyBatchResults(batch, response);
-  } catch (error: unknown) {
+
     // Keep existing blur on transient IPC failures while allowing a single retry
+  } catch (error: unknown) {
     for (const entry of batch) {
       const key = waiterKey(entry);
       const waiters = coalescedWaiters.get(key) ?? [];
@@ -674,5 +676,7 @@ export function invalidateMutatedImage(
     resetElementBlurState(target);
     markPendingBlur(target, settings);
   }
+
+  // Return false when no attribute required an immediate rescan
   return false;
 }

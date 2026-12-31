@@ -17,6 +17,7 @@ import {
   commentIssues,
   hasEmptyCatch,
   maskLiterals,
+  maskRustLiterals,
   rustBlockCommentIssues,
 } from "./ruleChecks.ts";
 
@@ -38,7 +39,7 @@ const TEXT_EXTENSIONS = new Set([
   ".lock",
 ]);
 const CONFIG_FILES = new Set([".editorconfig", ".gitignore", ".gitattributes"]);
-const LICENSE_FILES = new Set(["LICENSE", "NOTICE"]); // Exempt standard license texts from # headers
+const LICENSE_FILES = new Set(["LICENSE", "NOTICE"]); // Standard license texts with # headers
 const BINARY_EXTENSIONS = new Set([
   ".png",
   ".wasm",
@@ -119,10 +120,9 @@ function checkBlockCoverage(
 ): string[] {
   const issues: string[] = [];
 
-  // The file header does not count; every complete 50-line block after it needs a comment.
+  // The file header does not count; every 50-line block after it needs a comment.
   for (let start = 2; start <= lineCount; start += COMMENT_BLOCK) {
     const end = Math.min(start + COMMENT_BLOCK - 1, lineCount);
-    if (end - start + 1 < COMMENT_BLOCK) continue;
     if (!hasCommentInRange(comments, start, end)) {
       issues.push(
         `${file}:${String(start)}-${String(end)}: no comment in this block`,
@@ -137,11 +137,12 @@ interface LineContext {
   line: string;
   codeLine: string;
   previous: string;
+  rustContext: string;
 }
 
 // Apply comment and code rules, including suppression and task-marker checks on comments
 function lineRuleIssues(context: LineContext, lineNumber: number): string[] {
-  const { file, line, codeLine, previous } = context;
+  const { file, line, codeLine, previous, rustContext } = context;
   const trimmed = line.trim();
   if (trimmed.startsWith("//") || trimmed.startsWith("{/*")) {
     return [
@@ -150,9 +151,18 @@ function lineRuleIssues(context: LineContext, lineNumber: number): string[] {
     ];
   }
   if (file.endsWith(".rs")) {
-    return checkRustLine(file, line, lineNumber, previous);
+    return checkRustLine(file, codeLine, lineNumber, rustContext);
   }
   return checkCodeLine(file, codeLine, lineNumber);
+}
+
+// Look past blank lines for a nearby // SAFETY: justification in Rust
+function recentRustContext(lines: readonly string[], index: number): string {
+  for (let back = index - 1; back >= Math.max(0, index - 5); back -= 1) {
+    const candidate = lines.at(back)?.trim() ?? "";
+    if (candidate !== "") return candidate;
+  }
+  return "";
 }
 
 // Standalone and trailing comments both satisfy comment density requirements
@@ -175,7 +185,7 @@ function splitLines(text: string): string[] {
 function ruleIssues(file: string, text: string): string[] {
   const lines = splitLines(text);
   const maskedLines = splitLines(
-    file.endsWith(".rs") ? text : maskLiterals(text),
+    file.endsWith(".rs") ? maskRustLiterals(text) : maskLiterals(text),
   );
   const comments = new Set<number>();
   const issues: string[] = [];
@@ -184,14 +194,20 @@ function ruleIssues(file: string, text: string): string[] {
     const lineNumber = index + 1;
 
     // Mask string literals so "//" inside a URL never counts as a code comment
-    const densityLine = file.endsWith(".rs")
-      ? line
-      : (maskedLines.at(index) ?? "");
-    if (hasComment(densityLine)) comments.add(lineNumber);
-    const previous = lines.at(lineNumber - 2)?.trim() ?? "";
     const codeLine = maskedLines.at(index) ?? "";
+    if (hasComment(codeLine)) comments.add(lineNumber);
+    const previous = lines.at(lineNumber - 2)?.trim() ?? "";
     issues.push(
-      ...lineRuleIssues({ file, line, codeLine, previous }, lineNumber),
+      ...lineRuleIssues(
+        {
+          file,
+          line,
+          codeLine,
+          previous,
+          rustContext: recentRustContext(lines, index),
+        },
+        lineNumber,
+      ),
     );
   }
 
@@ -202,7 +218,7 @@ function ruleIssues(file: string, text: string): string[] {
   return issues;
 }
 
-// Limit blank runs to a single line throughout the file
+// Limit blank runs to a single line and forbid trailing blank lines at EOF
 function checkBlankLines(file: string, lines: string[]): string[] {
   const issues: string[] = [];
   let consecutiveBlanks = 0;
@@ -212,7 +228,9 @@ function checkBlankLines(file: string, lines: string[]): string[] {
       continue;
     }
     consecutiveBlanks++;
-    if (consecutiveBlanks > 1 && index < lines.length - 1) {
+    if (index === lines.length - 1) {
+      issues.push(`${file}:${String(index + 1)}: trailing blank line at EOF`);
+    } else if (consecutiveBlanks > 1) {
       issues.push(
         `${file}:${String(index + 1)}: more than 1 consecutive blank line`,
       );
@@ -237,11 +255,11 @@ function checkLineFormatting(file: string, lines: string[]): string[] {
 }
 
 function checkHeader(file: string, lines: string[]): string[] {
+  if (file.endsWith(".rs")) {
+    return checkLineCommentHeader(file, lines, "//!", "Rust module");
+  }
   const first = lines.at(0)?.trim() ?? "";
-  if (
-    !first.startsWith("//") ||
-    (first.startsWith("//!") && !file.endsWith(".rs"))
-  ) {
+  if (!first.startsWith("//") || first.startsWith("//!")) {
     return [`${file}:1: missing file header comment`];
   }
 
@@ -319,6 +337,7 @@ function checkTrailingWhitespace(file: string, lines: string[]): string[] {
   return issues;
 }
 
+// Parse strict .json files with JSON.parse and all other JSON variants as JSONC
 function checkJsonSyntax(file: string, text: string): string[] {
   const ext = path.extname(file).toLowerCase();
   if (!JSON_EXTENSIONS.has(ext)) return [];
@@ -383,6 +402,19 @@ function isJsoncHeader(file: string, ext: string): boolean {
 
 type TextRule = (file: string, lines: string[]) => string[];
 
+const checkHashHeader: TextRule = (target, lines) =>
+  checkLineCommentHeader(target, lines, "#", "text");
+
+// Generated lockfiles and strict JSON/XML/SVG assets are exempt from headers
+function isHeaderExemptText(file: string, ext: string): boolean {
+  return (
+    file === "bun.lock" ||
+    ext === ".lock" ||
+    ext === ".svg" ||
+    (ext === ".json" && !isJsoncHeader(file, ext))
+  );
+}
+
 // Select the header and density rule for a tracked text file by format
 function resolveTextRule(file: string, ext: string): TextRule | undefined {
   if (ext === ".html") return checkHtmlHeader;
@@ -391,15 +423,12 @@ function resolveTextRule(file: string, ext: string): TextRule | undefined {
     return (target, lines) =>
       checkLineCommentHeader(target, lines, "# ", "Markdown");
   }
-  if (CONFIG_FILES.has(path.basename(file))) {
-    return (target, lines) =>
-      checkLineCommentHeader(target, lines, "#", "config");
-  }
+  if (CONFIG_FILES.has(path.basename(file))) return checkHashHeader;
   if (isJsoncHeader(file, ext)) {
     return (target, lines) =>
       checkLineCommentHeader(target, lines, "//", "JSONC");
   }
-  return undefined;
+  return isHeaderExemptText(file, ext) ? undefined : checkHashHeader;
 }
 
 function checkTextRules(file: string, lines: string[]): string[] {
@@ -587,6 +616,7 @@ if (issues.length > 0) {
   process.exit(1);
 }
 
+// Emit a short success summary for labeled gate output
 console.warn(
   `check:rules passed for ${String(classified.length)} git-tracked file(s).`,
 );

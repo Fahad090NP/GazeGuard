@@ -98,6 +98,9 @@ describe("bundled ONNX model inference smoke", () => {
       new Float32Array(3 * 224 * 224).fill(0),
       [1, 3, 224, 224],
     );
+
+    // Smoke-test dynamic batch sizes from 1 through the production maximum of 8
+
     try {
       const outputs = await session.run({
         [session.inputNames[0] ?? "input"]: tensor,

@@ -120,6 +120,94 @@ export function commentIssues(file: string, text: string): string[] {
   return issues;
 }
 
+// Blank interior characters while preserving quotes, escapes, and newlines
+function maskSpan(out: string[], start: number, end: number): void {
+  const segment = out
+    .slice(start, end)
+    .join("")
+    .replaceAll(/[^\r\n]/g, " ");
+  out.splice(start, end - start, ...segment.split(""));
+}
+
+function maskQuoted(out: string[], text: string, start: number): number {
+  let i = start;
+  while (i < text.length) {
+    const ch = text.charAt(i);
+    if (ch === "\\") {
+      maskSpan(out, i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (ch === '"') return i + 1;
+    maskSpan(out, i, i + 1);
+    i += 1;
+  }
+  return i;
+}
+
+function maskRustRawString(
+  out: string[],
+  text: string,
+  pos: number,
+): number | undefined {
+  const raw = /^(?:[bc]?)r(#*)"/.exec(text.slice(pos));
+  if (!raw) return undefined;
+  const closing = `"${raw[1] ?? ""}`;
+  const start = pos + raw[0].length;
+  const end = text.indexOf(closing, start);
+  if (end === -1) return undefined;
+  maskSpan(out, start, end);
+  return end + closing.length;
+}
+
+function maskRustQuotedString(
+  out: string[],
+  text: string,
+  pos: number,
+): number | undefined {
+  if (text.charAt(pos) === '"') {
+    return maskQuoted(out, text, pos + 1);
+  }
+  if (text.charAt(pos) === "b" && text.charAt(pos + 1) === '"') {
+    return maskQuoted(out, text, pos + 2);
+  }
+  return undefined;
+}
+
+function maskRustCharLiteral(
+  out: string[],
+  text: string,
+  pos: number,
+): number | undefined {
+  if (
+    text.charAt(pos) !== "'" ||
+    !/^'(?:\\.|[^'\\\n])'/.test(text.slice(pos))
+  ) {
+    return undefined;
+  }
+  maskSpan(out, pos + 1, pos + 2);
+  return pos + 3;
+}
+
+// Mask Rust string, raw-string, and char literals while leaving comments checkable
+export function maskRustLiterals(text: string): string {
+  const out = text.split("");
+  let i = 0;
+  while (i < text.length) {
+    if (text.startsWith("//", i)) {
+      const newline = text.indexOf("\n", i);
+      i = newline === -1 ? text.length : newline + 1;
+      continue;
+    }
+    const next =
+      maskRustRawString(out, text, i) ??
+      maskRustQuotedString(out, text, i) ??
+      maskRustCharLiteral(out, text, i);
+    i = next ?? i + 1;
+  }
+  return out.join("");
+}
+
 // Rust strings may contain /* without opening a block comment, so scan outside quotes
 export function rustBlockCommentIssues(file: string, text: string): string[] {
   const issues: string[] = [];
@@ -158,13 +246,7 @@ export function checkCommentLine(
       `${file}:${String(lineNumber)}: comment exceeds ${String(MAX_COMMENT)} chars`,
     );
   }
-  const opensBlock = /[{([,:]$/.test(previous);
-  if (
-    !opensBlock &&
-    previous !== "" &&
-    lineNumber > 1 &&
-    line.trimStart().startsWith("//")
-  ) {
+  if (previous !== "" && lineNumber > 1 && line.trimStart().startsWith("//")) {
     issues.push(
       `${file}:${String(lineNumber)}: comment needs a blank line before it`,
     );
@@ -288,6 +370,8 @@ export function checkRustLine(
       `${file}:${String(lineNumber)}: unwrap is forbidden; use ? or expect with reason`,
     );
   }
+
+  // Reject empty or unquoted expect reasons that hide why a panic is acceptable
   if (/\.expect\s*\(\s*(?:""|\)|[^"])/.test(line)) {
     issues.push(
       `${file}:${String(lineNumber)}: expect requires a written reason`,

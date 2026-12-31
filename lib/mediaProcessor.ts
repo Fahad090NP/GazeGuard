@@ -80,8 +80,9 @@ export function captureImageDataUrlDetailed(
     }
     ctx.drawImage(source, 0, 0, dims.width, dims.height);
     return { dataUrl: canvas.toDataURL("image/jpeg", 0.78), tainted: false };
-  } catch (error: unknown) {
+
     // Discard the canvas on any failure so subsequent captures start clean
+  } catch (error: unknown) {
     sharedCaptureCanvas = undefined;
     sharedCaptureCtx = undefined;
     return { tainted: isCanvasTaintError(error) };
@@ -271,8 +272,10 @@ export function captureFrameSignature(
   const height =
     source instanceof HTMLVideoElement ? source.videoHeight : source.height;
   if (width <= 0 || height <= 0) return { ok: false };
+
+  // Clear alpha video frames so transparent areas never retain previous signature pixels
+
   try {
-    // Clear alpha video frames so transparent areas never retain previous signature pixels
     sigCtx.clearRect(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     sigCtx.drawImage(source, 0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);
     const { data } = sigCtx.getImageData(0, 0, FRAME_SIG_SIZE, FRAME_SIG_SIZE);

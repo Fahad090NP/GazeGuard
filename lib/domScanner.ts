@@ -599,6 +599,8 @@ export function resolveSiteHostnames(
     if (host) hosts.add(host);
     return [...hosts];
   }
+
+  // Include the frame referrer so embedded media inherits its parent site's rules
   const refHost = safeHostname(referrer);
   if (refHost) hosts.add(refHost);
   return [...hosts];

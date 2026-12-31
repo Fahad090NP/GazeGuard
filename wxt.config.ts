@@ -50,3 +50,5 @@ export default defineConfig({
     },
   },
 });
+
+// Keep manifest command names in sync with the popup shortcut summary

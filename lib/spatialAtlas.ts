@@ -319,5 +319,7 @@ export function groupAtlasPersonsByCell(
         prominenceScore(a.confidence, a.box),
     );
   }
+
+  // Return one ranked person list per atlas cell for region overlay placement
   return personsByCell;
 }

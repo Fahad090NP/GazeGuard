@@ -336,8 +336,10 @@ describe("scheduleInference", () => {
   });
 
   // Yield every 3rd slot so continuous live video never starves waiting viewport thumbnails
+
+  // Reset the scheduler's consecutive-video counter before checking fair queuing
+
   it("prevents continuous video frames from starving viewport tasks", async () => {
-    // Reset the scheduler's consecutive-video counter before checking fair queuing
     await scheduleInference(() => Promise.resolve(), {
       priority: PRIORITY_VIEWPORT,
     });
@@ -368,6 +370,7 @@ describe("scheduleInference", () => {
       { priority: PRIORITY_VIEWPORT },
     );
 
+    // Release the blocker and confirm fair viewport scheduling under continuous video
     gate.resolve(true);
     await Promise.all([blocker, v1, v2, vp]);
     expect(order).toEqual(["v1", "vp", "v2"]);

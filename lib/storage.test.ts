@@ -199,6 +199,8 @@ describe("presets and whitelist toggling", () => {
     ).toBe(false);
     expect(isRtlLocale(detectUiLocale("ar-SA"))).toBe(true);
     expect(isRtlLocale(detectUiLocale("ur-PK"))).toBe(true);
+
+    // Turkish uses LTR layout despite its non-Latin characters
     expect(isRtlLocale(detectUiLocale("tr-TR"))).toBe(false);
     expect(detectUiLocale("en-US")).toBe("en");
   });

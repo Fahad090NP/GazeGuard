@@ -301,6 +301,8 @@
   padding-top: var(--gg-space-xs);
 }
 
+/* Whitelist entry form and host status row */
+
 .gg-whitelist-form {
   display: flex;
   gap: var(--gg-space-sm);

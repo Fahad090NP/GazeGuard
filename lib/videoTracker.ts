@@ -127,7 +127,6 @@ function resolveNegativeThreshold(state: VideoState): number {
   const effectiveFps = state.options.getSettings().maxVideoFps;
   return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 2 : 3;
 }
-
 function applyPositiveFrame(
   state: VideoState,
   response: AnalyzeMediaResponse,
@@ -177,8 +176,9 @@ function applyTemporalDecision(
           regions: state.tracks.map((t) => t.box),
         };
         applyDecision(state.video, coasted, response.raw, response.stagesRun);
-      } else {
+
         // Drop stale region overlays once the last coasted track expires
+      } else {
         state.isBlurred = false;
         clearBlur(state.video);
       }
@@ -195,7 +195,6 @@ function applyTemporalDecision(
     response.stagesRun,
   );
 }
-
 function runTick(state: VideoState): void {
   processTick(state).catch((error: unknown) => {
     console.warn("videoTracker: tick failed", error);
@@ -242,7 +241,6 @@ function scheduleNextTick(state: VideoState, delayMs: number): void {
     Math.max(0, delayMs),
   );
 }
-
 function clearAndResetCanvases(state: VideoState): void {
   const next = createVideoCanvases();
   if (!next) return;
@@ -422,8 +420,10 @@ async function analyzeCapturedFrame(input: {
       applyDecision(state.video, response.decision);
     return;
   }
+
+  // Fail closed on a positive stale result while never clearing blur on stale negatives
+
   if (stale) {
-    // Fail closed on a positive stale result while never clearing blur on stale negatives
     state.lastAnalyzedMs = now;
     if (response.decision.shouldBlur) {
       applyDecision(state.video, response.decision);
@@ -708,12 +708,11 @@ export function seedVideoPreDetection(
 }
 
 function toLoopOptions(o: TrackVideoOptions): VideoLoopOptions {
-  const { getSettings, isSiteActive, analyze, onTaintedPoster } = o;
   return {
-    getSettings,
-    isSiteActive,
-    analyze,
-    ...(onTaintedPoster && { onTaintedPoster }),
+    getSettings: o.getSettings,
+    isSiteActive: o.isSiteActive,
+    analyze: o.analyze,
+    ...(o.onTaintedPoster && { onTaintedPoster: o.onTaintedPoster }),
   };
 }
 

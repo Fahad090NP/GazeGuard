@@ -93,13 +93,14 @@ function tryApplyCachedImage(
   );
 }
 
+// Fast-path exit when this exact element + media URL was already scanned or queued
+
 function analyzeStaticElement(
   element: MediaElement,
   settings: GazeGuardSettings,
   probes: VisibilityProbes,
   cachedRect?: DOMRectReadOnly,
 ): void {
-  // Fast-path exit when this exact element + media URL was already scanned or queued
   const quickSig = getQuickElementSignature(element);
   if (quickSig && getScannedSignature(element) === quickSig) return;
 
@@ -474,8 +475,9 @@ export default defineContentScript({
       }
     };
 
+    // Recheck next frame in case srcset changed without triggering a new network load
+
     const scheduleSrcsetRecheck = (target: HTMLImageElement): void => {
-      // Recheck next frame in case srcset changed without triggering a new network load
       requestAnimationFrame(() => {
         if (
           target.isConnected &&
@@ -747,6 +749,8 @@ export default defineContentScript({
       } else if (needsRescan) {
         bumpQueueGeneration();
         rescanVisibleElements();
+
+        // Resume video sampling and force a fresh visibility sweep
       } else {
         wakeTrackedVideos();
         resetVisibleVideos();

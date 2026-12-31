@@ -36,9 +36,9 @@ describe("isAllowedMediaUrl", () => {
   });
 });
 
+// Visual-only tweaks should never force a full DOM rescan
 describe("requiresVisibleRescan", () => {
   it("triggers rescans on gate crossings, mode expansion, and dropped short-circuit stages", () => {
-    // Visual-only tweaks should never force a full DOM rescan
     expect(
       requiresVisibleRescan(
         DEFAULT_SETTINGS,
@@ -147,11 +147,15 @@ describe("getImageCacheKey", () => {
         "https://cdn.discordapp.com/attachments/1/2/a.png?ex=abc&is=def&hm=ghi",
       ),
     ).toBe("https://cdn.discordapp.com/attachments/1/2/a.png");
+
+    // Strip volatile CDN signing parameters while preserving stable path segments
     expect(
       getImageCacheKey(
         "https://scontent.cdninstagram.com/v/p.jpg?stp=dst-jpg&oh=111&oe=222&_nc_cat=1",
       ),
     ).toBe("https://scontent.cdninstagram.com/v/p.jpg?stp=dst-jpg");
+
+    // Drop tracking query strings while keeping meaningful media parameters
     expect(
       getImageCacheKey(
         "https://pbs.twimg.com/media/xyz?format=jpg&name=large&utm_source=web",

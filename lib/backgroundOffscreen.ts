@@ -27,8 +27,9 @@ async function waitForOffscreenReady(): Promise<void> {
         payload: { type: "pingOffscreen" },
       });
       if (pong?.ok) return;
-    } catch (error: unknown) {
+
       // Offscreen script may still be parsing on early pings; warn only if delayed
+    } catch (error: unknown) {
       if (attempt >= 8) {
         console.warn("background: offscreen readiness ping delayed", error);
       }
@@ -50,6 +51,8 @@ export async function ensureOffscreenDocument(
     offscreenReady = undefined;
     offscreenEstablished = false;
   }
+
+  // Tolerate benign single-document race when another wake beat createDocument
   offscreenReady ??= (async () => {
     if (!(await hasOffscreenDocument())) {
       offscreenCreating ??= browser.offscreen
@@ -60,7 +63,6 @@ export async function ensureOffscreenDocument(
             "Decode image blobs via createImageBitmap/canvas and run local WebGPU/WASM vision models for media filtering.",
         })
         .catch(async (error: unknown) => {
-          // Tolerate benign single-document race when another wake beat createDocument
           const detail = error instanceof Error ? error.message : String(error);
           if (
             /single offscreen document/i.test(detail) &&
@@ -99,8 +101,9 @@ export async function sendToOffscreen<T>(
       ...(settings && { settings }),
     });
     if (response !== undefined) return response;
-  } catch (error: unknown) {
+
     // Only warn when a live offscreen document failed; skip normal Chrome idle eviction noise
+  } catch (error: unknown) {
     if (await hasOffscreenDocument()) {
       console.warn("background: offscreen message failed, recreating", error);
     }

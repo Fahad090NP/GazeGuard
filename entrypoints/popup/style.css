@@ -50,3 +50,5 @@ input:disabled {
     transition-duration: 0.01ms;
   }
 }
+
+/* Reduced-motion overrides end here */

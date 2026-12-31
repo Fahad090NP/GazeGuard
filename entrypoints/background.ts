@@ -705,12 +705,12 @@ export default defineBackground(() => {
         return false;
       }
 
+      // Surface offscreen errors cleanly to the caller
       handleMessage(payload, sender)
         .then((result) => {
           sendResponse(result);
         })
         .catch((error: unknown) => {
-          // Surface offscreen errors cleanly to the caller
           sendResponse({
             ok: false,
             error: error instanceof Error ? error.message : String(error),

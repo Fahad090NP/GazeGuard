@@ -3,14 +3,12 @@
 import { describe, expect, it } from "bun:test";
 
 import {
-  buildPreloadSelector,
-  computeRenderedContentBox,
-  mergeOverlappingRegions,
-} from "./blurController.ts";
-import {
   buildBlurCss,
   buildPreloadCssText,
+  buildPreloadSelector,
   CLASS_BG_COVER,
+  computeRenderedContentBox,
+  mergeOverlappingRegions,
   OVERLAY_TOKENS,
 } from "./blurStyles.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";

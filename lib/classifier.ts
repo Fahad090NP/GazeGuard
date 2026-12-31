@@ -64,13 +64,14 @@ function isAmbiguousFemaleFallback(
   return face.gender === "unknown" || face.genderScore < ambiguousLimit;
 }
 
+// When both genders are enabled, every adult face or unclaimed person is a blur target
+
 function isTargetGender(
   face: DetectedFaceSummary,
   settings: GazeGuardSettings,
   genderThreshold: number,
   faceThreshold: number,
 ): boolean {
-  // When both genders are enabled, every adult face or unclaimed person is a blur target
   if (settings.blurFemaleFaces && settings.blurMaleFaces) {
     return true;
   }
@@ -153,8 +154,10 @@ export function evaluatePrediction(
   }
 
   const face = evaluateFaces(raw.faces, settings);
+
+  // Emit bounding regions only when region-overlay blur mode is active
+
   if (face.matched) {
-    // Emit bounding regions only when region-overlay blur mode is active
     const includeRegions =
       settings.blurMode === "region" && face.regions.length > 0;
     return {

@@ -399,6 +399,8 @@ export async function warmAndDecodeUnique(
     for (const outcome of decoded) {
       if (outcome.status === "fulfilled") outcome.value.close();
     }
+
+    // Propagate warmup failure to every unique slot and its duplicates
     failPendingEntries(uniqueToRun, warmupOutcome.error, results, startedAt);
     return [];
   }

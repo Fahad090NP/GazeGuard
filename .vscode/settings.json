@@ -2,7 +2,7 @@
 
 {
   // Pin VS Code to the workspace TypeScript 6 install so editor and CI agree
-  "js/ts.tsserver.experimental.enableProjectDiagnostics": false,
+  "js/ts.tsserver.experimental.enableProjectDiagnostics": true,
   "js/ts.tsdk.path": "node_modules/typescript/lib",
   "js/ts.tsdk.promptToUseWorkspaceVersion": true,
   // No Python runtime in this extension: avoids unwanted venv activation in new terminals
@@ -60,7 +60,15 @@
   // Rust uses clippy with warnings denied and edition 2024 rustfmt for strictness
   "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.allTargets": true,
-  "rust-analyzer.check.extraArgs": ["--", "-D", "warnings"],
+  "rust-analyzer.check.extraArgs": [
+    "--",
+    "-D",
+    "warnings",
+    "-D",
+    "clippy::pedantic",
+    "-D",
+    "clippy::cargo"
+  ],
   "rust-analyzer.rustfmt.extraArgs": ["--edition", "2024"],
   "rust-analyzer.files.excludeDirs": ["target", "tmp"]
 }

@@ -146,6 +146,8 @@ describe("decodeWholebody34Boxes", () => {
       { cx: 200, cy: 300, w: 140, h: 280 },
       { body: 0.9, male: 0.05, female: 0.75 },
     );
+
+    // Larger overlapping box must be suppressed without overwriting female gender
     writeAnchor(
       output,
       11,
@@ -153,6 +155,7 @@ describe("decodeWholebody34Boxes", () => {
       { body: 0.82, male: 0.85, female: 0.05 },
     );
 
+    // Only the smaller female box can survive greedy NMS
     const decoded = decodeWholebody34Boxes(output, DEFAULT_LAYOUT);
     expect(decoded).toHaveLength(1);
     expect(decoded[0]?.gender).toBe("female");

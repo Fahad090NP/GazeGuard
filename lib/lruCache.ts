@@ -50,3 +50,5 @@ export class LruCache<K, V> {
     this.store.clear();
   }
 }
+
+// Least-recently-used cache keeps hot predictions resident within a fixed entry budget

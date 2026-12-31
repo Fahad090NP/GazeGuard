@@ -100,3 +100,5 @@ describe("mediaFixture integration", () => {
     expect(explicitNsfw.reason).toBe("nsfw");
   });
 });
+
+// Fixture assertions cover both detector stages against the bundled test page

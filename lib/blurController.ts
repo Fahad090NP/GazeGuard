@@ -47,13 +47,7 @@ import type {
   RawPrediction,
 } from "./types.ts";
 
-// Re-export pure style builders and geometry helpers for callers and tests
-export {
-  buildPreloadSelector,
-  computeRenderedContentBox,
-  mergeOverlappingRegions,
-} from "./blurStyles.ts";
-
+// Prune detached tracked nodes in batches so infinite-scroll SPAs never leak state
 const PRUNE_THRESHOLD = 250;
 
 interface RegionRecord {
@@ -281,8 +275,10 @@ function syncOverlays(onlyFixed: boolean): void {
 function syncAllOverlays(): void {
   syncOverlays(false);
 }
+
+// Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
+
 function handleScrollSync(): void {
-  // Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
   if (activeHoverElement) clearActiveHover(activeHoverElement);
 
   // Coalesce all scroll geometry reads into one rAF pass to avoid layout thrash
@@ -450,6 +446,8 @@ function ensureOverlayListeners(): void {
   resizeObserver = new ResizeObserver((entries) => {
     handleResizeChange(entries);
   });
+
+  // Observe body size changes while avoiding redundant observer registrations
   const body = document.body;
   if (body.isConnected) resizeObserver.observe(body);
 }
@@ -693,8 +691,10 @@ export function applyDecision(
   }
 
   clearRegionOverlays(element);
+
+  // Preserve the original background so pure-CSS hover/focus reveal can restore it
+
   if (shouldUseBackgroundCover(element)) {
-    // Preserve the original background so pure-CSS hover/focus reveal can restore it
     element.style.setProperty(
       "--gg-underlying-bg",
       getComputedStyle(element).backgroundImage,

@@ -1,4 +1,4 @@
-﻿// Pure CSS stylesheet builders, blur style variants, object-fit geometry, and region box merging.
+// Pure CSS stylesheet builders, blur style variants, object-fit geometry, and region box merging.
 
 import { OVERLAY_TOKENS } from "./config.ts";
 import { DEFAULT_SETTINGS } from "./constants.ts";
@@ -398,6 +398,9 @@ function runMergePass(boxes: readonly NormalizedBox[]): {
 }
 
 // Transitively merge overlapping region boxes to minimize GPU backdrop-filter layers
+
+// Iterate merge passes until no further overlaps remain
+
 export function mergeOverlappingRegions(
   regions: readonly NormalizedBox[],
 ): NormalizedBox[] {

@@ -31,8 +31,10 @@ export default defineConfig(
   {
     ignores: ignoredGlobs(),
   },
+
+  // Stale or bogus lint suppressions are reported as errors.
+
   {
-    // Stale or bogus lint suppressions are reported as errors.
     linterOptions: { reportUnusedDisableDirectives: "error" },
   },
   {
@@ -101,6 +103,7 @@ export default defineConfig(
       complexity: ["error", 10],
       curly: ["error", "all"],
       eqeqeq: ["error", "always"],
+
       // Import ordering and dependency boundaries keep modules predictable
       "import-x/first": "error",
       "import-x/newline-after-import": "error",
@@ -193,19 +196,34 @@ export default defineConfig(
       "unicorn/prefer-number-coercion": "off",
     },
   },
+
+  // Node-capable scripts and tests share stricter import and process rules
+
   {
     files: ["scripts/**/*.ts", "tests/**/*.ts"],
+
+    // CLI scripts and tests exit explicitly, read fixture paths, and invoke git/bun
+
     rules: {
-      // CLI scripts and tests exit explicitly, read fixture paths, and invoke git/bun
       "security/detect-non-literal-fs-filename": "off",
       "sonarjs/no-os-command-from-path": "off",
       "unicorn/no-process-exit": "off",
     },
   },
+
+  // CHW conversion indexes bounded RGBA buffers and the fixed 256-entry LUT
+  {
+    files: ["lib/personDetector.ts"],
+    rules: {
+      "security/detect-object-injection": "off",
+    },
+  },
   {
     files: ["entrypoints/**/*.{ts,tsx}", "lib/**/*.{ts,tsx}"],
+
+    // Browser entrypoints and inference modules must never pull in Node builtins
+
     rules: {
-      // Browser entrypoints and inference modules must never pull in Node builtins
       "no-restricted-imports": [
         "error",
         {
@@ -266,6 +284,8 @@ export default defineConfig(
       "json/no-unsafe-values": "error",
     },
   },
+
+  // JSONC files allow comments and trailing commas while strict JSON does not
   {
     files: ["tsconfig.json", "**/*.jsonc", ".vscode/settings.json"],
     plugins: {
@@ -290,3 +310,5 @@ export default defineConfig(
     extends: [eslintConfigPrettier],
   },
 );
+
+// Flat config ends with browser and CLI rule overrides

@@ -83,7 +83,6 @@ function normalizeFullRgbaToChw(rgba: Uint8ClampedArray): void {
   const bBase = pixelCount * 2;
   let offset = 0;
   for (let i = 0; i < pixelCount; i += 1) {
-    // eslint-disable-next-line security/detect-object-injection -- bounded RGBA and 256-entry LUT indices
     chw[i] = YOLO_LUT[rgba[offset + 0] ?? 0] ?? 0;
     chw[gBase + i] = YOLO_LUT[rgba[offset + 1] ?? 0] ?? 0;
     chw[bBase + i] = YOLO_LUT[rgba[offset + 2] ?? 0] ?? 0;
@@ -111,7 +110,6 @@ function normalizeRectRgbaToChw(
   for (let y = 0; y < height; y += 1) {
     let dst = (offsetY + y) * YOLO_INPUT_SIZE + offsetX;
     for (let x = 0; x < width; x += 1) {
-      // eslint-disable-next-line security/detect-object-injection -- bounded RGBA and 256-entry LUT indices
       chw[dst] = YOLO_LUT[rgba[srcOffset] ?? 0] ?? 0;
       chw[gBase + dst] = YOLO_LUT[rgba[srcOffset + 1] ?? 0] ?? 0;
       chw[bBase + dst] = YOLO_LUT[rgba[srcOffset + 2] ?? 0] ?? 0;
@@ -129,11 +127,12 @@ interface YoloPrepared {
   targetHeight: number;
 }
 
+// Reuse pre-read 640x640 atlas pixels directly to avoid a second 1.6MB canvas readback
+
 function buildYoloTensor(
   bitmap: ImageBitmap | HTMLCanvasElement,
   preReadRgba?: Uint8ClampedArray,
 ): YoloPrepared {
-  // Reuse pre-read 640x640 atlas pixels directly to avoid a second 1.6MB canvas readback
   if (
     preReadRgba &&
     bitmap.width === YOLO_INPUT_SIZE &&
@@ -453,6 +452,8 @@ export async function detectPersonsYolo(
       scoreThreshold,
     };
     return decodeWholebody34Boxes(data, layout);
+
+    // Always release ORT tensors even when output validation or inference throws
   } finally {
     outputTensor?.dispose();
     prepared.tensor.dispose();

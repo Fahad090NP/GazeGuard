@@ -115,8 +115,9 @@ async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
     });
     bitmap.close();
     return resized;
-  } catch (error: unknown) {
+
     // Fall back to canvas downscaling rather than passing an uncapped 8K bitmap to ONNX
+  } catch (error: unknown) {
     console.warn(
       "mediaDecoder: capped resize decode failed, using canvas",
       error,
@@ -147,6 +148,8 @@ export async function decodeMediaBitmap(
   signal?: AbortSignal,
 ): Promise<ImageBitmap> {
   const sourceUrl = request.dataUrl ?? request.src;
+
+  // Reject non-HTTP(S) and non-data schemes before any fetch or decode attempt
   if (!isAllowedMediaUrl(sourceUrl)) {
     throw new Error("Unsupported media URL scheme");
   }

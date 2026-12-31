@@ -89,8 +89,10 @@ export async function openPredictionDb(): Promise<IDBDatabase | undefined> {
       recordIdbOpenFailure();
       resolve({});
     });
+
+    // Transient while another tab finishes closing its old DB version; keep the open pending
+
     req.addEventListener("blocked", () => {
-      // Transient while another tab finishes closing its old DB version; keep the open pending
       console.warn("predictionStore: indexedDB open blocked by another tab");
     });
   } catch (error: unknown) {

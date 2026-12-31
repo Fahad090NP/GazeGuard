@@ -245,9 +245,11 @@ export function runOrtSession(
 }
 
 // Pad WebGPU batch sizes to power-of-two buckets to minimize shader recompilations
+
+// Round up to the next supported bucket so no age evidence is discarded
 export function padWebGpuBucket(
   count: number,
   buckets: readonly number[],
 ): number {
-  return buckets.find((size) => size >= count) ?? count;
+  return buckets.find((size) => size >= count) ?? count; // Fall back to raw count above all buckets
 }

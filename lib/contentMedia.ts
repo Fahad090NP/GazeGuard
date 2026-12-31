@@ -659,6 +659,8 @@ export function requiresVisibleRescan(
   ) {
     return true;
   }
+
+  // Enabling a new detection toggle invalidates previously clean verdicts
   return RESCAN_BOOLEAN_KEYS.some(
     (key) => !getBooleanSetting(prev, key) && getBooleanSetting(next, key),
   );

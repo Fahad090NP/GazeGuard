@@ -1,4 +1,4 @@
-﻿// Stage-bitmask prediction store with L1 LRU, persistent L1.5 dHash, and batched L2 IndexedDB.
+// Stage-bitmask prediction store with L1 LRU, persistent L1.5 dHash, and batched L2 IndexedDB.
 
 import { evaluatePrediction } from "./classifier.ts";
 import { DEFAULT_SETTINGS, INFERENCE_CACHE_LIMIT } from "./constants.ts";
@@ -73,11 +73,13 @@ export function computeRequiredStages(settings: GazeGuardSettings): number {
 }
 
 // Build an in-flight deduplication key scoped to the exact stages required by settings
+
+// Strictness changes which stages run, so flights with different strictness never dedupe
+
 export function buildFlightKey(
   key: string,
   settings: GazeGuardSettings,
 ): string {
-  // Strictness changes which stages run, so flights with different strictness never dedupe
   const strictnessBucket = Math.round(settings.strictness * 20);
   return `${key}:${String(computeRequiredStages(settings))}:${String(strictnessBucket)}`;
 }
@@ -128,8 +130,10 @@ export function mergeCachedPrediction(
   const incFaceMask = incoming.stagesRun & FACE_STAGE_MASK;
   const incSupersets = (incFaceMask & existFaceMask) === existFaceMask;
   const existSupersets = (existFaceMask & incFaceMask) === incFaceMask;
+
+  // Prefer the protective verdict over an arbitrary bitmask magnitude
+
   if (!incSupersets && !existSupersets) {
-    // Prefer the protective verdict over an arbitrary bitmask magnitude
     const incBlur = evaluatePrediction(
       incoming.raw,
       DEFAULT_SETTINGS,

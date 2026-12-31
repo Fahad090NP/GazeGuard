@@ -232,8 +232,10 @@ function handleControlMessage(
     sendResponse({ ok: true });
     return true;
   }
+
+  // Let any in-transit delta land before zeroing so it cannot re-inflate reset stats
+
   if (type === "resetStats") {
-    // Let any in-transit delta land before zeroing so it cannot re-inflate reset stats
     flushStatsDelta();
     void (async () => {
       await statsFlushInFlight;

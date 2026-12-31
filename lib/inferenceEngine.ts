@@ -308,6 +308,8 @@ export function serializeInference<T>(
   return scheduleInference(task, options);
 }
 
+// Only remove this flight if a newer one has not already replaced it
+
 function startDeduplicatedInference(
   request: AnalyzeMediaRequest,
   settings: GazeGuardSettings,
@@ -324,7 +326,6 @@ function startDeduplicatedInference(
       cancelled = true;
     },
   ).finally(() => {
-    // Only remove this flight if a newer one has not already replaced it
     if (cacheable && inFlightRequests.get(flightKey) === pending) {
       inFlightRequests.delete(flightKey);
     }
@@ -401,8 +402,9 @@ export async function analyzeMediaPayload(
       cached: false,
       latencyMs: Math.round(performance.now() - startedAt),
     };
-  } catch (error) {
+
     // Return a safe fallback response on decode, timeout, superseded frame, or network errors
+  } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!message.includes("Superseded by newer video frame")) {
       console.warn("GazeGuard inference error:", message);

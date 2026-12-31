@@ -130,6 +130,7 @@ const EN: LocalizedStrings = {
   statAvgLatency: "Avg / Item",
   skippedSites: "Skipped Sites",
   retryEngine: "Engine error — click to retry warmup",
+
   // English control labels, tooltips, and per-site override text
   modeFull: "Full Blur (Zero-Leak)",
   modeRegion: "Smart Region",
@@ -241,6 +242,7 @@ const AR: LocalizedStrings = {
   menuToggleMode: "تبديل وضع التمويه (كامل / ذكي)",
   menuTogglePause: "إيقاف / استئناف GazeGuard",
   menuRevealMedia: "إظهار / إخفاء هذه الوسائط",
+
   // Localized Arabic action and detection labels
   toggleFemaleFaces: "النساء",
   toggleMaleFaces: "الرجال",
@@ -388,6 +390,7 @@ const TR: LocalizedStrings = {
   presetModest: "Dengeli",
   presetStrict: "Sıkı",
   presetNsfw: "NSFW",
+
   // Localized Turkish control labels and per-site overrides
   labelStrictness: "Hassasiyet",
   labelBlurRadius: "Bulanıklık",
@@ -445,6 +448,8 @@ export function detectUiLocale(rawLang?: string): UiLocale {
 export function isRtlLocale(locale: UiLocale): boolean {
   return locale === "ar" || locale === "ur";
 }
+
+// Fall back to English for any locale without a complete dictionary
 
 export function getUiStrings(locale: UiLocale): LocalizedStrings {
   switch (locale) {
