@@ -108,7 +108,7 @@ async function getSettings(): Promise<GazeGuardSettings> {
 
 // Wait until offscreen.html has registered its runtime.onMessage listener
 async function waitForOffscreenReady(): Promise<void> {
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 30; attempt++) {
     try {
       const pong = await browser.runtime.sendMessage<
         unknown,
@@ -124,7 +124,8 @@ async function waitForOffscreenReady(): Promise<void> {
         console.warn("background: offscreen readiness ping delayed", error);
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    const delayMs = attempt < 8 ? 40 : Math.min(200, 40 + (attempt - 8) * 20);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
   }
   throw new Error("Offscreen document failed readiness ping");
 }

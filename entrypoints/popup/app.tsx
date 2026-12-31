@@ -25,6 +25,7 @@ import {
   isValidStats,
   loadSettings,
   loadStats,
+  MAX_SITE_PROFILES,
   MAX_WHITELIST_ENTRIES,
   patchSettings,
   sanitizeSettings,
@@ -152,12 +153,11 @@ function useEngineStatus(): {
         });
     };
     poll();
-    if (engineStatus !== undefined && engineStatus !== "loading") {
-      return () => {
-        active = false;
-      };
-    }
-    const timer = setInterval(poll, 500);
+
+    // Keep a slow heartbeat after ready/error so Chrome idle eviction is detected
+    const intervalMs =
+      engineStatus === undefined || engineStatus === "loading" ? 500 : 4000;
+    const timer = setInterval(poll, intervalMs);
     return () => {
       active = false;
       clearInterval(timer);
@@ -643,6 +643,12 @@ function App(): ReactElement {
 
   const updateCurrentSiteProfile = (profile: SiteProfile): void => {
     if (!siteKey) return;
+    if (
+      !Object.hasOwn(settings.siteProfiles, siteKey) &&
+      Object.keys(settings.siteProfiles).length >= MAX_SITE_PROFILES
+    ) {
+      return;
+    }
     const nextProfiles = { ...settings.siteProfiles };
     Reflect.set(nextProfiles, siteKey, profile);
     saveImmediate({ ...settings, siteProfiles: nextProfiles });

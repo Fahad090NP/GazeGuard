@@ -318,7 +318,10 @@ function startDeduplicatedInference(
       cancelled = true;
     },
   ).finally(() => {
-    if (cacheable) inFlightRequests.delete(flightKey);
+    // Only remove this flight if a newer one has not already replaced it
+    if (cacheable && inFlightRequests.get(flightKey) === pending) {
+      inFlightRequests.delete(flightKey);
+    }
   });
   if (cacheable) inFlightRequests.set(flightKey, pending);
   return pending;
