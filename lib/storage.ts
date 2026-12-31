@@ -244,10 +244,20 @@ export function toggleWhitelistHost(
 ): string[] {
   const normalized = normalizeHostname(hostname);
   if (!normalized) return [...whitelist];
-  if (isHostnameWhitelisted(normalized, whitelist)) {
+
+  // Treat a parent toggle as removing both covering parents and covered children
+  const covered = isHostnameWhitelisted(normalized, whitelist);
+  const hasChild = whitelist.some((entry) =>
+    normalizeHostname(entry).endsWith(`.${normalized}`),
+  );
+  if (covered || hasChild) {
     return whitelist.filter((entry) => {
       const clean = normalizeHostname(entry);
-      return !(clean === normalized || normalized.endsWith(`.${clean}`));
+      return !(
+        clean === normalized ||
+        normalized.endsWith(`.${clean}`) ||
+        clean.endsWith(`.${normalized}`)
+      );
     });
   }
   if (whitelist.length >= MAX_WHITELIST_ENTRIES) return [...whitelist];

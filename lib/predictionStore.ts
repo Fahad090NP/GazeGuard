@@ -91,7 +91,9 @@ export function buildFlightKey(
   key: string,
   settings: GazeGuardSettings,
 ): string {
-  return `${key}:${String(computeRequiredStages(settings))}`;
+  // Strictness changes which stages run, so flights with different strictness never dedupe
+  const strictnessBucket = Math.round(settings.strictness * 20);
+  return `${key}:${String(computeRequiredStages(settings))}:${String(strictnessBucket)}`;
 }
 
 // Reuse a cached prediction when required stages ran or full blur already fired

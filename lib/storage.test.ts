@@ -158,6 +158,7 @@ describe("presets and whitelist toggling", () => {
 
     // Removing a subdomain also removes the matching parent domain entry
     expect(toggleWhitelistHost(["example.com"], "sub.example.com")).toEqual([]);
+    expect(toggleWhitelistHost(["sub.example.com"], "example.com")).toEqual([]);
   });
 
   it("evaluates timed snooze windows and RTL locale detection cleanly", () => {

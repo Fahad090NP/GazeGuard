@@ -10,6 +10,7 @@ import {
   scheduleInference,
 } from "./inferenceScheduler.ts";
 import {
+  buildFlightKey,
   computeDHashFromRgba,
   computeRequiredStages,
   dHashHammingDistance,
@@ -186,6 +187,21 @@ describe("computeDHashFromRgba", () => {
     expect(combined.stagesRun).toBe(headPlusYolo.stagesRun | STAGE_NSFW);
     expect(combined.raw.nsfw.neutral).toBeCloseTo(0.9, 5);
     expect(combined.raw.faces).toEqual(FEMALE_FACE_RAW.faces);
+  });
+});
+
+// Verify in-flight dedup keys never merge requests with different strictness policies
+describe("buildFlightKey", () => {
+  it("separates flights across strictness buckets", () => {
+    const low = buildFlightKey("pic", { ...DEFAULT_SETTINGS, strictness: 0.3 });
+    const high = buildFlightKey("pic", {
+      ...DEFAULT_SETTINGS,
+      strictness: 0.7,
+    });
+    expect(low).not.toBe(high);
+    expect(buildFlightKey("pic", DEFAULT_SETTINGS)).toBe(
+      buildFlightKey("pic", { ...DEFAULT_SETTINGS }),
+    );
   });
 });
 

@@ -91,6 +91,7 @@
 .gg-btn-primary {
   background-color: var(--gg-color-accent-strong);
   border-color: var(--gg-color-accent);
+  color: var(--gg-color-on-accent);
 }
 
 .gg-btn-compact {

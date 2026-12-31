@@ -351,7 +351,14 @@ function App(): ReactElement {
   useEffect(() => {
     if (settings.status !== "active" || settings.snoozeUntilMs <= 0) return;
     const remaining = settings.snoozeUntilMs - Date.now();
-    if (remaining <= 0) return;
+    if (remaining <= 0) {
+      const tick = setTimeout(() => {
+        setNowMs(Date.now());
+      }, 0);
+      return () => {
+        clearTimeout(tick);
+      };
+    }
     const timer = setTimeout(
       () => {
         setNowMs(Date.now());
