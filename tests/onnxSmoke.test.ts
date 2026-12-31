@@ -3,12 +3,18 @@
 import path from "node:path";
 
 import { describe, expect, it } from "bun:test";
-import * as ort from "onnxruntime-web";
+import * as ort from "onnxruntime-web/jspi";
 
 import { evaluateNsfw } from "../lib/classifier.ts";
 import type { NsfwScores } from "../lib/types.ts";
 
-const MODELS_DIR = path.resolve(import.meta.dirname, "..", "public", "models");
+const PUBLIC_DIR = path.resolve(import.meta.dirname, "..", "public");
+const MODELS_DIR = path.join(PUBLIC_DIR, "models");
+
+// Match the production JSPI runtime configuration so smoke tests exercise the shipped backend
+ort.env.wasm.wasmPaths = `${PUBLIC_DIR.replaceAll("\\", "/")}/ort/`;
+ort.env.wasm.numThreads = 1;
+ort.env.wasm.proxy = false;
 
 interface ModelCheck {
   file: string;
@@ -22,6 +28,11 @@ function softmax(logits: Float32Array): number[] {
   const exps = Array.from(logits, (value) => Math.exp(value - max));
   const sum = exps.reduce((acc, value) => acc + value, 0);
   return exps.map((value) => value / sum);
+}
+
+async function loadModelBytes(file: string): Promise<Uint8Array> {
+  const bytes = await Bun.file(path.join(MODELS_DIR, file)).arrayBuffer();
+  return new Uint8Array(bytes);
 }
 
 function toNsfwScores(logits: Float32Array): NsfwScores {
@@ -38,7 +49,7 @@ function toNsfwScores(logits: Float32Array): NsfwScores {
 // Run one ONNX model with a synthetic tensor, assert output dims, and dispose all tensors
 async function verifyModelShape(check: ModelCheck): Promise<void> {
   const session = await ort.InferenceSession.create(
-    path.join(MODELS_DIR, check.file),
+    await loadModelBytes(check.file),
   );
   const total = check.inputShape.reduce((acc, dim) => acc * dim, 1);
   const inputTensor = new ort.Tensor(
@@ -80,7 +91,7 @@ describe("bundled ONNX model inference smoke", () => {
   // Guard against false positives from solid black letterbox padding
   it("classifies black letterbox padding as safe at every strictness", async () => {
     const session = await ort.InferenceSession.create(
-      path.join(MODELS_DIR, "nsfw_mobilenetv4.onnx"),
+      await loadModelBytes("nsfw_mobilenetv4.onnx"),
     );
     const tensor = new ort.Tensor(
       "float32",
