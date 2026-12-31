@@ -39,19 +39,27 @@ function git(args: string[], allowFailure = false): string[] | undefined {
   return lines.map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
-const base =
+const headSha = git(["rev-parse", "HEAD"], true)?.[0];
+const upstream =
   mode === "push"
-    ? (git(["rev-parse", "--abbrev-ref", "@{u}"], true)?.[0] ??
-      git(["merge-base", "HEAD", "main"], true)?.[0] ??
-      "HEAD~1")
+    ? git(["rev-parse", "--abbrev-ref", "@{u}"], true)?.[0]
     : undefined;
-const diffRange = `${base ?? "HEAD~1"}..HEAD`;
-const files =
-  git(
-    mode === "commit"
-      ? ["diff", "--cached", "--name-only", "--diff-filter=ACMRD"]
-      : ["diff", "--name-only", "--diff-filter=ACMRD", diffRange],
-  ) ?? [];
+const mainBase =
+  mode === "push" && !upstream
+    ? git(["merge-base", "HEAD", "main"], true)?.[0]
+    : undefined;
+const usableBase =
+  upstream ?? (mainBase && mainBase !== headSha ? mainBase : undefined);
+const hasParent = Boolean(git(["rev-parse", "--verify", "HEAD~1"], true));
+const diffRange = usableBase ? `${usableBase}..HEAD` : undefined;
+let files: string[] = [];
+if (mode === "commit") {
+  files = git(["diff", "--cached", "--name-only", "--diff-filter=ACMRD"]) ?? [];
+} else if (hasParent && diffRange) {
+  files = git(["diff", "--name-only", "--diff-filter=ACMRD", diffRange]) ?? [];
+} else {
+  files = git(["ls-files"]) ?? [];
+}
 
 if (mode === "commit" && files.length === 0) {
   console.warn("husky-gate: nothing staged, skipping.");
@@ -69,9 +77,39 @@ const SECRET_PATTERNS = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bsk-[A-Za-z0-9_-]{32,}\b/,
 ];
+const SECRET_GREP_PATTERN =
+  '-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"[[:space:]]*:|"client_secret"[[:space:]]*:|AKIA[0-9A-Z]{16}|(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}|sk-[A-Za-z0-9_-]{32,}';
+
+// Initial commit has no parent diff, so scan every tracked blob in HEAD
+function scanInitialCommitSecrets(): void {
+  const initial = Bun.spawnSync(
+    ["git", "grep", "-n", "-I", "-E", "-e", SECRET_GREP_PATTERN, "HEAD"],
+    { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
+  );
+  if (initial.exitCode === null || initial.exitCode > 1) {
+    throw new Error(`git grep failed: ${initial.stderr.toString().trim()}`);
+  }
+  if (initial.exitCode !== 0) return;
+  console.error(
+    `husky-gate: possible secret in initial commit:\n${initial.stdout.toString().trim()}`,
+  );
+  process.exit(1);
+}
+
+function isAddedSecretLine(line: string): boolean {
+  return (
+    line.startsWith("+") &&
+    !line.startsWith("+++") &&
+    SECRET_PATTERNS.some((pattern) => pattern.test(line))
+  );
+}
 
 function scanAddedLines(): void {
-  const range = [mode === "commit" ? "--cached" : diffRange];
+  if (mode === "push" && !diffRange) {
+    scanInitialCommitSecrets();
+    return;
+  }
+  const range = [mode === "commit" ? "--cached" : (diffRange ?? "HEAD")];
   const result = Bun.spawnSync(
     ["git", "diff", "-U0", ...range, "--", ...files],
     {
@@ -89,13 +127,7 @@ function scanAddedLines(): void {
       file = line.slice(6);
       continue;
     }
-    if (
-      !line.startsWith("+") ||
-      line.startsWith("+++") ||
-      SECRET_PATTERNS.every((pattern) => !pattern.test(line))
-    ) {
-      continue;
-    }
+    if (!isAddedSecretLine(line)) continue;
 
     console.error(`husky-gate: possible secret added to ${file}`);
     process.exit(1);
@@ -107,16 +139,7 @@ scanAddedLines();
 if (mode === "push") {
   // Catch secrets committed with --no-verify anywhere in the tracked tree
   const tracked = Bun.spawnSync(
-    [
-      "git",
-      "grep",
-      "-I",
-      "-l",
-      "-E",
-      "-e",
-      '-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"[[:space:]]*:|"client_secret"[[:space:]]*:|AKIA[0-9A-Z]{16}|(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}|sk-[A-Za-z0-9_-]{32,}',
-      "HEAD",
-    ],
+    ["git", "grep", "-I", "-l", "-E", "-e", SECRET_GREP_PATTERN, "HEAD"],
     { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
   );
   if (tracked.exitCode === null || tracked.exitCode > 1) {

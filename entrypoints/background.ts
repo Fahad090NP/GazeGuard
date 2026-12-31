@@ -181,9 +181,9 @@ async function sendToOffscreen<T>(
   payload: unknown,
   settings?: GazeGuardSettings,
 ): Promise<T | undefined> {
-  await ensureOffscreenDocument();
   const attempted = offscreenReady;
   try {
+    await ensureOffscreenDocument();
     const response = await browser.runtime.sendMessage<unknown, T | undefined>({
       target: "offscreen",
       payload,
@@ -221,9 +221,12 @@ function flushStatsNow(): void {
     statsFlushTimer = undefined;
   }
   const stats = cachedStats;
-  if (stats) {
-    trackTask("saveStats", () => saveStats(stats));
-  }
+  if (!stats) return;
+  statsWriteQueue = statsWriteQueue
+    .then(() => saveStats(stats))
+    .catch((error: unknown) => {
+      console.error("GazeGuard stats flush failed", error);
+    });
 }
 
 function scheduleStatsFlush(): void {
