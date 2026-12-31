@@ -252,7 +252,7 @@ function readBodyCandidate(
   const { gender, genderScore } = classifyAnchorGender(
     femaleScore,
     maleScore,
-    confidence,
+    bodyScore,
   );
   return { confidence, box, gender, genderScore, femaleScore, maleScore };
 }
@@ -385,6 +385,24 @@ export function personsToFaceSummaries(
   }));
 }
 
+// Reject malformed ONNX outputs instead of silently decoding wrong tensor offsets
+function validateDetectorOutput(
+  outputTensor: ort.Tensor | undefined,
+): Float32Array {
+  if (!outputTensor) throw new Error("Detector returned no output tensor");
+  const dims = outputTensor.dims;
+  if (
+    dims.length !== 3 ||
+    dims[0] !== 1 ||
+    dims[1] !== 4 + 34 ||
+    dims[2] !== YOLO_ANCHORS ||
+    !(outputTensor.data instanceof Float32Array)
+  ) {
+    throw new Error(`Unexpected detector output shape: ${dims.join("x")}`);
+  }
+  return outputTensor.data;
+}
+
 // Detect body, head, female, and male boxes in a single MIT-licensed CNN forward pass
 export async function detectPersonsYolo(
   bitmap: ImageBitmap | HTMLCanvasElement,
@@ -402,14 +420,14 @@ export async function detectPersonsYolo(
       [inputName]: prepared.tensor,
     });
     outputTensor = Object.values(outputs)[0];
-    const data = outputTensor?.data as Float32Array | undefined;
+    const data = validateDetectorOutput(outputTensor);
     const layout: YoloDecodeLayout = {
       ...prepared,
       minWidth: minBoxRatio,
       minHeight: minBoxRatio * 1.33,
       scoreThreshold,
     };
-    return data ? decodeWholebody34Boxes(data, layout) : [];
+    return decodeWholebody34Boxes(data, layout);
   } finally {
     outputTensor?.dispose();
     prepared.tensor.dispose();

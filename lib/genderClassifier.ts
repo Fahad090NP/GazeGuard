@@ -50,21 +50,31 @@ function stripWindowsWebGpuPowerPreference(): void {
         ) => Promise<unknown>;
       }
     | undefined;
-  if (!gpu || typeof gpu.requestAdapter !== "function") return;
+  if (
+    !gpu ||
+    typeof gpu.requestAdapter !== "function" ||
+    Reflect.get(gpu.requestAdapter, "ggSanitized") === true
+  ) {
+    return;
+  }
   const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
+  const sanitizedRequestAdapter = (
+    options?: Record<string, unknown>,
+  ): Promise<unknown> => {
+    if (!options || !("powerPreference" in options)) {
+      return originalRequestAdapter(options);
+    }
+    const sanitized = { ...options };
+    Reflect.deleteProperty(sanitized, "powerPreference");
+    return originalRequestAdapter(
+      Object.keys(sanitized).length > 0 ? sanitized : undefined,
+    );
+  };
+  Reflect.set(sanitizedRequestAdapter, "ggSanitized", true);
   Object.defineProperty(gpu, "requestAdapter", {
     configurable: true,
     writable: true,
-    value: (options?: Record<string, unknown>) => {
-      if (!options || !("powerPreference" in options)) {
-        return originalRequestAdapter(options);
-      }
-      const sanitized = { ...options };
-      Reflect.deleteProperty(sanitized, "powerPreference");
-      return originalRequestAdapter(
-        Object.keys(sanitized).length > 0 ? sanitized : undefined,
-      );
-    },
+    value: sanitizedRequestAdapter,
   });
 }
 
