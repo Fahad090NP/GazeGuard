@@ -124,6 +124,9 @@ describe("getImageCacheKey", () => {
     expect(getImageCacheKey("HTTPS://cdn.example.com/pic.jpg#slide-2")).toBe(
       "HTTPS://cdn.example.com/pic.jpg",
     );
+    expect(getImageCacheKey("https://cdn.example.com/pic.jpg?b=2&a=1")).toBe(
+      "https://cdn.example.com/pic.jpg?a=1&b=2",
+    );
     const dataUrl = `data:image/jpeg;base64,${"A".repeat(4096)}`;
     const hashed = getImageCacheKey(dataUrl);
     expect(hashed.startsWith("data:")).toBe(true);

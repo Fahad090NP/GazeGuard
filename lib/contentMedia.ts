@@ -92,7 +92,6 @@ export function getImageCacheKey(src: string): string {
       .keys()
       .filter((name) => isEphemeralQueryParam(name))
       .toArray();
-    if (toRemove.length === 0) return clean;
     for (const name of toRemove) url.searchParams.delete(name);
     url.searchParams.sort();
     return url.href;

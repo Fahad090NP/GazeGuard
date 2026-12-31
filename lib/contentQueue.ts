@@ -395,6 +395,13 @@ function applyBatchResults(
   }
 }
 
+function recordBatchRetry(element: MediaElement): void {
+  const attempts = errorRetries.get(element) ?? 0;
+  if (attempts >= 1) return;
+  errorRetries.set(element, attempts + 1);
+  scannedSignatures.delete(element);
+}
+
 async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
   const priority = batch.some((entry) => entry.isInViewport())
     ? "viewport"
@@ -406,12 +413,15 @@ async function processQueuedBatch(batch: QueuedAnalysis[]): Promise<void> {
       priority,
     });
     applyBatchResults(batch, response);
-  } catch (error) {
+  } catch (error: unknown) {
+    // Keep existing blur on transient IPC failures while allowing a single retry
     for (const entry of batch) {
       const key = waiterKey(entry);
       const waiters = coalescedWaiters.get(key) ?? [];
       coalescedWaiters.delete(key);
-      applyPredictionToTargets([entry, ...waiters], undefined, false);
+      for (const target of [entry, ...waiters]) {
+        recordBatchRetry(target.element);
+      }
     }
     console.warn("[GazeGuard] Batch analysis failed:", error);
   }
