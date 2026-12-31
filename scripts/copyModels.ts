@@ -21,8 +21,14 @@ async function pruneStaleOrtFiles(): Promise<void> {
   );
 }
 
+// Fail loudly when dependencies are missing so publish builds never ship a broken runtime
+if (!existsSync(ORT_SOURCE)) {
+  console.error(`copyModels: ORT runtime source missing at ${ORT_SOURCE}`);
+  process.exit(1);
+}
+
 // Mirror ORT WebGPU/WASM JSPI worker runtime assets into public/ort for MV3 CSP
-if (existsSync(ORT_SOURCE)) {
+{
   const missing: string[] = [];
   for (const file of ORT_FILES) {
     if (!(await Bun.file(path.join(ORT_SOURCE, file)).exists())) {

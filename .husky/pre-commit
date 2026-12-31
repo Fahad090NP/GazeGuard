@@ -1,5 +1,6 @@
 # Format and gate staged files after adding Bun to PATH in GUI shells
 
+set -e
 export PATH="$HOME/.bun/bin:$PATH"
 bun ./scripts/format.ts --staged
 bun ./scripts/checkCodeRules.ts --staged

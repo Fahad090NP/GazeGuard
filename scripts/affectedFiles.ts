@@ -5,7 +5,7 @@ import path from "node:path";
 
 import ts from "typescript";
 
-const LINTABLE_RE = /\.(?:ts|tsx|rs)$/i;
+const LINTABLE_RE = /\.(?:ts|tsx|rs|html|jsonc?|ya?ml)$/i;
 
 // Config and manifest edits can affect every source file, so trigger full-repo checks
 const FULL_REPO_TRIGGERS = new Set([

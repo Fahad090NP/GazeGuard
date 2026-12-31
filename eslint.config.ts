@@ -32,7 +32,7 @@ export default defineConfig(
     ignores: ignoredGlobs(),
   },
   {
-    // Stale or bogus eslint-disable comments are lint errors.
+    // Stale or bogus lint suppressions are reported as errors.
     linterOptions: { reportUnusedDisableDirectives: "error" },
   },
   {

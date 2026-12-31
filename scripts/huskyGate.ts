@@ -35,11 +35,8 @@ function git(args: string[], allowFailure = false): string[] | undefined {
       `git ${args.join(" ")} failed: ${result.stderr.toString().trim()}`,
     );
   }
-  return result.stdout
-    .toString()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const lines = String(result.stdout).split(/\r?\n/);
+  return lines.map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
 const base =
@@ -117,7 +114,7 @@ if (mode === "push") {
       "-l",
       "-E",
       "-e",
-      '-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"[[:space:]]*:|"client_secret"[[:space:]]*:|AKIA[0-9A-Z]{16}',
+      '-----BEGIN [A-Z ]*PRIVATE KEY-----|"private_key"[[:space:]]*:|"client_secret"[[:space:]]*:|AKIA[0-9A-Z]{16}|(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{36,}|sk-[A-Za-z0-9_-]{32,}',
       "HEAD",
     ],
     { cwd: ROOT, stdout: "pipe", stderr: "pipe" },
@@ -178,8 +175,23 @@ function changedDocTasks(): TaskSpec[] {
   return tasks;
 }
 
+// Refuse commits where staged paths also have unstaged edits that could mask gate checks
+function assertStagedMatchesWorktree(): void {
+  const stagedPaths: string[] =
+    git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"]) ?? [];
+  if (stagedPaths.length === 0) return;
+  const dirty = git(["diff", "--name-only", "--", ...stagedPaths]) ?? [];
+  if (dirty.length === 0) return;
+  console.error(
+    `husky-gate: staged files have unstaged changes: ${dirty.join(", ")}`,
+  );
+  console.error("Stage the latest edits before committing.");
+  process.exit(1);
+}
+
 // Commit checks changed files plus their reverse dependencies with zero-warning tolerance
 async function commitTasks(): Promise<TaskSpec[]> {
+  assertStagedMatchesWorktree();
   const tasks: TaskSpec[] = [
     { label: "typecheck", args: ["check"] },
     {
@@ -197,7 +209,9 @@ async function commitTasks(): Promise<TaskSpec[]> {
       args: ["x", "eslint", ".", "--max-warnings", "0"],
     });
   } else {
-    const eslintFiles = lintPlan.files.filter((file) => /\.tsx?$/.test(file));
+    const eslintFiles = lintPlan.files.filter((file) =>
+      /\.(?:tsx?|html|jsonc?|ya?ml)$/i.test(file),
+    );
     if (eslintFiles.length > 0) {
       tasks.unshift({
         label: `eslint (${String(eslintFiles.length)} affected)`,
