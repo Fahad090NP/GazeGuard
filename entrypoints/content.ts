@@ -344,13 +344,13 @@ export default defineContentScript({
       { rootMargin: "2500px" },
     );
 
-    // Register load/error listeners; viewportObserver tracks direct media and confirmed backgrounds
+    // Register load/error listeners and viewport priority for all media candidates
     const observeElement = (element: MediaElement): void => {
       if (observedElements.has(element) || isGazeGuardOverlayNode(element)) {
         return;
       }
       observedElements.add(element);
-      if (isDirectMediaElement(element)) viewportObserver.observe(element);
+      viewportObserver.observe(element);
       intersectionObserver.observe(element);
       if (!(element instanceof HTMLImageElement)) {
         return;

@@ -112,6 +112,15 @@ describe("requiresVisibleRescan", () => {
   });
 });
 
+// Remove only GazeGuard-owned classes from an element's class list
+describe("stripGazeGuardClasses", () => {
+  it("removes blur state classes while preserving site styles", () => {
+    expect(stripGazeGuardClasses("hero gg-bg-cover gg-blur-pending card")).toBe(
+      "hero card",
+    );
+  });
+});
+
 // Verify fragment stripping and inline data-URL hashing keep cache keys compact and consistent
 describe("getImageCacheKey", () => {
   it("strips HTTP(S) fragments and hashes inline data:image payloads", () => {
@@ -131,9 +140,6 @@ describe("getImageCacheKey", () => {
     const hashed = getImageCacheKey(dataUrl);
     expect(hashed.startsWith("data:")).toBe(true);
     expect(hashed.length).toBeLessThan(64);
-    expect(stripGazeGuardClasses("hero gg-bg-cover gg-blur-pending card")).toBe(
-      "hero card",
-    );
 
     // Strip ephemeral signed-CDN auth params while keeping size/format params like stp & name
     expect(

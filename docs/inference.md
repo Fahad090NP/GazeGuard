@@ -21,8 +21,8 @@ Both models are bundled under `public/models/` and run locally in the offscreen 
   plus a RAM-only `128`-entry video dHash cache and per-video `16x16` luma signature cache (`24` entries).
 - **WebP Video Capture & FP32 NSFW Cap**: Video frames encode via `OffscreenCanvas` as WebP `0.72` (JPEG fallback), checking the `16x16` luma signature before drawing full frames,
   with `nsfw_mobilenetv4.onnx` batch buckets capped at `[1, 2, 4]` on non-`f16` GPUs and full multi-crop coverage on every video frame.
-- **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read that runs before ONNX model warmup,
-  avoiding duplicate inference on page reloads and hydration passes.
+- **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read without awaiting ONNX warmup,
+  avoiding duplicate inference on page reloads and hydration passes while background warmup proceeds concurrently.
 - **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
   with latest-frame-wins coalescing per active `videoId` and anti-starvation yield every 3rd consecutive video slot.
 - **Direct Offscreen Routing**: Content scripts message `offscreen.html` directly (waking via `background.ts` only when closed),

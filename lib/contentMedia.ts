@@ -582,7 +582,7 @@ const MEDIA_ONLY_MUTATION_OPTIONS: MutationObserverInit = {
   childList: true,
   subtree: true,
   attributes: true,
-  attributeOldValue: false,
+  attributeOldValue: true,
   attributeFilter: MEDIA_ONLY_MUTATION_FILTER,
 };
 

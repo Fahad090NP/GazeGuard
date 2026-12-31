@@ -215,6 +215,21 @@ function assertStagedMatchesWorktree(): void {
 // Commit checks changed files plus their reverse dependencies with zero-warning tolerance
 async function commitTasks(): Promise<TaskSpec[]> {
   assertStagedMatchesWorktree();
+
+  // Ignore-source changes can alter every tool's scope, so run the full lint suite
+  if (
+    present.some(
+      (file) => file === "scripts/ignore.ts" || file === ".gitignore",
+    )
+  ) {
+    return [
+      { label: "lint (full repo)", args: ["run", "lint"] },
+      { label: "typecheck", args: ["check"] },
+      { label: "rust", args: ["./scripts/rustCheck.ts"] },
+      { label: "tests", args: ["test"] },
+    ];
+  }
+
   const tasks: TaskSpec[] = [
     { label: "typecheck", args: ["check"] },
     {

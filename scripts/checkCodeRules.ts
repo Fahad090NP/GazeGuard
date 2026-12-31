@@ -182,7 +182,12 @@ function ruleIssues(file: string, text: string): string[] {
 
   for (const [index, line] of lines.entries()) {
     const lineNumber = index + 1;
-    if (hasComment(line)) comments.add(lineNumber);
+
+    // Mask string literals so "//" inside a URL never counts as a code comment
+    const densityLine = file.endsWith(".rs")
+      ? line
+      : (maskedLines.at(index) ?? "");
+    if (hasComment(densityLine)) comments.add(lineNumber);
     const previous = lines.at(lineNumber - 2)?.trim() ?? "";
     const codeLine = maskedLines.at(index) ?? "";
     issues.push(
