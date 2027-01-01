@@ -396,17 +396,20 @@ export function createVideoCanvases():
   return ctx && sigCtx ? { canvas, ctx, sigCtx } : undefined;
 }
 
-// Scale drift tolerance with observed RTT so slow CPU/WASM frames never get silently dropped forever
+export const VIDEO_STALE_JITTER_MS = 250;
+
+// Compare media drift against total wall age since capture so encode and inference latency never stale-drop frames
 export function isVideoFrameStale(
   mediaDrift: number,
   playbackRate: number,
-  rttMs: number,
+  elapsedMs: number,
   timeoutMs: number,
 ): boolean {
-  if (rttMs > timeoutMs + 500) return true;
-  const maxDrift =
-    Math.max(0.35, Math.min(rttMs, 4000) / 1000) * Math.max(1, playbackRate);
-  return mediaDrift > maxDrift;
+  if (elapsedMs > timeoutMs + 500) return true;
+  const allowedDrift =
+    Math.max(0.35, (Math.max(0, elapsedMs) + VIDEO_STALE_JITTER_MS) / 1000) *
+    Math.max(1, playbackRate);
+  return mediaDrift > allowedDrift;
 }
 
 export function isPausedWithPosterCovered(

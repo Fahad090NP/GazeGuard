@@ -10,7 +10,10 @@ import {
   resetElementBlurState,
 } from "./blurController.ts";
 import { evaluatePrediction } from "./classifier.ts";
-import { INFERENCE_TIMEOUT_MS, VIDEO_POSITIVE_THRESHOLD } from "./constants.ts";
+import {
+  VIDEO_INFERENCE_TIMEOUT_MS,
+  VIDEO_POSITIVE_THRESHOLD,
+} from "./constants.ts";
 import {
   computeFrameDiffStats,
   FRAME_SIGNATURE_LENGTH,
@@ -271,6 +274,7 @@ function isVideoFrameStillValid(
 ): boolean {
   return (
     state.epoch === epoch &&
+    !state.video.seeking &&
     state.video.isConnected &&
     state.options.isSiteActive() &&
     state.options.getSettings().blurVideos &&
@@ -361,11 +365,21 @@ async function analyzeCapturedFrame(input: {
   dataUrl: string;
   now: number;
   frameTime: number;
+  captureStartedAt: number;
   epoch: number;
   timeKey: string | undefined;
 }): Promise<void> {
-  const { state, analyze, frameSrc, dataUrl, now, frameTime, epoch, timeKey } =
-    input;
+  const {
+    state,
+    analyze,
+    frameSrc,
+    dataUrl,
+    now,
+    frameTime,
+    captureStartedAt,
+    epoch,
+    timeKey,
+  } = input;
   const sentAt = performance.now();
   const response = await analyze({
     type: "analyzeMedia",
@@ -376,7 +390,8 @@ async function analyzeCapturedFrame(input: {
     priority: "video",
     videoId: state.videoId,
   });
-  const rttMs = Math.max(10, performance.now() - sentAt); // Only successful uncached replies update EWMA latency
+  const completedAt = performance.now();
+  const rttMs = Math.max(10, completedAt - sentAt); // Only successful uncached replies update EWMA latency
   state.ewmaLatencyMs = updateVideoEwmaLatency(state.ewmaLatencyMs, {
     ok: response.ok,
     cached: response.cached,
@@ -387,8 +402,8 @@ async function analyzeCapturedFrame(input: {
   const stale = isVideoFrameStale(
     Math.abs(state.video.currentTime - frameTime),
     state.video.playbackRate,
-    rttMs,
-    INFERENCE_TIMEOUT_MS,
+    completedAt - captureStartedAt,
+    VIDEO_INFERENCE_TIMEOUT_MS,
   );
   if (!isVideoFrameStillValid(state, frameSrc, epoch)) return;
   if (!response.ok) {
@@ -397,13 +412,9 @@ async function analyzeCapturedFrame(input: {
     return;
   }
 
-  // Fail closed on a positive stale result while never clearing blur on stale negatives
-
+  // Ignore stale results after timeline jumps; seek and epoch guards handle lost frames
   if (stale) {
     state.lastAnalyzedMs = now;
-    if (response.decision.shouldBlur) {
-      applyDecision(state.video, response.decision);
-    }
     return;
   }
 
@@ -458,7 +469,10 @@ async function sampleVideoFrame(
   state.inFlightEpoch = epoch;
   state.lastSampleMs = now;
   state.cachedArea = state.video.clientWidth * state.video.clientHeight;
+
+  // Start age accounting before capture encoding so slow pipelines never falsely stale-drop frames
   const frameTime = state.video.currentTime;
+  const captureStartedAt = performance.now();
   try {
     const captured = await captureVideoSamplePayload(
       state,
@@ -476,6 +490,7 @@ async function sampleVideoFrame(
       dataUrl: resolved.dataUrl,
       now,
       frameTime,
+      captureStartedAt,
       epoch,
       timeKey,
     });
@@ -606,6 +621,9 @@ function attachVideoListeners(state: VideoState): void {
   });
   video.addEventListener("canplay", wakeIfPaused);
   video.addEventListener("resize", wakeIfPaused);
+  video.addEventListener("seeking", () => {
+    state.epoch += 1;
+  });
   video.addEventListener("seeked", () => {
     clearRegionOverlays(video); // Drop stale boxes immediately on seek
     resetVideoTemporalFields(state, false);

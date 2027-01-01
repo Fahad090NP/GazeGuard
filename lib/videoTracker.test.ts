@@ -103,6 +103,7 @@ describe("updateVideoTracks", () => {
     expect((t3[0]?.box.x ?? 0) > (t2[0]?.box.x ?? 0)).toBe(true);
 
     expect(isVideoFrameStale(1.2, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(false);
+    expect(isVideoFrameStale(1.5, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(true);
     expect(isVideoFrameStale(2.5, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(true);
     expect(
       isVideoFrameStale(
