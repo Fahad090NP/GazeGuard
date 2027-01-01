@@ -42,6 +42,7 @@ import {
   STAGE_HEAD_MALE,
   STAGE_HEAD_STRICT,
   STAGE_NSFW,
+  STAGE_NSFW_SKIPPED,
   STAGE_REGION_BOXES,
   STAGE_YOLO,
   storePrediction,
@@ -194,6 +195,18 @@ export function shouldRunNsfwForFrame(
   return !skipCoveredFrame && shouldRunRegionVideoNsfw(media.videoId);
 }
 
+function resolveStagesAfterNsfw(
+  stagesRun: number,
+  runNsfw: boolean,
+  settings: GazeGuardSettings,
+  isVideo: boolean,
+): number {
+  if (runNsfw) return stagesRun | STAGE_NSFW;
+  return isVideo && settings.blurNsfw
+    ? stagesRun | STAGE_NSFW_SKIPPED
+    : stagesRun;
+}
+
 // Detect people and gender at constant 0.18 floor so cached raw boxes never poison higher strictness
 export async function runSinglePersonInference(
   bitmap: ImageBitmap,
@@ -220,7 +233,7 @@ export async function runSinglePersonInference(
     videoId,
   });
   const nsfw = runNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
-  if (runNsfw) stagesRun |= STAGE_NSFW;
+  stagesRun = resolveStagesAfterNsfw(stagesRun, runNsfw, settings, isVideo);
   return { raw: { nsfw, faces: summaries }, stagesRun };
 }
 

@@ -26,6 +26,7 @@ export const STAGE_HEAD_MALE = 8;
 export const STAGE_NSFW = 16;
 export const STAGE_YOLO = 32;
 export const STAGE_REGION_BOXES = 64;
+export const STAGE_NSFW_SKIPPED = 128;
 
 export interface CachedPrediction {
   raw: RawPrediction;
@@ -84,15 +85,34 @@ export function buildFlightKey(
   return `${key}:${String(computeRequiredStages(settings))}:${String(strictnessBucket)}`;
 }
 
+function hasSkippedRegionNsfwStages(
+  entry: CachedPrediction,
+  settings: GazeGuardSettings,
+  needed: number,
+): boolean {
+  if (
+    settings.blurMode !== "region" ||
+    (needed & STAGE_NSFW) === 0 ||
+    (entry.stagesRun & STAGE_NSFW_SKIPPED) === 0
+  ) {
+    return false;
+  }
+  const faceStages = needed & ~STAGE_NSFW;
+  return (entry.stagesRun & faceStages) === faceStages;
+}
+
 // Reuse a cached prediction when required stages ran or full blur already fired
 export function isCachedPredictionSufficient(
   entry: CachedPrediction,
   settings: GazeGuardSettings,
 ): boolean {
   const needed = computeRequiredStages(settings);
-  if ((entry.stagesRun & needed) === needed) return true;
-  if (settings.blurMode !== "full") return false;
-  return evaluatePrediction(entry.raw, settings).shouldBlur;
+  return (
+    (entry.stagesRun & needed) === needed ||
+    hasSkippedRegionNsfwStages(entry, settings, needed) ||
+    (settings.blurMode === "full" &&
+      evaluatePrediction(entry.raw, settings).shouldBlur)
+  );
 }
 
 const FACE_STAGE_MASK =

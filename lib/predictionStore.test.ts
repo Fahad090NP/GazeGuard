@@ -23,6 +23,7 @@ import {
   STAGE_HEAD_MALE,
   STAGE_HEAD_STRICT,
   STAGE_NSFW,
+  STAGE_NSFW_SKIPPED,
   STAGE_REGION_BOXES,
   STAGE_YOLO,
   storePrediction,
@@ -108,6 +109,25 @@ describe("stage-bitmask cache sufficiency", () => {
       isCachedPredictionSufficient(cleanDrawing, {
         ...DEFAULT_SETTINGS,
         blurMode: "region",
+      }),
+    ).toBe(false);
+
+    // Region videos that skipped NSFW because persons were covered stay reusable
+    const regionBoth = {
+      ...DEFAULT_SETTINGS,
+      blurMode: "region" as const,
+      blurMaleFaces: true,
+    };
+    const skippedNsfw = {
+      raw: FEMALE_FACE_RAW,
+      stagesRun:
+        (computeRequiredStages(regionBoth) & ~STAGE_NSFW) | STAGE_NSFW_SKIPPED,
+    };
+    expect(isCachedPredictionSufficient(skippedNsfw, regionBoth)).toBe(true);
+    expect(
+      isCachedPredictionSufficient(skippedNsfw, {
+        ...regionBoth,
+        blurMaleFaces: false,
       }),
     ).toBe(false);
   });
