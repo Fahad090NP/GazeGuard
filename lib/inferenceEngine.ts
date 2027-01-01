@@ -144,11 +144,7 @@ export async function withInferenceTimeout<T>(
   }
 }
 
-function shouldRunRegionVideoNsfw(
-  videoId: string,
-  hasPersonMatch: boolean,
-): boolean {
-  if (!hasPersonMatch) return true;
+function shouldRunRegionVideoNsfw(videoId: string): boolean {
   if (
     !videoNsfwCounters.has(videoId) &&
     videoNsfwCounters.size >= MAX_VIDEO_NSFW_COUNTERS
@@ -162,15 +158,22 @@ function shouldRunRegionVideoNsfw(
   return count === 1 || count % VIDEO_NSFW_REGION_INTERVAL === 0;
 }
 
-function shouldRunNsfwForFrame(
+// Skip NSFW work when region video has no boxes or every detected person is already covered
+export function shouldRunNsfwForFrame(
   settings: GazeGuardSettings,
-  isVideo: boolean,
-  matchedPerson: boolean,
-  videoId: string,
+  media: {
+    isVideo: boolean;
+    hasDetections: boolean;
+    matchedPerson: boolean;
+    videoId: string;
+  },
 ): boolean {
   if (!settings.blurNsfw) return false;
-  if (!isVideo || settings.blurMode !== "region") return true;
-  return shouldRunRegionVideoNsfw(videoId, matchedPerson);
+  if (!media.isVideo || settings.blurMode !== "region") return true;
+  if (!media.hasDetections) return false;
+  const allPersonsTargeted = settings.blurFemaleFaces && settings.blurMaleFaces;
+  const skipCoveredFrame = allPersonsTargeted && media.matchedPerson;
+  return !skipCoveredFrame && shouldRunRegionVideoNsfw(media.videoId);
 }
 
 // Detect people and gender at constant 0.18 floor so cached raw boxes never poison higher strictness
@@ -191,12 +194,12 @@ export async function runSinglePersonInference(
     return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
   }
 
-  const runNsfw = shouldRunNsfwForFrame(
-    settings,
+  const runNsfw = shouldRunNsfwForFrame(settings, {
     isVideo,
+    hasDetections: persons.length > 0,
     matchedPerson,
     videoId,
-  );
+  });
   const nsfw = runNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
   if (runNsfw) stagesRun |= STAGE_NSFW;
   return { raw: { nsfw, faces: summaries }, stagesRun };

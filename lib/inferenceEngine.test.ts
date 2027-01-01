@@ -2,10 +2,12 @@
 
 import { describe, expect, it } from "bun:test";
 
+import { DEFAULT_SETTINGS } from "./constants.ts";
 import {
   makeErrorResponse,
   resolveYoloThreshold,
   serializeInference,
+  shouldRunNsfwForFrame,
   WHOLEBODY_STAGE_MASK,
 } from "./inferenceEngine.ts";
 import {
@@ -57,6 +59,45 @@ describe("WHOLEBODY_STAGE_MASK and resolveYoloThreshold", () => {
   });
 });
 
+// Verify region video skips pointless NSFW passes while keeping periodic checks when needed
+describe("shouldRunNsfwForFrame", () => {
+  it("skips empty detections and fully covered two-gender frames", () => {
+    const regionBoth = {
+      ...DEFAULT_SETTINGS,
+      blurMode: "region" as const,
+      blurFemaleFaces: true,
+      blurMaleFaces: true,
+    };
+    expect(
+      shouldRunNsfwForFrame(regionBoth, {
+        isVideo: true,
+        hasDetections: false,
+        matchedPerson: false,
+        videoId: "nsfw-empty",
+      }),
+    ).toBe(false);
+    expect(
+      shouldRunNsfwForFrame(regionBoth, {
+        isVideo: true,
+        hasDetections: true,
+        matchedPerson: true,
+        videoId: "nsfw-both",
+      }),
+    ).toBe(false);
+    expect(
+      shouldRunNsfwForFrame(
+        { ...DEFAULT_SETTINGS, blurMode: "region", blurMaleFaces: false },
+        {
+          isVideo: true,
+          hasDetections: true,
+          matchedPerson: true,
+          videoId: "nsfw-female",
+        },
+      ),
+    ).toBe(true);
+  });
+});
+
 // Ensure one failing inference task never stalls or poisons subsequent serialized tasks
 describe("serializeInference", () => {
   it("isolates task rejections across sequential callers", async () => {
@@ -67,6 +108,7 @@ describe("serializeInference", () => {
     );
     const succeeded = serializeInference(() => Promise.resolve("ok"));
 
+    // Both tasks must settle independently even after the first rejects
     expect(await failed).toBe("boom");
     expect(await succeeded).toBe("ok");
   });
