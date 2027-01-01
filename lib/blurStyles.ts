@@ -355,6 +355,8 @@ export function computeRenderedContentBox(
   };
 }
 
+const REGION_MERGE_OVERLAP_RATIO = 0.6;
+
 // Check whether two normalized boxes overlap enough to coalesce into one overlay
 function boxesOverlap(a: NormalizedBox, b: NormalizedBox): boolean {
   const ix = Math.max(
@@ -368,9 +370,9 @@ function boxesOverlap(a: NormalizedBox, b: NormalizedBox): boolean {
   const inter = ix * iy;
   if (inter <= 0) return false;
 
-  // Merge even slight overlaps (>8%) so dark tint and radial edges never double-stack seams
+  // Reserve unions for near-duplicate boxes so neighboring people stay tightly masked
   const minArea = Math.min(a.width * a.height, b.width * b.height);
-  return minArea > 0 && inter / minArea >= 0.08;
+  return minArea > 0 && inter / minArea >= REGION_MERGE_OVERLAP_RATIO;
 }
 
 function runMergePass(boxes: readonly NormalizedBox[]): {
