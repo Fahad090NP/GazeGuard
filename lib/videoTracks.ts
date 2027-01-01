@@ -1,5 +1,6 @@
 // Velocity-predicted IoU video tracker, DRM/black-frame checks, and Shadow-aware scroll gating.
 
+import { evaluatePrediction } from "./classifier.ts";
 import {
   extractBackgroundUrl,
   getShadowRoot,
@@ -642,6 +643,14 @@ export interface VideoCaptureContext {
   sigCache: readonly VideoSigCacheEntry[];
 }
 
+// Approximate signature reuse may skip inference only for clean predictions, never stale boxes
+export function isReusableVideoCachedHit(
+  hit: CachedPrediction,
+  settings: GazeGuardSettings,
+): boolean {
+  return !evaluatePrediction(hit.raw, settings, "video").shouldBlur;
+}
+
 function checkSigCacheOrSkip(
   state: VideoCaptureContext,
   settings: GazeGuardSettings,
@@ -657,7 +666,11 @@ function checkSigCacheOrSkip(
   }
   state.blackPausedRetries = 0;
   const hit = lookupVideoSigCache(state.sigCache, state.currSig);
-  if (hit && isCachedPredictionSufficient(hit, settings)) {
+  if (
+    hit &&
+    isReusableVideoCachedHit(hit, settings) &&
+    isCachedPredictionSufficient(hit, settings)
+  ) {
     return { skipped: true, cachedHit: hit };
   }
   return canSkip() ? { skipped: true } : undefined;

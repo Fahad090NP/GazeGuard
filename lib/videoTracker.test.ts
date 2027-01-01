@@ -2,13 +2,14 @@
 
 import { describe, expect, it } from "bun:test";
 
-import { INFERENCE_TIMEOUT_MS } from "./constants.ts";
+import { DEFAULT_SETTINGS, INFERENCE_TIMEOUT_MS } from "./constants.ts";
 import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
 import { advanceCoastTracks, buildCoastedDecision } from "./videoDecisions.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 import {
   classifyFrameDiff,
   isPausedWithPosterCovered,
+  isReusableVideoCachedHit,
   isVideoFrameStale,
   lookupVideoSigCache,
   projectTrackBox,
@@ -137,6 +138,43 @@ describe("updateVideoTracks", () => {
     expect(coastOne).toHaveLength(1);
     expect(coastTwo).toHaveLength(1);
     expect(coastTwo[0]?.box.x ?? 0).toBeGreaterThan(coastOne[0]?.box.x ?? 0);
+  });
+});
+
+// Verify approximate signature hits never reuse stale positive region boxes
+describe("isReusableVideoCachedHit", () => {
+  it("reuses clean cached predictions but forces fresh inference for positives", () => {
+    const clean = {
+      raw: {
+        nsfw: {
+          porn: 0,
+          hentai: 0,
+          sexy: 0,
+          neutral: 1,
+          drawing: 0,
+        },
+        faces: [],
+      },
+      stagesRun: 127,
+    };
+    const positive = {
+      raw: {
+        nsfw: clean.raw.nsfw,
+        faces: [
+          {
+            confidence: 0.9,
+            gender: "female" as const,
+            genderScore: 0.9,
+            age: 25,
+            boxAreaRatio: 0.1,
+            box: { x: 0.2, y: 0.2, width: 0.2, height: 0.3 },
+          },
+        ],
+      },
+      stagesRun: 127,
+    };
+    expect(isReusableVideoCachedHit(clean, DEFAULT_SETTINGS)).toBe(true);
+    expect(isReusableVideoCachedHit(positive, DEFAULT_SETTINGS)).toBe(false);
   });
 });
 
