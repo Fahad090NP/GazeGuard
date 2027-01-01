@@ -160,9 +160,12 @@ export async function sendAnalyzeRequest(
 ): Promise<AnalyzeMediaResponse> {
   const response = await sendDirectToOffscreen<AnalyzeMediaResponse>(request);
   if (response) return response;
+  console.warn(
+    "contentQueue: offscreen analysis unavailable, failing closed protectively",
+  );
   return {
     ok: false,
-    decision: { shouldBlur: false, reason: "error", confidence: 0 },
+    decision: { shouldBlur: true, reason: "error", confidence: 0 },
     cached: false,
     latencyMs: 0,
     error: "No response from offscreen inference document",
