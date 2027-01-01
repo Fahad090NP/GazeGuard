@@ -4,7 +4,7 @@ import { describe, expect, it } from "bun:test";
 
 import { INFERENCE_TIMEOUT_MS } from "./constants.ts";
 import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
-import { buildCoastedDecision } from "./videoDecisions.ts";
+import { advanceCoastTracks, buildCoastedDecision } from "./videoDecisions.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 import {
   classifyFrameDiff,
@@ -119,6 +119,24 @@ describe("updateVideoTracks", () => {
         INFERENCE_TIMEOUT_MS,
       ),
     ).toBe(true);
+  });
+
+  // Coasting keeps moving predicted boxes alive through multiple clean misses
+  it("advances coasting tracks across clean misses with decaying motion", () => {
+    const t1 = updateVideoTracks(
+      [],
+      [{ x: 0.1, y: 0.2, width: 0.2, height: 0.3 }],
+    );
+    const t2 = updateVideoTracks(t1, [
+      { x: 0.18, y: 0.2, width: 0.2, height: 0.3 },
+    ]);
+    const corrected = t2[0];
+    if (!corrected) throw new Error("Expected tracked box");
+    const coastOne = advanceCoastTracks([corrected], 200);
+    const coastTwo = advanceCoastTracks(coastOne, 200);
+    expect(coastOne).toHaveLength(1);
+    expect(coastTwo).toHaveLength(1);
+    expect(coastTwo[0]?.box.x ?? 0).toBeGreaterThan(coastOne[0]?.box.x ?? 0);
   });
 });
 
@@ -235,6 +253,8 @@ describe("computeFrameDiff", () => {
     );
     const shortCoast = updateVideoTracks(t2, [], 100)[0]?.box.x ?? 0;
     const longCoast = updateVideoTracks(t2, [], 400)[0]?.box.x ?? 0;
+
+    // Longer coast intervals must predict farther along the motion vector
     expect(longCoast).toBeGreaterThan(shortCoast);
   });
 });

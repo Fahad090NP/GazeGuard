@@ -4,6 +4,7 @@ import { applyDecision } from "./blurController.ts";
 import { VIDEO_POSITIVE_THRESHOLD } from "./constants.ts";
 import type { AnalyzeMediaResponse } from "./types.ts";
 import {
+  advanceCoastTracks,
   buildCoastedDecision,
   resolveNegativeThreshold,
   shouldDropTracksForFullNsfw,
@@ -88,13 +89,11 @@ function applyNegativeDecision(
       );
   if (withinHysteresis) {
     if (state.tracks.length > 0) {
-      const previousBoxes = state.tracks.map((track) => track.box);
-      state.tracks = updateVideoTracks(state.tracks, [], dtMs);
-      const coastBoxes =
-        state.tracks.length > 0
-          ? state.tracks.map((track) => track.box)
-          : previousBoxes;
-      const coasted = buildCoastedDecision(response.decision, coastBoxes);
+      state.tracks = advanceCoastTracks(state.tracks, dtMs);
+      const coasted = buildCoastedDecision(
+        response.decision,
+        state.tracks.map((track) => track.box),
+      );
       applyDecision(state.video, coasted, response.raw, response.stagesRun);
     }
     return;
