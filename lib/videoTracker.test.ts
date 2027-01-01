@@ -7,6 +7,7 @@ import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
 import { buildCoastedDecision } from "./videoDecisions.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 import {
+  classifyFrameDiff,
   isPausedWithPosterCovered,
   isVideoFrameStale,
   lookupVideoSigCache,
@@ -131,6 +132,21 @@ describe("storeVideoPredictionCaches", () => {
     expect(
       state.timeCache.has(`src@t${String(MAX_VIDEO_TIME_CACHE + 4)}`),
     ).toBe(true);
+  });
+});
+
+// Verify localized block motion is sampled while full-frame cuts reset tracks
+describe("classifyFrameDiff", () => {
+  it("requires both global and block change before declaring a scene cut", () => {
+    expect(
+      classifyFrameDiff({ meanDiff: 12, maxBlockDiff: 65 }, 300, true, false),
+    ).toBe("sample");
+    expect(
+      classifyFrameDiff({ meanDiff: 30, maxBlockDiff: 60 }, 300, true, false),
+    ).toBe("cut");
+    expect(
+      classifyFrameDiff({ meanDiff: 0.5, maxBlockDiff: 2 }, 100, false, false),
+    ).toBe("skip");
   });
 });
 

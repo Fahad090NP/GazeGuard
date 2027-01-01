@@ -582,7 +582,7 @@ export function classifyFrameDiff(
   clearingBlur: boolean,
 ): "cut" | "skip" | "sample" {
   if (
-    stats.meanDiff >= SCENE_CUT_MEAN ||
+    stats.meanDiff >= SCENE_CUT_MEAN &&
     stats.maxBlockDiff >= SCENE_CUT_BLOCK
   ) {
     return "cut";

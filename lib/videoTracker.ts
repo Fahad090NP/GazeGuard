@@ -285,7 +285,6 @@ function canSkipUnchangedFrame(state: VideoState, now: number): boolean {
     clearingBlur,
   );
   if (kind === "cut") {
-    if (state.tracks.length > 0) clearRegionOverlays(state.video);
     state.tracks = [];
     state.negativeStreak = 0;
     return false;
