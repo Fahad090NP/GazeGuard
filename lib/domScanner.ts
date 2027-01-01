@@ -30,7 +30,6 @@ const NON_MEDIA_TAGS = new Set([
   "TEXTAREA",
   "SELECT",
   "OPTION",
-  "BUTTON",
   "LABEL",
   "P",
   "H1",
@@ -81,7 +80,7 @@ const IMAGE_SET_TOKEN = "image-set(";
 const SVG_DATA_SCHEME = "data:image/svg+xml";
 const ABOUT_SCHEME = "about:";
 const JAVASCRIPT_SCHEME = "javascript:";
-const MAX_BG_CHILDREN = 20;
+const MAX_BG_CHILDREN = 40;
 
 interface ExtensionDomApi {
   openOrClosedShadowRoot?: (element: Element) => ShadowRoot | undefined;

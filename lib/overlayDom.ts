@@ -12,6 +12,7 @@ import {
   type CachedObjectBoxStyle,
   type PixelRect,
 } from "./blurStyles.ts";
+import { OVERLAY_TOKENS } from "./config.ts";
 import {
   getShadowRoot,
   isSvgImageElement,
@@ -152,7 +153,7 @@ export function positionSingleOverlay(
   const top = Math.max(rawTop, item.clipRect.top);
   const width = Math.min(rawLeft + widthTarget, clipRight) - left;
   const height = Math.min(rawTop + heightTarget, clipBottom) - top;
-  if (width < 6 || height < 6) {
+  if (width < 3 || height < 3) {
     if (overlay.style.display !== "none") overlay.style.display = "none";
     return;
   }
@@ -235,7 +236,13 @@ export function ensureRootNode(
     current?.isConnected === true ? current : document.createElement("div");
   root.className = usesFixed ? OVERLAY_FIXED_CLASS : OVERLAY_DOC_CLASS;
   root.setAttribute(OVERLAY_ROOT_ATTR, "1");
-  root.style.setProperty("z-index", String(stackingZ), "important");
+
+  // Stay above site chrome (YouTube hover players, sticky headers, modal rails) on every platform
+  const effectiveZ = Math.max(
+    stackingZ + 1,
+    Number.parseInt(OVERLAY_TOKENS.overlayZIndex, 10),
+  );
+  root.style.setProperty("z-index", String(effectiveZ), "important");
   if (!usesFixed && stackingZ === 0) root.id = OVERLAY_ROOT_ID;
   else if (root.id === OVERLAY_ROOT_ID) root.removeAttribute("id");
   if (root.parentElement !== host) host.append(root);
@@ -302,9 +309,13 @@ function stepAncestorMeta(
   nextParent: HTMLElement | undefined;
 } {
   const style = getComputedStyle(parent);
+
+  // Body/html scroll roots often report zero height on SPAs; viewport already clips them
   if (
-    CLIP_OVERFLOW_MODES.has(style.overflowX) ||
-    CLIP_OVERFLOW_MODES.has(style.overflowY)
+    parent !== document.body &&
+    parent !== document.documentElement &&
+    (CLIP_OVERFLOW_MODES.has(style.overflowX) ||
+      CLIP_OVERFLOW_MODES.has(style.overflowY))
   ) {
     clipAncestors.push(parent);
   }
@@ -335,26 +346,23 @@ export function inspectAncestorMeta(element: Element): AncestorMeta {
   return { clipAncestors, usesFixed, stackingZ, parent: directParent, host };
 }
 
-// Clip doc-flow overlays to overflow ancestors only (viewport clips naturally on the GPU)
-export function computeVisibleClipRect(
-  clipAncestors: readonly HTMLElement[],
-  rect: DOMRect,
-  usesFixed: boolean,
+// Intersect overlay bounds with real clipping containers, ignoring collapsed wrappers
+export function intersectClipAncestors(
+  rect: PixelRect,
+  bounds: readonly PixelRect[],
 ): PixelRect {
-  let left = usesFixed ? Math.max(0, rect.left) : rect.left;
-  let top = usesFixed ? Math.max(0, rect.top) : rect.top;
-  let right = usesFixed ? Math.min(window.innerWidth, rect.right) : rect.right;
-  let bottom = usesFixed
-    ? Math.min(window.innerHeight, rect.bottom)
-    : rect.bottom;
-  const fsEl = document.fullscreenElement;
-  for (const parent of clipAncestors) {
-    if (fsEl && !fsEl.contains(parent)) break;
-    const pRect = parent.getBoundingClientRect();
-    left = Math.max(left, pRect.left);
-    top = Math.max(top, pRect.top);
-    right = Math.min(right, pRect.right);
-    bottom = Math.min(bottom, pRect.bottom);
+  let left = rect.left;
+  let top = rect.top;
+  let right = rect.left + rect.width;
+  let bottom = rect.top + rect.height;
+
+  // Ignore collapsed wrappers that would erase overlays
+  for (const p of bounds) {
+    if (p.width < 8 || p.height < 8) continue;
+    left = Math.max(left, p.left);
+    top = Math.max(top, p.top);
+    right = Math.min(right, p.left + p.width);
+    bottom = Math.min(bottom, p.top + p.height);
   }
   return {
     left,
@@ -362,6 +370,37 @@ export function computeVisibleClipRect(
     width: Math.max(0, right - left),
     height: Math.max(0, bottom - top),
   };
+}
+
+// Clip doc-flow overlays to overflow ancestors only (viewport clips naturally on the GPU)
+export function computeVisibleClipRect(
+  clipAncestors: readonly HTMLElement[],
+  rect: DOMRect,
+  usesFixed: boolean,
+): PixelRect {
+  const initial: PixelRect = {
+    left: usesFixed ? Math.max(0, rect.left) : rect.left,
+    top: usesFixed ? Math.max(0, rect.top) : rect.top,
+    width:
+      (usesFixed ? Math.min(window.innerWidth, rect.right) : rect.right) -
+      (usesFixed ? Math.max(0, rect.left) : rect.left),
+    height:
+      (usesFixed ? Math.min(window.innerHeight, rect.bottom) : rect.bottom) -
+      (usesFixed ? Math.max(0, rect.top) : rect.top),
+  };
+  const fsEl = document.fullscreenElement;
+  const bounds: PixelRect[] = [];
+  for (const parent of clipAncestors) {
+    if (fsEl && !fsEl.contains(parent)) break;
+    const p = parent.getBoundingClientRect();
+    bounds.push({
+      left: p.left,
+      top: p.top,
+      width: p.width,
+      height: p.height,
+    });
+  }
+  return intersectClipAncestors(initial, bounds);
 }
 
 // Reuse overlay nodes across decisions so updated boxes never flash or remount

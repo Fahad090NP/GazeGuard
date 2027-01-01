@@ -4,6 +4,7 @@ import {
   clearBlur,
   countActiveBlurredElements,
   injectPreloadBlurCss,
+  invalidateOverlayGeometry,
   markElementChecked,
   markPendingBlur,
   reevaluateTrackedElements,
@@ -344,6 +345,7 @@ export default defineContentScript({
 
       // Re-evaluate late-decoding media and stop pending blur once an element fails to load
       element.addEventListener("load", () => {
+        invalidateOverlayGeometry();
         if (
           visibleElements.has(element) &&
           isSiteActive() &&
@@ -432,7 +434,9 @@ export default defineContentScript({
       });
     };
 
+    // Visibility, transform, and object-fit changes affect overlay geometry on all sites
     const handleStyleMutation = (target: HTMLElement): void => {
+      invalidateOverlayGeometry();
       if (
         !target.style.backgroundImage &&
         !hasScannedSignature(target) &&
@@ -443,11 +447,12 @@ export default defineContentScript({
       scheduleClassCheck(target);
     };
 
-    // Ignore class mutations caused solely by GazeGuard or YouTube player chrome
+    // Class mutations re-sync Smart Region overlays and ignore site player chrome
     const handleClassMutation = (
       target: HTMLElement,
       oldValue: MutationRecord["oldValue"],
     ): void => {
+      invalidateOverlayGeometry();
       if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
       const curClass =
         typeof target.className === "string" ? target.className : "";

@@ -121,6 +121,8 @@ function buildHoverCss(settings: GazeGuardSettings): string {
     bgHoverParts.push(
       `html.${CLASS_HOVER_IMG} .${CLASS_BG_COVER}:hover:not(.${CLASS_REVEALED})`,
       `html.${CLASS_HOVER_IMG} .${CLASS_BG_COVER}:focus-visible:not(.${CLASS_REVEALED})`,
+      `:host .${CLASS_BG_COVER}:hover:not(.${CLASS_REVEALED})`,
+      `:host .${CLASS_BG_COVER}:focus-visible:not(.${CLASS_REVEALED})`,
     );
   }
   if (settings.revealVideosOnHover) {
@@ -224,7 +226,7 @@ ${pendingRule}
   position: fixed !important;
   inset: 0 !important;
   pointer-events: none !important;
-  overflow: hidden !important;
+  overflow: visible !important;
 }
 .${CLASS_REGION_OVERLAY} {
   position: absolute !important;

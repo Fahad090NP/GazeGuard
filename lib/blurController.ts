@@ -80,12 +80,14 @@ let syncRafId = 0;
 let listenersAttached = false;
 let resizeObserver: ResizeObserver | undefined;
 const observedResizeElements = new WeakSet<Element>();
-function getOverlayRoot(
-  usesFixed: boolean,
-  stackingZ: number,
-): { root: HTMLDivElement; rootKey: string } {
-  const { host, inCustomFs } = resolveActiveOverlayHost();
-  const effectiveFixed = usesFixed || inCustomFs;
+
+// Single viewport-space root avoids document-space clipping on SPA/modals
+function getOverlayRoot(stackingZ: number): {
+  root: HTMLDivElement;
+  rootKey: string;
+} {
+  const { host } = resolveActiveOverlayHost();
+  const effectiveFixed = true;
   const rootKey = buildOverlayRootKey(effectiveFixed, stackingZ);
   const root = ensureRootNode(
     overlayRoots.get(rootKey),
@@ -127,12 +129,15 @@ function isElementHiddenForOverlay(
   rect: DOMRect,
   clipRect: PixelRect,
 ): boolean {
-  const invisible = !element.checkVisibility({ checkVisibilityCSS: true });
+  const invisible = !element.checkVisibility({
+    checkVisibilityCSS: true,
+    checkOpacity: true,
+  });
   const offscreen =
     rect.width < 8 ||
     rect.height < 8 ||
-    clipRect.width < 6 ||
-    clipRect.height < 6;
+    clipRect.width < 3 ||
+    clipRect.height < 3;
   const isNativeFsVideo =
     element instanceof HTMLVideoElement &&
     document.fullscreenElement === element;
@@ -201,20 +206,10 @@ function positionRegionRecord(item: OverlayMeasurement): void {
   }
 }
 const overlayMeasurements: OverlayMeasurement[] = [];
-function resolveOriginOffset(
-  usesFixed: boolean,
-  docRect: DOMRect | undefined,
-): { originLeft: number; originTop: number } {
-  return usesFixed
-    ? { originLeft: 0, originTop: 0 }
-    : { originLeft: docRect?.left ?? 0, originTop: docRect?.top ?? 0 };
-}
-
 function measureOverlayRecord(
   element: MediaElement,
   record: RegionRecord,
   viewport: { width: number; height: number },
-  docRect: DOMRect | undefined,
 ): OverlayMeasurement | undefined {
   const rect = element.getBoundingClientRect();
   const collapsed = rect.width < 8 || rect.height < 8;
@@ -237,33 +232,25 @@ function measureOverlayRecord(
     clipRect,
     mirroredX,
     hidden: isElementHiddenForOverlay(element, rect, clipRect),
-    ...resolveOriginOffset(record.usesFixed, docRect),
+    originLeft: 0,
+    originTop: 0,
   };
 }
 
-function resolveDocOrigin(): DOMRect | undefined {
-  const docRoot =
-    overlayRoots.get("d:0") ??
-    overlayRoots.entries().find(([key]) => key.startsWith("d:"))?.[1];
-  return docRoot?.getBoundingClientRect();
-}
-
-// Batch DOM geometry reads before style writes; doc-flow overlays use invariant doc coordinates
-function syncOverlays(onlyFixed: boolean): void {
-  if (!onlyFixed) syncRafId = 0;
+// Batch DOM geometry reads before style writes; all overlays share viewport coordinates
+function syncAllOverlays(): void {
+  syncRafId = 0;
   if (regionRecords.size === 0) return;
   const viewport = { width: window.innerWidth, height: window.innerHeight };
-  const docRect = onlyFixed ? undefined : resolveDocOrigin();
   const measurements = overlayMeasurements;
   measurements.length = 0;
 
   for (const [element, record] of regionRecords) {
-    if (onlyFixed && !record.usesFixed) continue;
     if (!element.isConnected) {
       clearRegionOverlays(element);
       continue;
     }
-    const item = measureOverlayRecord(element, record, viewport, docRect);
+    const item = measureOverlayRecord(element, record, viewport);
     if (item) measurements.push(item);
   }
 
@@ -271,9 +258,6 @@ function syncOverlays(onlyFixed: boolean): void {
     positionRegionRecord(item);
   }
   measurements.length = 0;
-}
-function syncAllOverlays(): void {
-  syncOverlays(false);
 }
 
 // Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
@@ -287,6 +271,13 @@ function handleScrollSync(): void {
 function scheduleOverlaySync(): void {
   if (syncRafId !== 0) return;
   syncRafId = requestAnimationFrame(syncAllOverlays);
+}
+
+// Drop cached geometry after layout/visibility mutations and re-sync overlays on the next frame
+export function invalidateOverlayGeometry(): void {
+  objectFitCache = new WeakMap();
+  ancestorMetaCache = new WeakMap();
+  scheduleOverlaySync();
 }
 
 // Re-sync overlays whenever DOM nodes are removed so closed modals never leave ghost blurs
@@ -318,7 +309,7 @@ function handleFullscreenChange(): void {
   syncFullscreenVideoFallbacks();
   for (const [element, record] of regionRecords) {
     const meta = findAncestorMeta(element);
-    const { root, rootKey } = getOverlayRoot(meta.usesFixed, meta.stackingZ);
+    const { root, rootKey } = getOverlayRoot(meta.stackingZ);
     const prevKey = record.rootKey;
     record.usesFixed = meta.usesFixed;
     record.stackingZ = meta.stackingZ;
@@ -478,8 +469,8 @@ function mountElementOverlays(
   regions: NormalizedBox[],
 ): void {
   const mergedRegions = mergeOverlappingRegions(regions);
-  const { usesFixed, stackingZ } = findAncestorMeta(element);
-  const { root, rootKey } = getOverlayRoot(usesFixed, stackingZ);
+  const { stackingZ } = findAncestorMeta(element);
+  const { root, rootKey } = getOverlayRoot(stackingZ);
   const prevRecord = regionRecords.get(element);
   const overlays = syncOverlayNodes(
     root,
@@ -495,7 +486,7 @@ function mountElementOverlays(
   regionRecords.set(element, {
     regions: mergedRegions,
     overlays,
-    usesFixed,
+    usesFixed: true,
     stackingZ,
     rootKey,
   });
