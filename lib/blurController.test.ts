@@ -45,6 +45,17 @@ describe("buildPreloadSelector", () => {
       blurImages: false,
     });
     expect(videosOnly).toBe("video:not([data-gg-checked])");
+
+    // Smart Region videos must not full-blur before detection while images keep preload
+    const regionSelector = buildPreloadSelector({
+      ...DEFAULT_SETTINGS,
+      blurMode: "region",
+    });
+    expect(regionSelector).toContain("img:not([data-gg-checked])");
+    expect(regionSelector).not.toContain("video:not([data-gg-checked])");
+    expect(
+      buildPreloadCssText({ ...DEFAULT_SETTINGS, blurMode: "region" }),
+    ).not.toContain("video:not([data-gg-checked])");
   });
 });
 

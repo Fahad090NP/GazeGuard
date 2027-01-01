@@ -604,6 +604,9 @@ export function markPendingBlur(
   element: MediaElement,
   settings: GazeGuardSettings,
 ): void {
+  if (element instanceof HTMLVideoElement && settings.blurMode === "region") {
+    return;
+  }
   if (settings.blurryStart && !element.classList.contains(CLASS_REVEALED)) {
     element.classList.add(CLASS_PENDING);
   }

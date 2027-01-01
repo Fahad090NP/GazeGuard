@@ -50,7 +50,7 @@ export function buildPreloadSelector(settings: GazeGuardSettings): string {
       "svg image:not([data-gg-checked])",
     );
   }
-  if (settings.blurVideos) {
+  if (settings.blurVideos && settings.blurMode === "full") {
     parts.push("video:not([data-gg-checked])");
   }
   return parts.join(",\n");
