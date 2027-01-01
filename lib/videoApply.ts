@@ -32,7 +32,7 @@ function choosePositiveDecision(
   const regions = response.decision.regions;
   if (regions && regions.length > 0 && response.decision.reason !== "error") {
     const fresh = state.tracks
-      .filter((track) => track.missed === 0)
+      .filter((track) => track.missed <= 1)
       .map((track) => projectTrackBox(track, aheadMs));
     return {
       ...response.decision,

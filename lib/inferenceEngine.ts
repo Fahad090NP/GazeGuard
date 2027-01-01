@@ -68,7 +68,10 @@ export const WHOLEBODY_STAGE_MASK =
 export const inFlightRequests = new Map<string, Promise<CachedPrediction>>();
 const VIDEO_NSFW_REGION_INTERVAL = 4;
 const MAX_VIDEO_NSFW_COUNTERS = 64;
+const MIN_VIDEO_TILE_INTERVAL = 2;
+const MAX_VIDEO_TILE_COUNTERS = 64;
 const videoNsfwCounters = new Map<string, number>();
+const videoTileCounters = new Map<string, number>();
 
 let warmupPromise: Promise<void> | undefined;
 let engineState: "loading" | "ready" | "error" = "loading";
@@ -158,6 +161,21 @@ function shouldRunRegionVideoNsfw(videoId: string): boolean {
   return count === 1 || count % VIDEO_NSFW_REGION_INTERVAL === 0;
 }
 
+// Alternate tiled high-resolution passes with fast full-frame passes to balance recall and latency
+export function shouldUseTiledVideoDetection(videoId: string): boolean {
+  if (
+    !videoTileCounters.has(videoId) &&
+    videoTileCounters.size >= MAX_VIDEO_TILE_COUNTERS
+  ) {
+    const oldest = videoTileCounters.keys().next().value;
+    if (oldest !== undefined) videoTileCounters.delete(oldest);
+  }
+  const count = (videoTileCounters.get(videoId) ?? 0) + 1;
+  videoTileCounters.delete(videoId);
+  videoTileCounters.set(videoId, count);
+  return (count - 1) % MIN_VIDEO_TILE_INTERVAL === 0;
+}
+
 // Skip NSFW work when region video has no boxes or every detected person is already covered
 export function shouldRunNsfwForFrame(
   settings: GazeGuardSettings,
@@ -183,7 +201,8 @@ export async function runSinglePersonInference(
   isVideo = false,
   videoId = "default",
 ): Promise<CachedPrediction> {
-  const persons = isVideo
+  const useTiled = isVideo && shouldUseTiledVideoDetection(videoId); // Blend tiled recall with fast full passes
+  const persons = useTiled
     ? await detectVideoPersons(bitmap, 0.015, YOLO_DECODE_FLOOR)
     : await detectPersonsYolo(bitmap, 0.015, undefined, YOLO_DECODE_FLOOR);
   const summaries = personsToFaceSummaries(persons);
@@ -430,6 +449,6 @@ export async function analyzeMediaPayload(
     if (!message.includes("Superseded by newer video frame")) {
       console.warn("GazeGuard inference error:", message);
     }
-    return makeErrorResponse(message, startedAt);
+    return makeErrorResponse(message, startedAt); // Keep protective error decisions explicit
   }
 }

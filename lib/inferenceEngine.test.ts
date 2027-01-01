@@ -8,6 +8,7 @@ import {
   resolveYoloThreshold,
   serializeInference,
   shouldRunNsfwForFrame,
+  shouldUseTiledVideoDetection,
   WHOLEBODY_STAGE_MASK,
 } from "./inferenceEngine.ts";
 import {
@@ -95,6 +96,16 @@ describe("shouldRunNsfwForFrame", () => {
         },
       ),
     ).toBe(true);
+  });
+});
+
+// Verify tiled high-resolution passes alternate with lighter full-frame passes
+describe("shouldUseTiledVideoDetection", () => {
+  it("starts tiled and alternates every other frame per video", () => {
+    const id = "tile-parity-test";
+    expect(shouldUseTiledVideoDetection(id)).toBe(true);
+    expect(shouldUseTiledVideoDetection(id)).toBe(false);
+    expect(shouldUseTiledVideoDetection(id)).toBe(true);
   });
 });
 
