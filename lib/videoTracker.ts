@@ -10,10 +10,7 @@ import {
   resetElementBlurState,
 } from "./blurController.ts";
 import { evaluatePrediction } from "./classifier.ts";
-import {
-  VIDEO_INFERENCE_TIMEOUT_MS,
-  VIDEO_POSITIVE_THRESHOLD,
-} from "./constants.ts";
+import { VIDEO_INFERENCE_TIMEOUT_MS } from "./constants.ts";
 import {
   computeFrameDiffStats,
   FRAME_SIGNATURE_LENGTH,
@@ -23,11 +20,7 @@ import {
   isCachedPredictionSufficient,
 } from "./predictionStore.ts";
 import type { AnalyzeMediaResponse, GazeGuardSettings } from "./types.ts";
-import {
-  buildCoastedDecision,
-  resolveNegativeThreshold,
-  shouldDropTracksForFullNsfw,
-} from "./videoDecisions.ts";
+import { applyTemporalDecision, exitPiPIfBlurred } from "./videoApply.ts";
 import type {
   AnalyzeFn,
   TrackVideoOptions,
@@ -45,7 +38,6 @@ import {
   createVideoCanvases,
   currentVideoSrc,
   evaluateBlackFrameStreak,
-  exitPiPIfBlurredVideo,
   isScrollAffectingVideo,
   isVideoFrameStale,
   isVideoInactiveState,
@@ -57,7 +49,6 @@ import {
   storeVideoPredictionCaches,
   swapFrameSignatures,
   updateVideoEwmaLatency,
-  updateVideoTracks,
   VIDEO_IDLE_CHECK_MS,
   VIDEO_SCROLL_SETTLE_MS,
   type VideoPayloadResult,
@@ -95,84 +86,6 @@ function ensureVisibilityListener(): void {
     for (const state of activeVideoStates) clearVideoTimers(state);
     activeVideoStates.clear();
   });
-}
-function exitPiPIfBlurred(state: VideoState): void {
-  exitPiPIfBlurredVideo(
-    state.video,
-    state.isBlurred,
-    state.options.isSiteActive() && state.options.getSettings().blurVideos,
-  );
-}
-function applyPositiveFrame(
-  state: VideoState,
-  response: AnalyzeMediaResponse,
-  dtMs: number,
-): void {
-  state.positiveStreak += 1;
-  state.negativeStreak = 0;
-  const regions = response.decision.regions;
-  if (regions && regions.length > 0)
-    state.tracks = updateVideoTracks(state.tracks, regions, dtMs);
-  if (state.positiveStreak < VIDEO_POSITIVE_THRESHOLD) return;
-  state.isBlurred = true;
-
-  // Current-frame boxes are exact; smoothed tracks only coast through brief face misses
-  const decision =
-    response.decision.reason !== "nsfw" &&
-    response.decision.reason !== "error" &&
-    !(regions && regions.length > 0) &&
-    state.tracks.length > 0
-      ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
-      : response.decision;
-  applyDecision(state.video, decision, response.raw, response.stagesRun);
-  exitPiPIfBlurred(state);
-}
-
-// Clear clean unblurred videos immediately; bypass hysteresis on paused frames and coast live misses
-function applyTemporalDecision(
-  state: VideoState,
-  shouldBlurFrame: boolean,
-  response: AnalyzeMediaResponse,
-  dtMs = 200,
-): void {
-  if (shouldDropTracksForFullNsfw(response.decision)) state.tracks = [];
-  if (shouldBlurFrame) {
-    applyPositiveFrame(state, response, dtMs);
-    return;
-  }
-
-  state.negativeStreak += 1;
-  state.positiveStreak = 0;
-  if (
-    !state.video.paused &&
-    state.isBlurred &&
-    state.negativeStreak <
-      resolveNegativeThreshold(
-        state.ewmaLatencyMs,
-        state.options.getSettings().maxVideoFps,
-      )
-  ) {
-    if (state.tracks.length > 0) {
-      const previousBoxes = state.tracks.map((track) => track.box);
-      state.tracks = updateVideoTracks(state.tracks, [], dtMs);
-      const coastBoxes =
-        state.tracks.length > 0
-          ? state.tracks.map((track) => track.box)
-          : previousBoxes;
-      const coasted = buildCoastedDecision(response.decision, coastBoxes);
-      applyDecision(state.video, coasted, response.raw, response.stagesRun);
-    }
-    return;
-  }
-
-  state.isBlurred = false;
-  state.tracks = [];
-  applyDecision(
-    state.video,
-    response.decision,
-    response.raw,
-    response.stagesRun,
-  );
 }
 function runTick(state: VideoState): void {
   processTick(state).catch((error: unknown) => {
@@ -220,6 +133,8 @@ function scheduleNextTick(state: VideoState, delayMs: number): void {
     Math.max(0, delayMs),
   );
 }
+
+// Reallocate capture surfaces after taint or repeated capture failures
 function clearAndResetCanvases(state: VideoState): void {
   const next = createVideoCanvases();
   if (!next) return;
