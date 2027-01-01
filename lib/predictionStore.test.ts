@@ -355,7 +355,7 @@ describe("scheduleInference", () => {
     await expect(fresh).resolves.toBe("fresh-frame");
   });
 
-  // Yield every 3rd slot so continuous live video never starves waiting viewport thumbnails
+  // Yield after a batch of video runs so live playback stays fast without starving viewport work
 
   // Reset the scheduler's consecutive-video counter before checking fair queuing
 
@@ -368,20 +368,18 @@ describe("scheduleInference", () => {
     const blocker = scheduleInference(() => gate.promise, {
       priority: PRIORITY_VIDEO,
     });
-    const v1 = scheduleInference(
-      () => {
-        order.push("v1");
-        return Promise.resolve();
-      },
-      { priority: PRIORITY_VIDEO },
-    );
-    const v2 = scheduleInference(
-      () => {
-        order.push("v2");
-        return Promise.resolve();
-      },
-      { priority: PRIORITY_VIDEO },
-    );
+    const videoTasks: Promise<unknown>[] = [];
+    for (let index = 1; index <= 8; index += 1) {
+      videoTasks.push(
+        scheduleInference(
+          () => {
+            order.push(`v${String(index)}`);
+            return Promise.resolve();
+          },
+          { priority: PRIORITY_VIDEO },
+        ),
+      );
+    }
     const vp = scheduleInference(
       () => {
         order.push("vp");
@@ -392,7 +390,17 @@ describe("scheduleInference", () => {
 
     // Release the blocker and confirm fair viewport scheduling under continuous video
     gate.resolve(true);
-    await Promise.all([blocker, v1, v2, vp]);
-    expect(order).toEqual(["v1", "vp", "v2"]);
-  });
+    await Promise.all([blocker, ...videoTasks, vp]);
+    expect(order).toEqual([
+      "v1",
+      "v2",
+      "v3",
+      "v4",
+      "v5",
+      "v6",
+      "v7",
+      "vp",
+      "v8",
+    ]);
+  }); // Keep viewport fairness bounded without starving playback
 });

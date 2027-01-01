@@ -19,7 +19,7 @@ const pendingQueue: ScheduledTask<unknown>[] = [];
 let activeTask: ScheduledTask<unknown> | undefined;
 let running = false;
 let consecutiveVideoRuns = 0;
-const MAX_CONSECUTIVE_VIDEO_RUNS = 2;
+const MAX_CONSECUTIVE_VIDEO_RUNS = 8;
 let pumpChannel: MessageChannel | undefined;
 
 function scheduleNextPump(): void {
@@ -81,7 +81,7 @@ function dequeueHighestPriority(): ScheduledTask<unknown> | undefined {
   if (pendingQueue.length === 0) return undefined;
   const { bestIdx, bestPrio, firstViewportIdx } = pickBestQueueIndices();
 
-  // Yield every 3rd slot to waiting viewport images so live video never starves thumbnails
+  // Yield periodically to waiting viewport images while keeping live video responsive
   if (
     bestPrio === PRIORITY_VIDEO &&
     firstViewportIdx !== -1 &&
