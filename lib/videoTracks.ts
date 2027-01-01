@@ -66,6 +66,14 @@ function predictBoxPosition(track: VideoTrack, dtScale = 1): NormalizedBox {
   };
 }
 
+// Project a tracked box forward by its velocity for the capture-to-response age
+export function projectTrackBox(
+  track: VideoTrack,
+  aheadMs: number,
+): NormalizedBox {
+  return predictBoxPosition(track, Math.max(0, aheadMs) / BASE_DT_MS);
+}
+
 function smoothBox(
   prev: NormalizedBox,
   next: NormalizedBox,
@@ -550,6 +558,7 @@ export const MAX_BLACK_FRAME_STREAK = 5;
 export const MAX_BLACK_PAUSED_RETRIES = 3;
 export const FIRST_SAMPLE_LATENCY_CAP_MS = 800;
 
+// EWMA latency and adaptive sampling interval helpers avoid bursting inference work
 export interface EwmaLatencySample {
   ok: boolean;
   cached: boolean;

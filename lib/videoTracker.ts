@@ -221,12 +221,25 @@ function markVideoTainted(state: VideoState, frameSrc: string): void {
   state.options.onTaintedPoster?.(state.video);
 }
 
+function storeResponseCaches(
+  state: VideoState,
+  response: AnalyzeMediaResponse,
+  options?: { timeKey?: string; fromCache?: boolean },
+): void {
+  if (!response.raw || options?.fromCache) return;
+  storeVideoPredictionCaches(
+    state,
+    { raw: response.raw, stagesRun: response.stagesRun ?? 0 },
+    options?.timeKey,
+  );
+}
+
 // Re-evaluate incoming or cached raw predictions against current settings and populate caches
 function applySampleResult(
   state: VideoState,
   response: AnalyzeMediaResponse,
   now: number,
-  options?: { timeKey?: string; fromCache?: boolean },
+  options?: { timeKey?: string; fromCache?: boolean; aheadMs?: number },
 ): void {
   const dtMs =
     state.lastAnalyzedMs > 0 ? Math.max(16, now - state.lastAnalyzedMs) : 200;
@@ -238,14 +251,11 @@ function applySampleResult(
     : undefined;
   const effective = decision ? { ...response, decision } : response;
   state.lastResponse = effective;
-  if (response.raw && !options?.fromCache) {
-    storeVideoPredictionCaches(
-      state,
-      { raw: response.raw, stagesRun: response.stagesRun ?? 0 },
-      options?.timeKey,
-    );
-  }
-  applyTemporalDecision(state, effective.decision.shouldBlur, effective, dtMs);
+  storeResponseCaches(state, response, options);
+  applyTemporalDecision(state, effective.decision.shouldBlur, effective, {
+    dtMs,
+    aheadMs: options?.aheadMs ?? 0,
+  });
 }
 
 function applyCachedPrediction(
@@ -334,7 +344,14 @@ async function analyzeCapturedFrame(input: {
   }
 
   swapFrameSignatures(state);
-  applySampleResult(state, response, now, timeKey ? { timeKey } : undefined);
+  const aheadMs = Math.min(
+    1000,
+    Math.max(0, (state.video.currentTime - frameTime) * 1000),
+  );
+  applySampleResult(state, response, now, {
+    ...(timeKey && { timeKey }),
+    aheadMs,
+  });
 }
 
 // Bypass only proven taint/in-flight frames; mediaKeys alone does not prevent canvas capture
@@ -448,6 +465,7 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   );
 }
 
+// Advance one scheduled tick through gating, capture, inference, and rescheduling
 async function processTick(state: VideoState): Promise<void> {
   let nextDelay = VIDEO_IDLE_CHECK_MS;
   let keepScheduling = true;

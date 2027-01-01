@@ -11,6 +11,7 @@ import {
   isPausedWithPosterCovered,
   isVideoFrameStale,
   lookupVideoSigCache,
+  projectTrackBox,
   storeVideoSigCache,
   storeVideoPredictionCaches,
   MAX_VIDEO_TIME_CACHE,
@@ -101,6 +102,11 @@ describe("updateVideoTracks", () => {
     const t3 = updateVideoTracks(t2, []);
     expect((t3[0]?.vx ?? 0) > 0).toBe(true);
     expect((t3[0]?.box.x ?? 0) > (t2[0]?.box.x ?? 0)).toBe(true);
+
+    // Project past the current box when a response arrives after capture latency
+    const corrected = t2[0];
+    if (!corrected) throw new Error("Expected tracked box");
+    expect(projectTrackBox(corrected, 200).x).toBeGreaterThan(corrected.box.x);
 
     expect(isVideoFrameStale(1.2, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(false);
     expect(isVideoFrameStale(1.5, 1, 1200, INFERENCE_TIMEOUT_MS)).toBe(true);
