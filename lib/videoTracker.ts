@@ -1,5 +1,7 @@
 // Per-video rVFC sampling, adaptive pacing, scene-cut resets, DRM fallback, and PiP safety.
 
+// Tracker lifecycle helpers coordinate capture, prediction, and overlay decisions
+
 import {
   applyDecision,
   clearBlur,
@@ -17,16 +19,18 @@ import {
   type CachedPrediction,
   isCachedPredictionSufficient,
 } from "./predictionStore.ts";
-import type {
-  AnalyzeMediaRequest,
-  AnalyzeMediaResponse,
-  GazeGuardSettings,
-} from "./types.ts";
+import type { AnalyzeMediaResponse, GazeGuardSettings } from "./types.ts";
 import {
   buildCoastedDecision,
   resolveNegativeThreshold,
   shouldDropTracksForFullNsfw,
 } from "./videoDecisions.ts";
+import type {
+  AnalyzeFn,
+  TrackVideoOptions,
+  VideoLoopOptions,
+  VideoState,
+} from "./videoState.ts";
 import {
   attachVideoScrollListener,
   buildVideoTimeCacheKey,
@@ -54,48 +58,17 @@ import {
   VIDEO_IDLE_CHECK_MS,
   VIDEO_SCROLL_SETTLE_MS,
   type VideoPayloadResult,
-  type VideoTemporalFields,
 } from "./videoTracks.ts";
 
 // Re-export pure track matcher and types for unit tests
 export { updateVideoTracks, type VideoTrack } from "./videoTracks.ts";
-export type AnalyzeFn = (
-  request: AnalyzeMediaRequest,
-) => Promise<AnalyzeMediaResponse>;
-export interface TrackVideoOptions {
-  video: HTMLVideoElement;
-  visible: boolean;
-  getSettings: () => GazeGuardSettings;
-  isSiteActive: () => boolean;
-  analyze: AnalyzeFn;
-  onTaintedPoster?: (video: HTMLVideoElement) => void;
-}
-type VideoLoopOptions = Omit<TrackVideoOptions, "video" | "visible">;
+export type {
+  AnalyzeFn,
+  TrackVideoOptions,
+  VideoLoopOptions,
+} from "./videoState.ts";
 
 // Track per-video sampling, rVFC handle, epoch cancellation, cached area, and temporal state
-interface VideoState extends VideoTemporalFields {
-  videoId: string;
-  videoNumId: number;
-  video: HTMLVideoElement;
-  canvas: HTMLCanvasElement;
-  ctx: CanvasRenderingContext2D;
-  sigCtx: CanvasRenderingContext2D;
-  prevSig: Uint8Array;
-  currSig: Uint8Array;
-  lastAnalyzedMs: number;
-  lastResponse: AnalyzeMediaResponse | undefined;
-  lastSrc: string;
-  taintedSrc: string | undefined;
-  options: VideoLoopOptions;
-  visible: boolean;
-  inFlightEpoch: number | undefined;
-  cachedArea: number;
-  ewmaLatencyMs: number;
-  hasPlayed: boolean;
-  posterFailed: boolean;
-  timer: ReturnType<typeof setTimeout> | undefined;
-  rvfcHandle: number | undefined;
-}
 const trackers = new WeakMap<HTMLVideoElement, VideoState>();
 const activeVideoStates = new Set<VideoState>();
 let nextVideoId = 0;
@@ -525,6 +498,8 @@ function planTick(state: VideoState, settings: GazeGuardSettings): TickPlan {
   if (isScrollAffectingVideo(state.video)) {
     return { nextDelay: VIDEO_SCROLL_SETTLE_MS, shouldSample: false };
   }
+
+  // Choose effective target FPS from active priority video and latency budget
   const targetFps = resolveEffectiveFps(
     state,
     activeVideoStates,
