@@ -4,6 +4,7 @@ import { describe, expect, it } from "bun:test";
 
 import { INFERENCE_TIMEOUT_MS } from "./constants.ts";
 import { computeFrameDiff, computeFrameDiffStats } from "./mediaProcessor.ts";
+import { buildCoastedDecision } from "./videoDecisions.ts";
 import { updateVideoTracks } from "./videoTracker.ts";
 import {
   isPausedWithPosterCovered,
@@ -22,6 +23,20 @@ function makeMockVideo(poster: string): HTMLVideoElement {
     poster,
   } as unknown as HTMLVideoElement;
 }
+
+// Verify clean-frame coasting preserves region overlays instead of full-frame blur
+describe("buildCoastedDecision", () => {
+  it("keeps face-region semantics when a clean miss coasts", () => {
+    const box = { x: 0.1, y: 0.2, width: 0.3, height: 0.4 };
+    const coasted = buildCoastedDecision(
+      { shouldBlur: false, reason: "clean", confidence: 0 },
+      [box],
+    );
+    expect(coasted.shouldBlur).toBe(true);
+    expect(coasted.reason).toBe("face");
+    expect(coasted.regions).toEqual([box]);
+  });
+});
 
 describe("updateVideoTracks", () => {
   it("matches overlapping boxes via IoU and preserves missed tracks briefly", () => {
@@ -188,6 +203,8 @@ describe("computeFrameDiff", () => {
       [{ x: 0.1, y: 0.1, width: 0.2, height: 0.3 }],
       200,
     );
+
+    // Translate the second box right to establish positive velocity
     const t2 = updateVideoTracks(
       t1,
       [{ x: 0.16, y: 0.1, width: 0.2, height: 0.3 }],

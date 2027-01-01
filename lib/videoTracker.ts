@@ -23,6 +23,11 @@ import type {
   GazeGuardSettings,
 } from "./types.ts";
 import {
+  buildCoastedDecision,
+  resolveNegativeThreshold,
+  shouldDropTracksForFullNsfw,
+} from "./videoDecisions.ts";
+import {
   attachVideoScrollListener,
   buildVideoTimeCacheKey,
   captureVideoSamplePayload,
@@ -122,10 +127,6 @@ function exitPiPIfBlurred(state: VideoState): void {
     state.options.isSiteActive() && state.options.getSettings().blurVideos,
   );
 }
-function resolveNegativeThreshold(state: VideoState): number {
-  const effectiveFps = state.options.getSettings().maxVideoFps;
-  return state.ewmaLatencyMs > 300 || effectiveFps < 6 ? 3 : 4;
-}
 function applyPositiveFrame(
   state: VideoState,
   response: AnalyzeMediaResponse,
@@ -139,11 +140,15 @@ function applyPositiveFrame(
   if (state.positiveStreak < VIDEO_POSITIVE_THRESHOLD) return;
   state.isBlurred = true;
 
-  // Current-frame boxes are exact; smoothed tracks only coast through brief misses
-  const decision =
-    !(regions && regions.length > 0) && state.tracks.length > 0
-      ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
-      : response.decision;
+  // Current-frame boxes are exact; smoothed tracks only coast through brief face misses
+  const canCoast =
+    response.decision.reason !== "nsfw" &&
+    response.decision.reason !== "error" &&
+    !(regions && regions.length > 0) &&
+    state.tracks.length > 0;
+  const decision = canCoast
+    ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
+    : response.decision;
   applyDecision(state.video, decision, response.raw, response.stagesRun);
   exitPiPIfBlurred(state);
 }
@@ -155,7 +160,7 @@ function applyTemporalDecision(
   response: AnalyzeMediaResponse,
   dtMs = 200,
 ): void {
-  if (response.decision.reason === "nsfw") state.tracks = [];
+  if (shouldDropTracksForFullNsfw(response.decision)) state.tracks = [];
   if (shouldBlurFrame) {
     applyPositiveFrame(state, response, dtMs);
     return;
@@ -166,23 +171,21 @@ function applyTemporalDecision(
   if (
     !state.video.paused &&
     state.isBlurred &&
-    state.negativeStreak < resolveNegativeThreshold(state)
+    state.negativeStreak <
+      resolveNegativeThreshold(
+        state.ewmaLatencyMs,
+        state.options.getSettings().maxVideoFps,
+      )
   ) {
     if (state.tracks.length > 0) {
+      const previousBoxes = state.tracks.map((track) => track.box);
       state.tracks = updateVideoTracks(state.tracks, [], dtMs);
-      if (state.tracks.length > 0) {
-        const coasted = {
-          ...response.decision,
-          shouldBlur: true,
-          regions: state.tracks.map((t) => t.box),
-        };
-        applyDecision(state.video, coasted, response.raw, response.stagesRun);
-
-        // Drop stale region overlays once the last coasted track expires
-      } else {
-        state.isBlurred = false;
-        clearBlur(state.video);
-      }
+      const coastBoxes =
+        state.tracks.length > 0
+          ? state.tracks.map((track) => track.box)
+          : previousBoxes;
+      const coasted = buildCoastedDecision(response.decision, coastBoxes);
+      applyDecision(state.video, coasted, response.raw, response.stagesRun);
     }
     return;
   }
@@ -665,6 +668,7 @@ export function resetVideoForRescan(video: HTMLVideoElement): void {
   if (state.visible && video.isConnected) scheduleNextTick(state, 0);
 }
 
+// Resume every visible tracked video after settings, reveal, or visibility changes
 export function wakeTrackedVideos(): void {
   for (const state of activeVideoStates) {
     if (!state.video.isConnected) {
@@ -748,6 +752,8 @@ export function trackVideoElement(options: TrackVideoOptions): void {
   const { canvas, ctx, sigCtx } = surfaces;
 
   nextVideoId += 1;
+
+  // Initialize per-video canvases, signatures, caches, and temporal streaks
   const state: VideoState = {
     videoId: `vid-${String(nextVideoId)}`,
     videoNumId: nextVideoId,

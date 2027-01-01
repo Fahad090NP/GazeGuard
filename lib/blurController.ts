@@ -670,11 +670,7 @@ export function applyDecision(
   }
 
   element.dataset["ggReason"] = decision.reason;
-  if (
-    decision.reason === "face" &&
-    decision.regions &&
-    decision.regions.length > 0
-  ) {
+  if (decision.regions && decision.regions.length > 0) {
     element.classList.remove(CLASS_BLUR, CLASS_BG_COVER);
     element.style.removeProperty("--gg-underlying-bg");
     applyRegionOverlays(element, decision.regions);
