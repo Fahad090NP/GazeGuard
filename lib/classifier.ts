@@ -141,11 +141,6 @@ export function evaluateFaces(
   return { matched: bestConfidence > 0, confidence: bestConfidence, regions };
 }
 
-// Video region mode only full-blurs on explicit porn evidence, avoiding hentai and sexy false positives
-export function hasStrongVideoNsfwEvidence(scores: NsfwScores): boolean {
-  return scores.porn >= 0.35 && scores.porn > scores.neutral;
-}
-
 function collectPersonRegions(
   faces: readonly DetectedFaceSummary[],
 ): NormalizedBox[] {
@@ -176,9 +171,9 @@ function evaluateNsfwDecision(
         regions,
       };
     }
-    if (mediaKind === "video" && !hasStrongVideoNsfwEvidence(raw.nsfw)) {
-      return undefined;
-    }
+
+    // Smart Region never full-blurs videos for noisy NSFW-only hits without person boxes
+    if (mediaKind === "video") return undefined;
   }
   return { shouldBlur: true, reason: "nsfw", confidence: nsfw.confidence };
 }

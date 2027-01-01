@@ -311,8 +311,8 @@ describe("evaluatePrediction", () => {
     expect(nsfwFull.regions).toBeUndefined();
   });
 
-  // Verify weak NSFW-only video false positives do not full-blur Smart Region videos
-  it("only full-blurs Smart Region videos on strong explicit porn without person boxes", () => {
+  // Verify NSFW-only video hits without person boxes never full-blur Smart Region videos
+  it("never full-blurs Smart Region videos from NSFW-only hits without person boxes", () => {
     const weakRaw: RawPrediction = {
       nsfw: {
         porn: 0.001,
@@ -325,10 +325,10 @@ describe("evaluatePrediction", () => {
     };
     const strongRaw: RawPrediction = {
       nsfw: {
-        porn: 0.62,
+        porn: 0.78,
         hentai: 0.05,
-        sexy: 0.15,
-        neutral: 0.16,
+        sexy: 0.05,
+        neutral: 0.1,
         drawing: 0.02,
       },
       faces: [],
@@ -336,10 +336,13 @@ describe("evaluatePrediction", () => {
     const region = { ...DEFAULT_SETTINGS, blurMode: "region" as const };
 
     expect(evaluatePrediction(weakRaw, region, "video").shouldBlur).toBe(false);
+    expect(evaluatePrediction(strongRaw, region, "video").shouldBlur).toBe(
+      false,
+    );
     expect(evaluatePrediction(weakRaw, region, "image").shouldBlur).toBe(true);
-    const strong = evaluatePrediction(strongRaw, region, "video");
-    expect(strong.shouldBlur).toBe(true);
-    expect(strong.reason).toBe("nsfw");
-    expect(strong.regions).toBeUndefined();
+    const imageStrong = evaluatePrediction(strongRaw, region, "image");
+    expect(imageStrong.shouldBlur).toBe(true);
+    expect(imageStrong.reason).toBe("nsfw");
+    expect(imageStrong.regions).toBeUndefined();
   });
 });
