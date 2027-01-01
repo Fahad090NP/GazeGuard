@@ -406,7 +406,7 @@ async function sampleVideoFrame(
   const frameTime = state.video.currentTime;
   const captureStartedAt = performance.now();
   try {
-    const captured = await captureVideoSamplePayload(
+    const captured = captureVideoSamplePayload(
       state,
       state.options.getSettings(),
       () => canSkipUnchangedFrame(state, now),

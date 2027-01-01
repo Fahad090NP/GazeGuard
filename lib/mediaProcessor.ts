@@ -1,11 +1,11 @@
-// Fast JPEG pixel capture, async OffscreenCanvas encoding, frame-diff fingerprinting, and keys.
+// Fast JPEG pixel capture, synchronous canvas encoding, frame-diff fingerprinting, and keys.
 
 import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
 import { hasUrlScheme } from "./url.ts";
 
 const FRAME_SIG_SIZE = 16;
 const FRAME_SIG_PIXELS = FRAME_SIG_SIZE * FRAME_SIG_SIZE;
-const VIDEO_IMAGE_QUALITY = 0.85; // Preserves small-face detail while keeping IPC compact
+const VIDEO_IMAGE_QUALITY = 0.82; // Preserves small-face detail while keeping JPEG encoding fast
 
 export interface CaptureResult {
   dataUrl?: string;
@@ -98,20 +98,13 @@ export function captureImageDataUrl(
     .dataUrl;
 }
 
-function encodeCanvasFallback(canvas: HTMLCanvasElement): string | undefined {
-  const webp = canvas.toDataURL("image/webp", VIDEO_IMAGE_QUALITY);
-  if (webp.startsWith("data:image/webp")) return webp;
-  const jpeg = canvas.toDataURL("image/jpeg", VIDEO_IMAGE_QUALITY);
-  return jpeg.startsWith("data:image/jpeg") ? jpeg : undefined;
-}
-
-// Capture a video frame synchronously, preferring WebP with JPEG fallback and taint detection
-export function captureVideoFrameDataUrl(
+// Draw a video frame onto the reusable capture canvas with taint detection
+export function drawVideoFrameToCanvas(
   video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
-): CaptureResult {
-  if (video.videoWidth <= 0 || video.videoHeight <= 0) return {};
+): { drawn: boolean; tainted?: boolean } {
+  if (video.videoWidth <= 0 || video.videoHeight <= 0) return { drawn: false };
   try {
     const dims = scaledDimensions(video.videoWidth, video.videoHeight);
     if (canvas.width !== dims.width || canvas.height !== dims.height) {
@@ -119,11 +112,35 @@ export function captureVideoFrameDataUrl(
       canvas.height = dims.height;
     }
     ctx.drawImage(video, 0, 0, dims.width, dims.height);
-    const dataUrl = encodeCanvasFallback(canvas);
-    return dataUrl ? { dataUrl } : {};
+    return { drawn: true };
+  } catch (error: unknown) {
+    return isSecurityError(error)
+      ? { drawn: false, tainted: true }
+      : { drawn: false };
+  }
+}
+
+// Encode a drawn capture canvas synchronously as JPEG for low-latency video IPC
+export function encodeVideoCanvas(canvas: HTMLCanvasElement): CaptureResult {
+  try {
+    const dataUrl = canvas.toDataURL("image/jpeg", VIDEO_IMAGE_QUALITY);
+    return dataUrl.startsWith("data:image/jpeg") ? { dataUrl } : {};
   } catch (error: unknown) {
     return isSecurityError(error) ? { tainted: true } : {};
   }
+}
+
+// Capture a video frame synchronously as JPEG with taint detection
+export function captureVideoFrameDataUrl(
+  video: HTMLVideoElement,
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+): CaptureResult {
+  const drawn = drawVideoFrameToCanvas(video, canvas, ctx);
+  if (!drawn.drawn) {
+    return drawn.tainted ? { tainted: true } : {};
+  }
+  return encodeVideoCanvas(canvas);
 }
 
 const reusableOffscreens = new WeakMap<
@@ -261,9 +278,9 @@ function writeLumaSignature(data: Uint8ClampedArray, target: Uint8Array): void {
   }
 }
 
-// Compute a 16x16 luma fingerprint from a video or already-drawn OffscreenCanvas
+// Compute a 16x16 luma fingerprint from a video, canvas, or OffscreenCanvas
 export function captureFrameSignature(
-  source: HTMLVideoElement | OffscreenCanvas,
+  source: HTMLVideoElement | HTMLCanvasElement | OffscreenCanvas,
   sigCtx: CanvasRenderingContext2D,
   target: Uint8Array,
 ): { ok: boolean; tainted?: boolean } {

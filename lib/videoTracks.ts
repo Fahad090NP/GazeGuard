@@ -8,10 +8,9 @@ import {
 import { boxIou } from "./math.ts";
 import {
   captureFrameSignature,
-  captureVideoFrameDataUrl,
   computeFrameDiffStats,
-  drawVideoFrameToOffscreen,
-  encodeOffscreenFrame,
+  drawVideoFrameToCanvas,
+  encodeVideoCanvas,
 } from "./mediaProcessor.ts";
 import {
   type CachedPrediction,
@@ -664,24 +663,23 @@ function checkSigCacheOrSkip(
   return canSkip() ? { skipped: true } : undefined;
 }
 
-// Check 16x16 luma signature and cache before drawing/encoding the full capture frame
-export async function captureVideoSamplePayload(
+// Draw once, derive the luma signature from that canvas, then encode JPEG only when sampling
+export function captureVideoSamplePayload(
   state: VideoCaptureContext,
   settings: GazeGuardSettings,
   canSkip: () => boolean,
-): Promise<VideoPayloadResult> {
-  const sig = captureFrameSignature(state.video, state.sigCtx, state.currSig);
+): VideoPayloadResult {
+  const drawn = drawVideoFrameToCanvas(state.video, state.canvas, state.ctx);
+  if (drawn.tainted) return { skipped: false, tainted: true };
+  if (!drawn.drawn) return { skipped: false };
+  const sig = captureFrameSignature(state.canvas, state.sigCtx, state.currSig);
   if (sig.tainted) return { skipped: false, tainted: true };
   state.hasCurrSig = sig.ok;
   if (sig.ok) {
     const shortCircuit = checkSigCacheOrSkip(state, settings, canSkip);
     if (shortCircuit) return shortCircuit;
   }
-  const drawn = drawVideoFrameToOffscreen(state.video, state.canvas);
-  if (drawn.tainted) return { skipped: false, tainted: true };
-  const encoded = drawn.offscreen
-    ? await encodeOffscreenFrame(drawn.offscreen, state.canvas)
-    : captureVideoFrameDataUrl(state.video, state.canvas, state.ctx);
+  const encoded = encodeVideoCanvas(state.canvas);
   if (encoded.tainted) return { skipped: false, tainted: true };
   return encoded.dataUrl
     ? { dataUrl: encoded.dataUrl, skipped: false }
