@@ -98,13 +98,17 @@ export async function fetchMediaBlob(
 }
 
 const MAX_DECODED_DIMENSION = 768;
+const MAX_DECODED_VIDEO_DIMENSION = 1280;
 
-// Cap huge 4K/8K bitmaps at 768px from the decoded bitmap (avoids double blob decode)
-async function decodeCappedBitmap(blob: Blob): Promise<ImageBitmap> {
+// Cap huge 4K/8K bitmaps while preserving full 1280px detail for tiled video detection
+async function decodeCappedBitmap(
+  blob: Blob,
+  maxDimension = MAX_DECODED_DIMENSION,
+): Promise<ImageBitmap> {
   const bitmap = await createImageBitmap(blob);
   const longest = Math.max(bitmap.width, bitmap.height);
-  if (longest <= MAX_DECODED_DIMENSION) return bitmap;
-  const scale = MAX_DECODED_DIMENSION / longest;
+  if (longest <= maxDimension) return bitmap;
+  const scale = maxDimension / longest;
   const resizeWidth = Math.max(1, Math.round(bitmap.width * scale));
   const resizeHeight = Math.max(1, Math.round(bitmap.height * scale));
   try {
@@ -153,6 +157,10 @@ export async function decodeMediaBitmap(
   if (!isAllowedMediaUrl(sourceUrl)) {
     throw new Error("Unsupported media URL scheme");
   }
+  const maxDimension =
+    request.mediaKind === "video"
+      ? MAX_DECODED_VIDEO_DIMENSION
+      : MAX_DECODED_DIMENSION;
   if (hasUrlScheme(sourceUrl, "data")) {
     const commaIdx = sourceUrl.indexOf(",");
     if (commaIdx !== -1 && sourceUrl.slice(0, commaIdx).includes(";base64")) {
@@ -160,8 +168,14 @@ export async function decodeMediaBitmap(
       const rawMime = header.split(";", 1)[0];
       const mimeType = rawMime && rawMime.length > 0 ? rawMime : "image/jpeg";
       const bytes = decodeBase64(sourceUrl.slice(commaIdx + 1));
-      return decodeCappedBitmap(new Blob([bytes], { type: mimeType }));
+      return decodeCappedBitmap(
+        new Blob([bytes], { type: mimeType }),
+        maxDimension,
+      );
     }
   }
-  return decodeCappedBitmap(await fetchMediaBlob(sourceUrl, signal));
+  return decodeCappedBitmap(
+    await fetchMediaBlob(sourceUrl, signal),
+    maxDimension,
+  );
 }

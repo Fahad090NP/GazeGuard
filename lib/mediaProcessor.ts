@@ -1,6 +1,9 @@
 // Fast JPEG pixel capture, synchronous canvas encoding, frame-diff fingerprinting, and keys.
 
-import { MAX_CAPTURE_DIMENSION } from "./constants.ts";
+import {
+  MAX_CAPTURE_DIMENSION,
+  VIDEO_CAPTURE_MAX_DIMENSION,
+} from "./constants.ts";
 import { hasUrlScheme } from "./url.ts";
 
 const FRAME_SIG_SIZE = 16;
@@ -41,8 +44,9 @@ function getCaptureSurface(): {
 function scaledDimensions(
   width: number,
   height: number,
+  maxDimension = MAX_CAPTURE_DIMENSION,
 ): { width: number; height: number } {
-  const scale = Math.min(1, MAX_CAPTURE_DIMENSION / Math.max(1, width, height));
+  const scale = Math.min(1, maxDimension / Math.max(1, width, height));
   return {
     width: Math.max(1, Math.round(width * scale)),
     height: Math.max(1, Math.round(height * scale)),
@@ -106,7 +110,11 @@ export function drawVideoFrameToCanvas(
 ): { drawn: boolean; tainted?: boolean } {
   if (video.videoWidth <= 0 || video.videoHeight <= 0) return { drawn: false };
   try {
-    const dims = scaledDimensions(video.videoWidth, video.videoHeight);
+    const dims = scaledDimensions(
+      video.videoWidth,
+      video.videoHeight,
+      VIDEO_CAPTURE_MAX_DIMENSION,
+    );
     if (canvas.width !== dims.width || canvas.height !== dims.height) {
       canvas.width = dims.width;
       canvas.height = dims.height;
@@ -208,7 +216,11 @@ export function drawVideoFrameToOffscreen(
     return {};
   }
   try {
-    const dims = scaledDimensions(video.videoWidth, video.videoHeight);
+    const dims = scaledDimensions(
+      video.videoWidth,
+      video.videoHeight,
+      VIDEO_CAPTURE_MAX_DIMENSION,
+    );
     const surface = getReusableOffscreen(canvas, dims.width, dims.height);
     if (!surface) return {};
     surface.ctx.drawImage(video, 0, 0, dims.width, dims.height);

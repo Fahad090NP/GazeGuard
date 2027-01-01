@@ -86,6 +86,10 @@ export const PRESET_OVERRIDES: Record<
 export const MODEL_INPUT_SIZE = 224;
 export const ATLAS_SIZE = 640;
 export const MAX_CAPTURE_DIMENSION = 640;
+export const VIDEO_CAPTURE_MAX_DIMENSION = 1280;
+export const VIDEO_DECODE_MAX_DIMENSION = 1280;
+export const VIDEO_TILE_MIN_ASPECT = 1.25;
+export const MAX_VIDEO_DETECTION_TILES = 4;
 export const MAX_BATCH_SIZE = 4;
 export const INFERENCE_CACHE_LIMIT = 2000;
 export const INFERENCE_TIMEOUT_MS = 18_000;

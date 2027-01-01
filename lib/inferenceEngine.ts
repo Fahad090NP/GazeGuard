@@ -54,6 +54,7 @@ import type {
   GazeGuardSettings,
   NsfwScores,
 } from "./types.ts";
+import { detectVideoPersons } from "./videoPersonDetector.ts";
 
 // Single-pass Wholebody34 satisfies all face, gender, body, and region cache stages at once
 export const WHOLEBODY_STAGE_MASK =
@@ -161,6 +162,17 @@ function shouldRunRegionVideoNsfw(
   return count === 1 || count % VIDEO_NSFW_REGION_INTERVAL === 0;
 }
 
+function shouldRunNsfwForFrame(
+  settings: GazeGuardSettings,
+  isVideo: boolean,
+  matchedPerson: boolean,
+  videoId: string,
+): boolean {
+  if (!settings.blurNsfw) return false;
+  if (!isVideo || settings.blurMode !== "region") return true;
+  return shouldRunRegionVideoNsfw(videoId, matchedPerson);
+}
+
 // Detect people and gender at constant 0.18 floor so cached raw boxes never poison higher strictness
 export async function runSinglePersonInference(
   bitmap: ImageBitmap,
@@ -168,12 +180,9 @@ export async function runSinglePersonInference(
   isVideo = false,
   videoId = "default",
 ): Promise<CachedPrediction> {
-  const persons = await detectPersonsYolo(
-    bitmap,
-    0.015,
-    undefined,
-    YOLO_DECODE_FLOOR,
-  );
+  const persons = isVideo
+    ? await detectVideoPersons(bitmap, 0.015, YOLO_DECODE_FLOOR)
+    : await detectPersonsYolo(bitmap, 0.015, undefined, YOLO_DECODE_FLOOR);
   const summaries = personsToFaceSummaries(persons);
   let stagesRun = WHOLEBODY_STAGE_MASK;
   const matchedPerson = evaluateFaces(summaries, settings).matched;
@@ -182,11 +191,12 @@ export async function runSinglePersonInference(
     return { raw: { nsfw: ZERO_NSFW, faces: summaries }, stagesRun };
   }
 
-  const runNsfw =
-    settings.blurNsfw &&
-    (!isVideo ||
-      settings.blurMode !== "region" ||
-      shouldRunRegionVideoNsfw(videoId, matchedPerson));
+  const runNsfw = shouldRunNsfwForFrame(
+    settings,
+    isVideo,
+    matchedPerson,
+    videoId,
+  );
   const nsfw = runNsfw ? await classifyNsfwOnnx(bitmap) : ZERO_NSFW;
   if (runNsfw) stagesRun |= STAGE_NSFW;
   return { raw: { nsfw, faces: summaries }, stagesRun };
