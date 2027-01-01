@@ -202,7 +202,11 @@ function commitSingleSlot(input: {
   results: AnalyzeMediaResponse[];
   latencyMs: number;
 }): void {
-  const decision = evaluatePrediction(input.entry.raw, input.settings);
+  const decision = evaluatePrediction(
+    input.entry.raw,
+    input.settings,
+    input.pending.item.mediaKind,
+  );
   for (const [dupPos, slotIdx] of input.pending.slotIndices.entries()) {
     input.results.splice(slotIdx, 1, {
       ok: true,

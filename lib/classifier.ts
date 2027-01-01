@@ -141,17 +141,56 @@ export function evaluateFaces(
   return { matched: bestConfidence > 0, confidence: bestConfidence, regions };
 }
 
+// Video region mode only full-blurs on explicit porn evidence, avoiding hentai and sexy false positives
+export function hasStrongVideoNsfwEvidence(scores: NsfwScores): boolean {
+  return scores.porn >= 0.35 && scores.porn > scores.neutral;
+}
+
+function collectPersonRegions(
+  faces: readonly DetectedFaceSummary[],
+): NormalizedBox[] {
+  const regions: NormalizedBox[] = [];
+  for (const face of faces) {
+    if (face.box && face.box.width > 0 && face.box.height > 0) {
+      regions.push(face.box);
+    }
+  }
+  return regions;
+}
+
+function evaluateNsfwDecision(
+  raw: RawPrediction,
+  settings: GazeGuardSettings,
+  mediaKind: "image" | "video" | "background",
+): DetectionDecision | undefined {
+  if (!settings.blurNsfw) return undefined;
+  const nsfw = evaluateNsfw(raw.nsfw, settings.strictness);
+  if (!nsfw.matched) return undefined;
+  if (settings.blurMode === "region") {
+    const regions = collectPersonRegions(raw.faces);
+    if (regions.length > 0) {
+      return {
+        shouldBlur: true,
+        reason: "nsfw",
+        confidence: nsfw.confidence,
+        regions,
+      };
+    }
+    if (mediaKind === "video" && !hasStrongVideoNsfwEvidence(raw.nsfw)) {
+      return undefined;
+    }
+  }
+  return { shouldBlur: true, reason: "nsfw", confidence: nsfw.confidence };
+}
+
 // Combine NSFW and face policies into a deterministic full-element or region decision
 export function evaluatePrediction(
   raw: RawPrediction,
   settings: GazeGuardSettings,
+  mediaKind: "image" | "video" | "background" = "image",
 ): DetectionDecision {
-  if (settings.blurNsfw) {
-    const nsfw = evaluateNsfw(raw.nsfw, settings.strictness);
-    if (nsfw.matched) {
-      return { shouldBlur: true, reason: "nsfw", confidence: nsfw.confidence };
-    }
-  }
+  const nsfwDecision = evaluateNsfwDecision(raw, settings, mediaKind);
+  if (nsfwDecision) return nsfwDecision;
 
   const face = evaluateFaces(raw.faces, settings);
 
@@ -168,5 +207,6 @@ export function evaluatePrediction(
     };
   }
 
+  // No NSFW or face target matched this frame
   return { shouldBlur: false, reason: "clean", confidence: 0 };
 }

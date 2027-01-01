@@ -732,6 +732,10 @@ function isMediaTypeEnabled(
   return settings.blurImages && settings.blurBackgrounds;
 }
 
+function mediaKindForElement(element: MediaElement): "video" | "image" {
+  return element instanceof HTMLVideoElement ? "video" : "image";
+}
+
 function reevaluateElement(
   element: MediaElement,
   settings: GazeGuardSettings,
@@ -761,7 +765,10 @@ function reevaluateElement(
     if (!hasBlurClass(element)) markPendingBlur(element, settings);
     return true;
   }
-  applyDecision(element, evaluatePrediction(entry.raw, settings));
+  applyDecision(
+    element,
+    evaluatePrediction(entry.raw, settings, mediaKindForElement(element)),
+  );
   return false;
 }
 

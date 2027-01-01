@@ -141,14 +141,13 @@ function applyPositiveFrame(
   state.isBlurred = true;
 
   // Current-frame boxes are exact; smoothed tracks only coast through brief face misses
-  const canCoast =
+  const decision =
     response.decision.reason !== "nsfw" &&
     response.decision.reason !== "error" &&
     !(regions && regions.length > 0) &&
-    state.tracks.length > 0;
-  const decision = canCoast
-    ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
-    : response.decision;
+    state.tracks.length > 0
+      ? { ...response.decision, regions: state.tracks.map((t) => t.box) }
+      : response.decision;
   applyDecision(state.video, decision, response.raw, response.stagesRun);
   exitPiPIfBlurred(state);
 }
@@ -342,9 +341,10 @@ function applySampleResult(
   state.initialSampled = true;
   state.lastAnalyzedMs = now;
   const settings = state.options.getSettings();
-  const effective = response.raw
-    ? { ...response, decision: evaluatePrediction(response.raw, settings) }
-    : response;
+  const decision = response.raw
+    ? evaluatePrediction(response.raw, settings, "video")
+    : undefined;
+  const effective = decision ? { ...response, decision } : response;
   state.lastResponse = effective;
   if (response.raw && !options?.fromCache) {
     storeVideoPredictionCaches(
@@ -369,7 +369,7 @@ function applyCachedPrediction(
     state,
     {
       ok: true,
-      decision: evaluatePrediction(cached.raw, settings),
+      decision: evaluatePrediction(cached.raw, settings, "video"),
       raw: cached.raw,
       stagesRun: cached.stagesRun,
       cached: true,
@@ -694,7 +694,7 @@ export function seedVideoPreDetection(
   if (!state || state.initialSampled || state.lastResponse) return;
   const settings = state.options.getSettings();
   if (!state.options.isSiteActive() || !settings.blurVideos) return;
-  const decision = evaluatePrediction(cached.raw, settings);
+  const decision = evaluatePrediction(cached.raw, settings, "video");
   state.lastResponse = {
     ok: true,
     decision,

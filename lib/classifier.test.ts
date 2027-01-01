@@ -256,8 +256,8 @@ describe("evaluatePrediction", () => {
     ).toBe(true);
   });
 
-  // Verify regions are emitted only in region mode for face hits and omitted in full or NSFW hits
-  it("returns regions only in region blurMode for face hits and omits them for full or nsfw", () => {
+  // Verify region mode applies person boxes to both face and NSFW hits while full mode omits them
+  it("emits region boxes in Smart Region for face and NSFW hits and omits them for full mode", () => {
     const faceBox = { x: 0.2, y: 0.1, width: 0.3, height: 0.35 };
     const faceRaw: RawPrediction = {
       nsfw: CLEAN_NSFW,
@@ -272,6 +272,16 @@ describe("evaluatePrediction", () => {
         },
       ],
     };
+    const explicitRaw: RawPrediction = {
+      nsfw: {
+        porn: 0.88,
+        hentai: 0.02,
+        sexy: 0.05,
+        neutral: 0.03,
+        drawing: 0.02,
+      },
+      faces: faceRaw.faces,
+    };
 
     const fullModeDecision = evaluatePrediction(faceRaw, {
       ...DEFAULT_SETTINGS,
@@ -281,28 +291,55 @@ describe("evaluatePrediction", () => {
       ...DEFAULT_SETTINGS,
       blurMode: "region",
     });
-    const nsfwDecision = evaluatePrediction(
-      {
-        nsfw: {
-          porn: 0.88,
-          hentai: 0.02,
-          sexy: 0.05,
-          neutral: 0.03,
-          drawing: 0.02,
-        },
-        faces: faceRaw.faces,
-      },
-      { ...DEFAULT_SETTINGS, blurMode: "region" },
-    );
+    const nsfwRegion = evaluatePrediction(explicitRaw, {
+      ...DEFAULT_SETTINGS,
+      blurMode: "region",
+    });
+    const nsfwFull = evaluatePrediction(explicitRaw, {
+      ...DEFAULT_SETTINGS,
+      blurMode: "full",
+    });
 
-    // Confirm full mode omits regions, region mode emits face regions, and NSFW omits regions
+    // Confirm full mode omits regions, region mode emits face and NSFW person regions
     expect(fullModeDecision.reason).toBe("face");
     expect(fullModeDecision.regions).toBeUndefined();
     expect(regionModeDecision.reason).toBe("face");
     expect(regionModeDecision.regions).toEqual([faceBox]);
+    expect(nsfwRegion.reason).toBe("nsfw");
+    expect(nsfwRegion.regions).toEqual([faceBox]);
+    expect(nsfwFull.reason).toBe("nsfw");
+    expect(nsfwFull.regions).toBeUndefined();
+  });
 
-    // NSFW decisions never emit face-region overlays
-    expect(nsfwDecision.reason).toBe("nsfw");
-    expect(nsfwDecision.regions).toBeUndefined();
+  // Verify weak NSFW-only video false positives do not full-blur Smart Region videos
+  it("only full-blurs Smart Region videos on strong explicit porn without person boxes", () => {
+    const weakRaw: RawPrediction = {
+      nsfw: {
+        porn: 0.001,
+        hentai: 0.96,
+        sexy: 0.02,
+        neutral: 0.01,
+        drawing: 0.009,
+      },
+      faces: [],
+    };
+    const strongRaw: RawPrediction = {
+      nsfw: {
+        porn: 0.62,
+        hentai: 0.05,
+        sexy: 0.15,
+        neutral: 0.16,
+        drawing: 0.02,
+      },
+      faces: [],
+    };
+    const region = { ...DEFAULT_SETTINGS, blurMode: "region" as const };
+
+    expect(evaluatePrediction(weakRaw, region, "video").shouldBlur).toBe(false);
+    expect(evaluatePrediction(weakRaw, region, "image").shouldBlur).toBe(true);
+    const strong = evaluatePrediction(strongRaw, region, "video");
+    expect(strong.shouldBlur).toBe(true);
+    expect(strong.reason).toBe("nsfw");
+    expect(strong.regions).toBeUndefined();
   });
 });

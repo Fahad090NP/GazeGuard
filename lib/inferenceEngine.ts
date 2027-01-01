@@ -219,7 +219,9 @@ async function tryInferenceDHashHit(
   if (!cacheable) return lookupVideoDHash(dHash, settings);
   const hashHit = await lookupPersistentDHashDetailed(dHash, settings);
   if (!(
-    hashHit && evaluatePrediction(hashHit.entry.raw, settings).shouldBlur
+    hashHit &&
+    evaluatePrediction(hashHit.entry.raw, settings, request.mediaKind)
+      .shouldBlur
   )) {
     return undefined;
   }
@@ -385,7 +387,7 @@ export async function analyzeMediaPayload(
     if (cached) {
       return {
         ok: true,
-        decision: evaluatePrediction(cached.raw, settings),
+        decision: evaluatePrediction(cached.raw, settings, request.mediaKind),
         raw: cached.raw,
         stagesRun: cached.stagesRun,
         cached: true,
@@ -402,7 +404,7 @@ export async function analyzeMediaPayload(
     );
     return {
       ok: true,
-      decision: evaluatePrediction(entry.raw, settings),
+      decision: evaluatePrediction(entry.raw, settings, request.mediaKind),
       raw: entry.raw,
       stagesRun: entry.stagesRun,
       cached: false,
