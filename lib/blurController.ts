@@ -1,5 +1,7 @@
 // Full-element blur, text-safe background covers, Shadow DOM styling, region overlays, and reveal.
 
+// Overlay controller imports styling, prediction policy, and DOM geometry helpers
+
 import {
   buildBlurCss,
   buildPreloadCssText,
@@ -30,7 +32,9 @@ import {
   inspectAncestorMeta,
   isAncestorMetaValid,
   isBlurredNode,
+  isElementHiddenForOverlay,
   isRectOutsideViewport,
+  nextAncestorElement,
   type OverlayStyleMeta,
   positionSingleOverlay,
   resolveActiveOverlayHost,
@@ -123,32 +127,6 @@ function getVisibleClipRect(
   );
 }
 
-// Hide overlays when hidden by CSS visibility, offscreen, native-video fullscreen, or revealed
-function isElementHiddenForOverlay(
-  element: MediaElement,
-  rect: DOMRect,
-  clipRect: PixelRect,
-): boolean {
-  const invisible = !element.checkVisibility({
-    checkVisibilityCSS: true,
-    checkOpacity: true,
-  });
-  const offscreen =
-    rect.width < 8 ||
-    rect.height < 8 ||
-    clipRect.width < 3 ||
-    clipRect.height < 3;
-  const isNativeFsVideo =
-    element instanceof HTMLVideoElement &&
-    document.fullscreenElement === element;
-  return (
-    invisible ||
-    offscreen ||
-    isNativeFsVideo ||
-    element.classList.contains(CLASS_REVEALED) ||
-    element.dataset["ggHoverRevealed"] === "true"
-  );
-}
 function hideOverlays(record: RegionRecord): void {
   for (const overlay of record.overlays) {
     if (overlay.style.display !== "none") overlay.style.display = "none";
@@ -260,14 +238,44 @@ function syncAllOverlays(): void {
   measurements.length = 0;
 }
 
-// Clear hover-reveal on scroll so elements never remain stuck revealed off-cursor
+// Check whether a DOM target can affect any live region overlay geometry
+export function doesElementAffectOverlayGeometry(target: Element): boolean {
+  if (regionRecords.size === 0) return false;
+  for (const element of regionRecords.keys()) {
+    let node: Element | undefined = element;
+    for (let depth = 0; node && depth < 64; depth += 1) {
+      if (node === target) return true;
+      node = nextAncestorElement(node);
+    }
+  }
+  return false;
+}
 
-function handleScrollSync(): void {
+// Ignore unrelated chat/comment scrolls while syncing overlays for relevant containers
+function handleScrollSync(event: Event): void {
+  const target = event.composedPath()[0] ?? event.target;
+  const viewportScroll =
+    !(target instanceof Element) ||
+    target === document.documentElement ||
+    target === document.body;
+  if (!viewportScroll && !doesElementAffectOverlayGeometry(target)) return;
   if (activeHoverElement) clearActiveHover(activeHoverElement);
 
   // Coalesce all scroll geometry reads into one rAF pass to avoid layout thrash
   scheduleOverlaySync();
 }
+
+// Skip transition/animation ticks on unrelated YouTube chrome elements
+function handleMotionEnd(event: Event): void {
+  if (
+    regionRecords.size > 0 &&
+    event.target instanceof Element &&
+    doesElementAffectOverlayGeometry(event.target)
+  ) {
+    scheduleOverlaySync();
+  }
+}
+
 function scheduleOverlaySync(): void {
   if (syncRafId !== 0) return;
   syncRafId = requestAnimationFrame(syncAllOverlays);
@@ -396,10 +404,6 @@ function handleDocumentPointerMove(event: PointerEvent): void {
     return;
   }
   if (activeHoverElement) clearActiveHover(activeHoverElement);
-}
-
-function handleMotionEnd(): void {
-  if (regionRecords.size > 0) scheduleOverlaySync();
 }
 
 function ensureOverlayListeners(): void {

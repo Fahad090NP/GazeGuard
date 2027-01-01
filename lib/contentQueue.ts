@@ -623,6 +623,23 @@ export function getCachedPagePrediction(
   return pagePredictionCache.get(cacheKey);
 }
 
+// Reuse a cached image prediction before extracting a new static payload
+export function tryApplyCachedImage(
+  element: MediaElement,
+  settings: GazeGuardSettings,
+): boolean {
+  if (!(element instanceof HTMLImageElement)) return false;
+  const src = element.currentSrc || element.src;
+  if (!src || isSkippableUrl(src)) return false;
+  const cacheKey = getImageCacheKey(src);
+  return tryApplyCachedPrediction(
+    element,
+    cacheKey,
+    `image:${cacheKey}`,
+    settings,
+  );
+}
+
 // Reuse stage-sufficient page-local predictions immediately without waking offscreen
 export function tryApplyCachedPrediction(
   element: MediaElement,

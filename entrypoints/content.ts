@@ -3,6 +3,7 @@
 import {
   clearBlur,
   countActiveBlurredElements,
+  doesElementAffectOverlayGeometry,
   injectPreloadBlurCss,
   invalidateOverlayGeometry,
   markElementChecked,
@@ -44,6 +45,7 @@ import {
   sendAnalyzeRequest,
   setContentQueueContext,
   setScannedSignature,
+  tryApplyCachedImage,
   tryApplyCachedPrediction,
   type VisibilityProbes,
 } from "@/lib/contentQueue.ts"; // Batch queue and direct offscreen IPC helpers
@@ -80,22 +82,6 @@ import {
   trackVideoElement,
   wakeTrackedVideos,
 } from "@/lib/videoTracker.ts";
-
-function tryApplyCachedImage(
-  element: MediaElement,
-  settings: GazeGuardSettings,
-): boolean {
-  if (!(element instanceof HTMLImageElement)) return false;
-  const src = element.currentSrc || element.src;
-  if (!src || isSkippableUrl(src)) return false;
-  const cacheKey = getImageCacheKey(src);
-  return tryApplyCachedPrediction(
-    element,
-    cacheKey,
-    `image:${cacheKey}`,
-    settings,
-  );
-}
 
 // Fast-path exit when this exact element + media URL was already scanned or queued
 
@@ -434,9 +420,11 @@ export default defineContentScript({
       });
     };
 
-    // Visibility, transform, and object-fit changes affect overlay geometry on all sites
+    // Visibility, transform, and object-fit changes affect overlay geometry only for tracked ancestors
     const handleStyleMutation = (target: HTMLElement): void => {
-      invalidateOverlayGeometry();
+      if (doesElementAffectOverlayGeometry(target)) {
+        invalidateOverlayGeometry();
+      }
       if (
         !target.style.backgroundImage &&
         !hasScannedSignature(target) &&
@@ -452,11 +440,21 @@ export default defineContentScript({
       target: HTMLElement,
       oldValue: MutationRecord["oldValue"],
     ): void => {
-      invalidateOverlayGeometry();
-      if (!settings.blurBackgrounds || !visibleElements.has(target)) return;
       const curClass =
         typeof target.className === "string" ? target.className : "";
-      if (isIgnorableClassChange(curClass, oldValue)) return;
+      const checkBackground =
+        settings.blurBackgrounds &&
+        visibleElements.has(target) &&
+        !isIgnorableClassChange(curClass, oldValue);
+      if (!checkBackground) {
+        if (doesElementAffectOverlayGeometry(target)) {
+          invalidateOverlayGeometry();
+        }
+        return;
+      }
+      if (doesElementAffectOverlayGeometry(target)) {
+        invalidateOverlayGeometry();
+      }
       if (
         CONTAINER_BG_TAGS.has(target.tagName) ||
         hasScannedSignature(target)

@@ -1,10 +1,13 @@
 // Overlay DOM geometry, computed-style metadata, root layering, and blurred hit-testing.
 
+// Overlay DOM imports shared style tokens, config limits, and media element guards
+
 import {
   CLASS_BG_COVER,
   CLASS_BLUR,
   CLASS_REGION_BLUR,
   CLASS_REGION_OVERLAY,
+  CLASS_REVEALED,
   OVERLAY_DOC_CLASS,
   OVERLAY_FIXED_CLASS,
   OVERLAY_ROOT_ATTR,
@@ -401,6 +404,33 @@ export function computeVisibleClipRect(
     });
   }
   return intersectClipAncestors(initial, bounds);
+}
+
+// Hide overlays when hidden by CSS visibility, offscreen, native-video fullscreen, or revealed
+export function isElementHiddenForOverlay(
+  element: MediaElement,
+  rect: DOMRect,
+  clipRect: PixelRect,
+): boolean {
+  const invisible = !element.checkVisibility({
+    checkVisibilityCSS: true,
+    checkOpacity: true,
+  });
+  const offscreen =
+    rect.width < 8 ||
+    rect.height < 8 ||
+    clipRect.width < 3 ||
+    clipRect.height < 3;
+  const isNativeFsVideo =
+    element instanceof HTMLVideoElement &&
+    document.fullscreenElement === element;
+  return (
+    invisible ||
+    offscreen ||
+    isNativeFsVideo ||
+    element.classList.contains(CLASS_REVEALED) ||
+    element.dataset["ggHoverRevealed"] === "true"
+  );
 }
 
 // Reuse overlay nodes across decisions so updated boxes never flash or remount
