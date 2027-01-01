@@ -16,15 +16,18 @@ Both models are bundled under `public/models/` and run locally in the offscreen 
 
 - **640x640 Guttered Spatial Atlas (`lib/spatialAtlas.ts`, `lib/batchEngine.ts`, `lib/batchFlights.ts`)**: Packs up to `MAX_BATCH_SIZE = 4` images into one `ATLAS_SIZE = 640` canvas
   with `8px` gutters (bypassing the atlas when only 1 uncached bitmap remains and splitting `>=2` wide `>=2.0` batches into two `1x2` atlases), reusing RGBA zero-copy for `YOLOv9-Wholebody34-T`.
-- **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`) merged by superset
-  across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, Hamming <= 3 within aspect bucket ±1, persisted protective-only under `dhash:*`), L2 IndexedDB (`10k` cap, 10-day TTL),
-  plus a RAM-only `128`-entry video dHash cache and per-video `16x16` luma signature cache (`24` entries).
-- **WebP Video Capture & FP32 NSFW Cap**: Video frames encode via `OffscreenCanvas` as WebP `0.72` (JPEG fallback), checking the `16x16` luma signature before drawing full frames,
-  with `nsfw_mobilenetv4.onnx` batch buckets capped at `[1, 2, 4]` on non-`f16` GPUs and full multi-crop coverage on every video frame.
+- **Stage-Bitmask Multi-Tier Cache (`lib/predictionStore.ts`)**: Every entry carries an exact `stagesRun` bitmask (`STAGE_FACES..STAGE_REGION_BOXES`, plus `STAGE_NSFW_SKIPPED`)
+  merged by superset across L1 memory LRU (`2k`), L1.5 64-bit perceptual dHash (`1k`, Hamming <= 3 within aspect bucket ±1, persisted protective-only under `dhash:*`),
+  L2 IndexedDB (`10k` cap, 10-day TTL), a RAM-only `128`-entry video dHash cache, and per-video `16x16` luma signature cache (`24` entries).
+- **JPEG Video Capture & Tiled Detection**: Video frames capture at up to `1280px` with one synchronous JPEG `0.82` draw reused for both the `16x16` luma signature and payload.
+  Wide or tall frames split into overlapping square tiles (`lib/videoPersonDetector.ts`) fused across tile boundaries, alternating with fast full-frame passes so small and occluded people
+  stay covered without dropping live responsiveness. Approximate luma signature hits only reuse clean predictions; positive frames always run fresh inference for exact boxes.
+- **Region Video Temporal Pipeline**: Media-age stale checks include capture time, fresh detections render padded velocity-projected tracks, coasting decays velocity through clean misses,
+  and region-mode NSFW skips work when no detections exist or every detected person is already targeted. `nsfw_mobilenetv4.onnx` batch buckets stay capped at `[1, 2, 4]` on non-`f16` GPUs.
 - **Bulk Cache Pre-Probe (`lookupCacheBatch`)**: Content scripts coalesce up to 64 visible image keys per microtask into a single offscreen IndexedDB read without awaiting ONNX warmup,
   avoiding duplicate inference on page reloads and hydration passes while background warmup proceeds concurrently.
 - **3-Tier Priority Scheduler (`lib/inferenceScheduler.ts`)**: Serializes WebGPU/WASM execution as `VIDEO (0) > VIEWPORT (1) > PREFETCH (2)`
-  with latest-frame-wins coalescing per active `videoId` and anti-starvation yield every 3rd consecutive video slot.
+  with latest-frame-wins coalescing per active `videoId` and a bounded periodic viewport yield after 8 consecutive video runs.
 - **Direct Offscreen Routing**: Content scripts message `offscreen.html` directly (waking via `background.ts` only when closed),
   and offscreen batches stats deltas back to `background.ts` using EWMA latency updates.
 
