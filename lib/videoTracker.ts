@@ -38,6 +38,7 @@ import {
   createVideoCanvases,
   currentVideoSrc,
   evaluateBlackFrameStreak,
+  isDrmProtectedVideo,
   isScrollAffectingVideo,
   isVideoFrameStale,
   isVideoInactiveState,
@@ -153,8 +154,12 @@ function handleBlackFrameCheck(state: VideoState): boolean {
   state.blackFrameStreak = result.streak;
   if (!result.isDrmBlack) return false;
 
-  // Notify poster fallback transiently without permanently locking out non-DRM fade-to-black scenes
-  if (result.streak === MAX_BLACK_FRAME_STREAK) {
+  // Only EME-protected black frames route to poster fallback; dark content just skips sampling
+  if (
+    result.streak === MAX_BLACK_FRAME_STREAK &&
+    isDrmProtectedVideo(state.video)
+  ) {
+    state.taintedSrc = currentVideoSrc(state.video);
     state.options.onTaintedPoster?.(state.video);
   }
   return true;
@@ -549,8 +554,16 @@ function attachVideoListeners(state: VideoState): void {
   });
   video.addEventListener("loadeddata", () => {
     state.cachedArea = video.clientWidth * video.clientHeight;
-    if (currentVideoSrc(video) === state.lastSrc) wake();
-    else resetForNewVideoSource(state);
+    const sourceChanged = currentVideoSrc(video) !== state.lastSrc;
+    const timelineReset =
+      state.lastResponse !== undefined &&
+      state.initialSampled &&
+      video.currentTime < 0.25;
+    if (sourceChanged || timelineReset) {
+      resetForNewVideoSource(state);
+      return;
+    }
+    wake();
   });
   video.addEventListener("canplay", wakeIfPaused);
   video.addEventListener("resize", wakeIfPaused);
@@ -559,7 +572,7 @@ function attachVideoListeners(state: VideoState): void {
   });
   video.addEventListener("seeked", () => {
     clearRegionOverlays(video); // Drop stale boxes immediately on seek
-    resetVideoTemporalFields(state, false);
+    resetVideoTemporalFields(state);
     if (state.visible && video.isConnected) scheduleNextTick(state, 0);
   });
   video.addEventListener("pause", () => {
@@ -577,6 +590,15 @@ function attachVideoListeners(state: VideoState): void {
 export function isVideoActivelyTracked(video: HTMLVideoElement): boolean {
   const state = trackers.get(video);
   return Boolean(state && (state.initialSampled || !video.paused));
+}
+
+// Poster fallback may only paint tainted or DRM videos, never overwrite live frame tracking
+export function canApplyPosterDecision(video: HTMLVideoElement): boolean {
+  const state = trackers.get(video);
+  return (
+    !state ||
+    Boolean(state.taintedSrc && state.taintedSrc === currentVideoSrc(video))
+  );
 }
 
 export function resetVideoForRescan(video: HTMLVideoElement): void {

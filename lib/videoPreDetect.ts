@@ -13,7 +13,10 @@ import {
 } from "./contentQueue.ts";
 import { isSkippableUrl } from "./domScanner.ts";
 import type { GazeGuardSettings } from "./types.ts";
-import { seedVideoPreDetection } from "./videoTracker.ts";
+import {
+  canApplyPosterDecision,
+  seedVideoPreDetection,
+} from "./videoTracker.ts";
 import { findSiblingPosterUrl } from "./videoTracks.ts";
 
 function applyHit(video: HTMLVideoElement): boolean {
@@ -27,10 +30,11 @@ function applyHit(video: HTMLVideoElement): boolean {
   return true;
 }
 
-// Try page cache first, then probe persistent offscreen cache once per video element
+// Try page cache first, then probe persistent offscreen cache once per source URL
 export function startVideoPreDetection(video: HTMLVideoElement): void {
-  if (applyHit(video) || video.dataset["ggPreDetected"] === "1") return;
-  video.dataset["ggPreDetected"] = "1";
+  const probeKey = `${globalThis.location.href}|${video.currentSrc || video.src}`;
+  if (applyHit(video) || video.dataset["ggPreDetected"] === probeKey) return;
+  video.dataset["ggPreDetected"] = probeKey;
   probeCachedKeys(collectVideoPreDetectKeys(video, globalThis.location.href))
     .then(() => {
       if (video.isConnected) applyHit(video);
@@ -60,10 +64,12 @@ export function analyzeTaintedPoster(
     priority: "video",
   })
     .then((res) => {
+      if (!video.isConnected || !canApplyPosterDecision(video)) return;
       applyDecision(video, res.decision, res.raw, res.stagesRun);
     })
     .catch((error: unknown) => {
       console.warn("content: tainted poster analysis failed", error);
+      if (!video.isConnected || !canApplyPosterDecision(video)) return;
       applyDecision(video, {
         shouldBlur: true,
         reason: "error",
