@@ -50,3 +50,7 @@ Center cropping alone misses explicit content near the edges of wide or tall med
 All tunables live in `lib/constants.ts` rather than being scattered across modules. `resolveYoloThreshold` scales `YOLOv9-Wholebody34-T` detection confidence from `0.42` down to `0.18`
 as strictness increases (while decoding at `YOLO_DECODE_FLOOR = 0.18` and preserving uncovered `head`/`face` fallbacks as `unknown`), while `evaluateFaces` keeps girls and women covered (`age = 25`)
 and avoids false-positive blurring of clear men in female-only mode.
+
+`blurMode: "region"` keeps live video regional: NSFW hits blur detected person boxes and never full-blur a video frame,
+while still images and backgrounds still fall back to full blur when no person boxes exist.
+Smart Region videos also skip full-frame preload and pending blur so playback never flashes a full-element blur before the first region detection.
